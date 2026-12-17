@@ -1,0 +1,427 @@
+export type TrackPreset =
+  | "drums"
+  | "piano"
+  | "guitar"
+  | "bass"
+  | "synth"
+  | "mic"
+  | "fx";
+
+export type InstrumentCategory =
+  | "drums"
+  | "piano"
+  | "acoustic-guitar"
+  | "electric-guitar"
+  | "bass"
+  | "synth"
+  | "strings";
+
+export type ChordMode = "auto" | "major" | "minor";
+
+export interface TrackNote {
+  id: string;
+  pitch: number; // MIDI note number (GM percussion 35..81 for drums, 24..108 for melodic)
+  startBeat: number;
+  durationBeats: number;
+  velocity: number; // 1..127
+  label: string;
+}
+
+export interface ScheduledNote {
+  channel: number;
+  bank?: number;
+  program: number;
+  isDrum: boolean;
+  note: number;
+  velocity: number;
+  startBeat: number;
+  durationBeats: number;
+}
+
+export type FxEffectType =
+  | "eq3"
+  | "guitarAmp"
+  | "compressor"
+  | "delay"
+  | "reverb"
+  | "bitcrusher"
+  | "tapeWobble"
+  | "chorus"
+  | "phaser"
+  | "pingPongDelay"
+  | "pitchShifter"
+  | "stereoWidener";
+
+export interface FxSlot {
+  id: string;
+  effect: FxEffectType;
+  enabled: boolean;
+  mix: number; // Wet/Dry 0..100
+  param1: number; // 0..100 (or 0..24 for pitchShifter semitones -12..+12)
+  param2: number; // 0..100
+  param3: number; // 0..100 (used by eq3 treble)
+}
+
+export interface FxParams {
+  bypassed: boolean;
+  slots?: FxSlot[];
+  // Legacy Phase 4 fields (kept optional/defaulted for backward compatibility)
+  eqEnabled: boolean;
+  eqBass: number;
+  eqMid: number;
+  eqTreble: number;
+  ampEnabled: boolean;
+  ampDrive: number;
+  ampTone: number;
+  compEnabled: boolean;
+  compPunch: number;
+  delayEnabled: boolean;
+  delayMix: number;
+  delayTime: number;
+  reverbEnabled: boolean;
+  reverbSize: number;
+  reverbWet: number;
+}
+
+export interface MicSettings {
+  armed: boolean;
+  monitor: boolean; // Always false by default to prevent speaker feedback
+  countIn: boolean;
+  gain: number; // 0..150 (%)
+  inputDevice: string | null; // null = System Default
+  latencyOffsetMs: number; // -200..+200 ms
+}
+
+export interface AudioInputDevice {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface MicStatus {
+  activeDevice: string | null;
+  sampleRate: number;
+  isOpen: boolean;
+  error: string | null;
+}
+
+export interface MicMeterSnapshot {
+  level: number; // 0..1 visual meter level
+  peak: number; // 0..1 instantaneous peak
+  clipping: boolean;
+  activeDevice: string | null;
+  sampleRate: number;
+  isRecording: boolean;
+  monitorEnabled: boolean;
+  isOpen: boolean;
+  error: string | null;
+}
+
+export interface ActiveRecordingInfo {
+  clipId: string;
+  trackId: string;
+  startBeat: number;
+  filePath: string;
+  fileName: string;
+  sampleRate: number;
+}
+
+export interface AudioClip {
+  id: string;
+  trackId?: string;
+  name: string;
+  filePath: string;
+  sampleRate: number;
+  totalDurationSecs: number;
+  startBeat: number;
+  trimStartSecs: number;
+  durationSecs: number;
+  peaks: number[];
+  originalBpm?: number | null;
+  syncToBpm?: boolean;
+  pitchSemitones?: number;
+}
+
+export interface LiveRecordingClip {
+  clipId: string;
+  trackId: string;
+  name: string;
+  startBeat: number;
+  durationSecs: number;
+  peaks: number[];
+}
+
+export interface MicLivePeaksEvent {
+  clipId: string;
+  trackId: string;
+  newPeaks: number[];
+  durationSecs: number;
+}
+
+export interface ScheduledAudioClipInput {
+  clipId?: string;
+  filePath: string;
+  startBeat: number;
+  trimStartSecs: number;
+  durationSecs: number;
+  gain: number;
+  trackBus: number;
+  originalBpm?: number | null;
+  syncToBpm?: boolean;
+  pitchSemitones?: number;
+}
+
+export interface ExtractedAudioClip {
+  name: string;
+  filePath: string;
+  sampleRate: number;
+  durationSecs: number;
+  peaks: number[];
+}
+
+export interface FxLibraryItem {
+  id: string;
+  name: string;
+  filePath: string;
+  sampleRate: number;
+  durationSecs: number;
+  sizeBytes: number;
+  peaks: number[];
+}
+
+export interface Track {
+  id: string;
+  name: string;
+  preset: TrackPreset;
+  instrumentId: string;
+  midiChannel: number; // 0..15 (9 reserved for drums)
+  color: string;
+  muted: boolean;
+  solo: boolean;
+  volume: number; // 0..100
+  pan: number; // -100 (L) .. 0 (C) .. +100 (R)
+  octave: number; // 2..6 for melodic dock
+  strumEnabled: boolean;
+  oneKeyChords: boolean;
+  chordMode: ChordMode;
+  notes: TrackNote[];
+  audioClips: AudioClip[];
+  fx: FxParams;
+  mic: MicSettings;
+}
+
+export interface SoundFontPresetInfo {
+  bank: number;
+  program: number;
+  name: string;
+  isDrum: boolean;
+}
+
+export interface SoundFontStatus {
+  loaded: boolean;
+  name: string | null;
+  path: string | null;
+  label: string;
+  presetCount?: number;
+  drumKitCount?: number;
+}
+
+export interface SoundPackItem {
+  id: string;
+  name: string;
+  author: string;
+  version: string;
+  description: string;
+  filename: string;
+  approxBytes: number;
+  homepageUrl: string;
+  installed: boolean;
+  active: boolean;
+  installedBytes: number | null;
+  installedPath: string | null;
+}
+
+export interface SoundPackProgressEvent {
+  packId: string;
+  stage:
+    | "connecting"
+    | "downloading"
+    | "verifying"
+    | "loading"
+    | "done"
+    | "error"
+    | "cancelled";
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number;
+  logLine: string | null;
+}
+
+export interface InstallLogEntry {
+  id: number;
+  time: string;
+  text: string;
+  level: "info" | "success" | "error";
+}
+
+export interface TransportSnapshot {
+  isPlaying: boolean;
+  beatPosition: number;
+  bpm: number;
+  metronomeEnabled: boolean;
+  loopEnabled: boolean;
+  loopStartBeat: number;
+  loopEndBeat: number;
+  sampleRate: number;
+  audioBackend: string;
+  soundfont: SoundFontStatus;
+}
+
+export interface MasterMeterSnapshot {
+  left: number; // 0..1
+  right: number; // 0..1
+  clipping: boolean;
+}
+
+export interface MixdownTrack {
+  bus: number;
+  volume: number;
+  pan: number;
+  muted: boolean;
+  solo: boolean;
+  fx: FxParams;
+  notes: ScheduledNote[];
+  audioClips: ScheduledAudioClipInput[];
+}
+
+export interface MixdownRequest {
+  bpm: number;
+  masterVolume: number;
+  bitrateKbps?: number;
+  tracks: MixdownTrack[];
+}
+
+export interface ExportProgressEvent {
+  stage: "rendering" | "encoding" | "done" | "error";
+  percent: number;
+  message: string;
+}
+
+export interface ExportResult {
+  outputPath: string;
+  durationSecs: number;
+  sizeBytes: number;
+  format: string;
+}
+
+export interface ProjectFile {
+  schemaVersion: number;
+  name: string;
+  bpm: number;
+  musicalKey?: string | null;
+  masterVolume: number;
+  loopEnabled?: boolean;
+  loopStartBeat?: number;
+  loopEndBeat?: number;
+  defaultSelectedTrackId?: string | null;
+  tracks: Track[];
+}
+
+export interface ProjectSaveResult {
+  folderPath: string;
+  projectJsonPath: string;
+  copiedAudioFiles: number;
+  prunedCacheFiles?: number;
+  projectName: string;
+}
+
+export interface ProjectLoadResult {
+  folderPath: string;
+  project: ProjectFile;
+  missingAudioFiles: string[];
+  preloadedCacheHits?: number;
+}
+
+export interface AudioCacheStats {
+  fileCount: number;
+  totalBytes: number;
+  ramEntries: number;
+  cacheDir: string | null;
+}
+
+export interface ClearAudioCacheResult {
+  removedFiles: number;
+  freedBytes: number;
+}
+
+export type StemMode = "full" | "four" | "six";
+
+export interface SongAnalysisResult {
+  bpm: number;
+  bpmConfidence: number;
+  key: string | null;
+  firstDownbeatSec: number;
+  downbeats: number[];
+}
+
+export type SongImportSource =
+  | { kind: "localFile"; path: string }
+  | { kind: "url"; url: string };
+
+export interface SongImportRequest {
+  source: SongImportSource;
+  stemMode: StemMode;
+  detectBpmAndMidi: boolean;
+}
+
+export interface SongImportProgressEvent {
+  stage:
+    | "preparing"
+    | "downloading"
+    | "converting"
+    | "separating"
+    | "analyzing"
+    | "done"
+    | "cancelled"
+    | "error";
+  percent: number;
+  message: string;
+  logLine?: string | null;
+}
+
+export interface TranscribedNote {
+  pitch: number;
+  startBeat: number;
+  durationBeats: number;
+  velocity: number;
+  label: string;
+}
+
+export interface ImportedStemClip {
+  stemKind: "drums" | "bass" | "vocals" | "guitar" | "piano" | "other" | string;
+  name: string;
+  filePath: string;
+  sampleRate: number;
+  durationSecs: number;
+  peaks: number[];
+  midiNotes: TranscribedNote[];
+}
+
+export interface ImportedSongResult {
+  songName: string;
+  detectedBpm: number | null;
+  bpmConfidence?: number | null;
+  detectedKey?: string | null;
+  firstDownbeatSec: number;
+  downbeats?: number[];
+  stems: ImportedStemClip[];
+}
+
+export interface SongImportToolsStatus {
+  ffmpegReady: boolean;
+  ytdlpReady: boolean;
+  ytdlpSource: string | null;
+  demucsReady: boolean;
+  demucsSource: string | null;
+  basicPitchReady: boolean;
+}

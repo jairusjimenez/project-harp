@@ -1,0 +1,153 @@
+@import "tailwindcss";
+
+:root {
+  --bg-bed: #121418;
+  --bg-panel: #1a1d24;
+  --bg-surface: #232732;
+  --bg-elevated: #2a303d;
+  --border-hairline: #2e3442;
+  --border-strong: #3d4557;
+  --ink-primary: #f1f4f9;
+  --ink-muted: #8f99ab;
+  --accent-play: #22c55e;
+  --accent-record: #ff5a4e;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-bed);
+  color: var(--ink-primary);
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  overflow: hidden;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tactile hardware-like press feel for pads & keys */
+.pad-surface {
+  touch-action: none;
+  transition: transform 60ms ease, background-color 80ms ease, border-color 80ms ease, box-shadow 80ms ease;
+}
+
+/* Piano keys inside horizontally scrollable mobile strip: allow pan-x scrolling */
+.pad-surface-scroll-x {
+  touch-action: pan-x;
+  transition: transform 60ms ease, background-color 80ms ease, border-color 80ms ease, box-shadow 80ms ease;
+}
+
+.pad-surface:active,
+.pad-surface[data-active="true"],
+.pad-surface-scroll-x:active,
+.pad-surface-scroll-x[data-active="true"] {
+  transform: scale(0.965);
+}
+
+/* Hardware-console bevels and recessed LCD readout wells */
+.console-panel {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.lcd-well {
+  background: linear-gradient(180deg, #0d1015 0%, #12161d 100%);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+/* Studio dark scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #14171d;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2f3645;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #424c61;
+}
+
+/* Clean custom range slider for zoom, volume, and FX faders */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  touch-action: none;
+}
+
+input[type="range"].studio-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: #2e3442;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 999px;
+  background: #f1f4f9;
+  border: 2px solid #1a1d24;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+/* Safe-area support for mobile v1.0 */
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Touch & mobile ergonomics: reveal hover-only actions and enlarge touch targets */
+@media (hover: none) {
+  .touch-action-reveal {
+    opacity: 1 !important;
+  }
+}
+
+@media (pointer: coarse) {
+  input[type="range"].studio-slider {
+    min-height: 32px;
+  }
+
+  input[type="range"].studio-slider::-webkit-slider-thumb {
+    width: 20px;
+    height: 20px;
+    margin-top: -8px;
+  }
+
+  .coarse-touch-chip {
+    min-height: 40px;
+    min-width: 40px;
+    justify-content: center;
+  }
+
+  .coarse-trim-handle {
+    width: 18px !important;
+  }
+
+  .coarse-note-block {
+    min-height: 28px;
+  }
+}

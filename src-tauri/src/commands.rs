@@ -1,0 +1,512 @@
+//! Typed Tauri v2 IPC command handlers connecting the React UI to the Rust AudioEngine
+//! and the in-app SoundPack plugin installer.
+
+use crate::audio::{
+    analysis::{analyze_audio_file, SongAnalysisResult},
+    clips::ScheduledAudioClipInput,
+    export::{export_project_to_mp3, ExportResult, MixdownRequest},
+    fx::FxParams,
+    mic::{
+        list_input_devices, project_audio_dir, ActiveRecordingInfo, AudioInputDevice, MicEngine,
+        MicMeterSnapshot, MicStatus, RecordedAudioClip,
+    },
+    mixer::MasterMeterSnapshot,
+    sequencer::ScheduledNote,
+    soundfont::{SoundFontPresetInfo, SoundFontStatus},
+    stretch_cache::{AudioCacheStats, ClearAudioCacheResult},
+    AudioEngine, TransportSnapshot,
+};
+use crate::media::{
+    delete_fx_library_item, extract_audio_file, import_local_samples, import_url_sample,
+    list_fx_library, save_trimmed_clip, ExtractedAudioClip, FxLibraryItem,
+};
+use crate::project::{
+    load_project_folder, save_project_folder, ProjectFile, ProjectLoadResult, ProjectSaveResult,
+};
+use crate::soundpacks::{
+    clear_active_filename, find_pack, install_pack, list_packs_in_dir, soundfonts_dir,
+    write_active_filename, SoundPackItem, SoundPackManager,
+};
+use crate::stems::{
+    check_song_import_tools, install_ytdlp, start_song_import, ImportedSongResult,
+    SongImportManager, SongImportRequest, SongImportToolsStatus,
+};
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Manager, State};
+
+fn validate_extension(path: &Path, allowed: &[&str], label: &str) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if allowed.iter().any(|a| *a == ext) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid {label} file extension (expected {}).",
+            allowed
+                .iter()
+                .map(|a| format!(".{a}"))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        ))
+    }
+}
+
+#[tauri::command]
+pub fn transport_play(engine: State<'_, AudioEngine>) -> TransportSnapshot {
+    engine.play()
+}
+
+#[tauri::command]
+pub fn transport_pause(engine: State<'_, AudioEngine>) -> TransportSnapshot {
+    engine.pause()
+}
+
+#[tauri::command]
+pub fn transport_stop(engine: State<'_, AudioEngine>) -> TransportSnapshot {
+    engine.stop()
+}
+
+#[tauri::command]
+pub fn transport_seek(beat: f64, engine: State<'_, AudioEngine>) -> TransportSnapshot {
+    engine.seek(beat)
+}
+
+#[tauri::command]
+pub fn transport_set_bpm(bpm: f32, engine: State<'_, AudioEngine>) -> TransportSnapshot {
+    engine.set_bpm(bpm)
+}
+
+#[tauri::command]
+pub fn transport_set_metronome(enabled: bool, engine: State<'_, AudioEngine>) -> TransportSnapshot {
+    engine.set_metronome(enabled)
+}
+
+#[tauri::command]
+pub fn transport_set_loop(
+    enabled: bool,
+    start_beat: f64,
+    end_beat: f64,
+    engine: State<'_, AudioEngine>,
+) -> TransportSnapshot {
+    engine.set_loop(enabled, start_beat, end_beat)
+}
+
+#[tauri::command]
+pub fn transport_get_snapshot(engine: State<'_, AudioEngine>) -> TransportSnapshot {
+    engine.snapshot()
+}
+
+#[tauri::command]
+pub fn audio_note_on(
+    channel: u8,
+    note: u8,
+    velocity: Option<u8>,
+    bank: Option<u16>,
+    program: u8,
+    is_drum: bool,
+    engine: State<'_, AudioEngine>,
+) {
+    let resolved_bank = bank.unwrap_or(if is_drum { 128 } else { 0 });
+    engine.note_on(channel, note, velocity.unwrap_or(105), resolved_bank, program, is_drum);
+}
+
+#[tauri::command]
+pub fn audio_note_off(channel: u8, note: u8, engine: State<'_, AudioEngine>) {
+    engine.note_off(channel, note);
+}
+
+#[tauri::command]
+pub fn audio_all_notes_off(engine: State<'_, AudioEngine>) {
+    engine.all_notes_off();
+}
+
+#[tauri::command]
+pub fn sequencer_sync_notes(notes: Vec<ScheduledNote>, engine: State<'_, AudioEngine>) {
+    engine.sync_sequencer_notes(notes);
+}
+
+#[tauri::command]
+pub fn audio_get_soundfont_status(engine: State<'_, AudioEngine>) -> SoundFontStatus {
+    engine.soundfont_status()
+}
+
+#[tauri::command]
+pub fn audio_list_soundfont_presets(engine: State<'_, AudioEngine>) -> Vec<SoundFontPresetInfo> {
+    engine.soundfont_presets()
+}
+
+#[tauri::command]
+pub async fn audio_load_soundfont(
+    path: String,
+    app: AppHandle,
+) -> Result<SoundFontStatus, String> {
+    let sf_path = PathBuf::from(path);
+    validate_extension(&sf_path, &["sf2"], "SoundFont")?;
+    tokio::task::spawn_blocking(move || {
+        let engine = app.state::<AudioEngine>();
+        engine.load_soundfont_path(&sf_path)
+    })
+    .await
+    .map_err(|e| format!("SoundFont loader worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn soundpack_list(
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> Result<Vec<SoundPackItem>, String> {
+    let dir = soundfonts_dir(&app)?;
+    Ok(list_packs_in_dir(&dir, &engine.soundfont_status()))
+}
+
+#[tauri::command]
+pub async fn soundpack_install(
+    pack_id: String,
+    app: AppHandle,
+    manager: State<'_, SoundPackManager>,
+    engine: State<'_, AudioEngine>,
+) -> Result<SoundFontStatus, String> {
+    install_pack(app, pack_id, &manager, &engine).await
+}
+
+#[tauri::command]
+pub fn soundpack_cancel(manager: State<'_, SoundPackManager>) {
+    manager.request_cancel();
+}
+
+#[tauri::command]
+pub fn soundpack_activate(
+    pack_id: String,
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> Result<SoundFontStatus, String> {
+    let def = find_pack(&pack_id).ok_or_else(|| format!("Unknown sound pack: {pack_id}"))?;
+    let dir = soundfonts_dir(&app)?;
+    let path = dir.join(def.filename);
+    if !path.is_file() {
+        return Err(format!("{} is not installed yet.", def.name));
+    }
+    let status = engine.load_soundfont_path(&path)?;
+    write_active_filename(&dir, def.filename);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn soundpack_use_builtin(
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> SoundFontStatus {
+    if let Ok(dir) = soundfonts_dir(&app) {
+        clear_active_filename(&dir);
+    }
+    engine.reset_to_fallback()
+}
+
+#[tauri::command]
+pub fn soundpack_uninstall(
+    pack_id: String,
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> Result<SoundFontStatus, String> {
+    let def = find_pack(&pack_id).ok_or_else(|| format!("Unknown sound pack: {pack_id}"))?;
+    let dir = soundfonts_dir(&app)?;
+    let path = dir.join(def.filename);
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("Failed to remove {}: {e}", def.filename))?;
+    }
+    let current = engine.soundfont_status();
+    if current
+        .name
+        .as_deref()
+        .map(|n| n.eq_ignore_ascii_case(def.filename))
+        .unwrap_or(false)
+    {
+        clear_active_filename(&dir);
+        return Ok(engine.reset_to_fallback());
+    }
+    Ok(current)
+}
+
+#[tauri::command]
+pub fn mic_list_devices() -> Vec<AudioInputDevice> {
+    list_input_devices()
+}
+
+#[tauri::command]
+pub fn mic_select_device(
+    device_name: Option<String>,
+    mic: State<'_, MicEngine>,
+) -> Result<MicStatus, String> {
+    mic.select_device(device_name)
+}
+
+#[tauri::command]
+pub fn mic_set_settings(gain: f32, monitor_enabled: bool, mic: State<'_, MicEngine>) {
+    mic.set_settings(gain, monitor_enabled);
+}
+
+#[tauri::command]
+pub fn mic_get_meter(mic: State<'_, MicEngine>) -> MicMeterSnapshot {
+    mic.meter_snapshot()
+}
+
+#[tauri::command]
+pub fn mic_start_recording(
+    track_id: String,
+    start_beat: f64,
+    app: AppHandle,
+    mic: State<'_, MicEngine>,
+) -> Result<ActiveRecordingInfo, String> {
+    let audio_dir = project_audio_dir(&app)?;
+    mic.start_recording(track_id, start_beat, audio_dir, app)
+}
+
+#[tauri::command]
+pub fn mic_stop_recording(
+    latency_offset_ms: f64,
+    bpm: f32,
+    mic: State<'_, MicEngine>,
+    engine: State<'_, AudioEngine>,
+) -> Result<Option<RecordedAudioClip>, String> {
+    match mic.stop_recording(latency_offset_ms, bpm)? {
+        Some((clip, samples)) => {
+            engine.cache_clip_samples(clip.file_path.clone(), samples, clip.sample_rate);
+            Ok(Some(clip))
+        }
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub fn audio_clips_sync(clips: Vec<ScheduledAudioClipInput>, engine: State<'_, AudioEngine>) {
+    engine.sync_audio_clips(clips);
+}
+
+#[tauri::command]
+pub fn audio_set_track_fx(bus: u8, params: FxParams, engine: State<'_, AudioEngine>) {
+    engine.set_track_fx(bus, params);
+}
+
+#[tauri::command]
+pub fn audio_preview_play(
+    file_path: String,
+    start_secs: f64,
+    end_secs: Option<f64>,
+    engine: State<'_, AudioEngine>,
+) -> Result<(), String> {
+    engine.preview_play(&file_path, start_secs, end_secs)
+}
+
+#[tauri::command]
+pub fn audio_preview_stop(engine: State<'_, AudioEngine>) {
+    engine.preview_stop();
+}
+
+#[tauri::command]
+pub async fn media_extract_audio(
+    source_path: String,
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> Result<ExtractedAudioClip, String> {
+    extract_audio_file(&app, &engine, &source_path).await
+}
+
+#[tauri::command]
+pub fn media_save_trimmed_clip(
+    source_wav: String,
+    name: String,
+    start_secs: f64,
+    end_secs: f64,
+    to_library: bool,
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> Result<FxLibraryItem, String> {
+    save_trimmed_clip(&app, &engine, &source_wav, &name, start_secs, end_secs, to_library)
+}
+
+#[tauri::command]
+pub async fn fx_library_list(app: AppHandle) -> Result<Vec<FxLibraryItem>, String> {
+    tokio::task::spawn_blocking(move || list_fx_library(&app))
+        .await
+        .map_err(|e| format!("FX library worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn fx_library_import_files(
+    paths: Vec<String>,
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> Result<Vec<FxLibraryItem>, String> {
+    import_local_samples(&app, &engine, paths).await
+}
+
+#[tauri::command]
+pub async fn fx_library_import_url(
+    url: String,
+    custom_name: Option<String>,
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> Result<FxLibraryItem, String> {
+    import_url_sample(&app, &engine, &url, custom_name).await
+}
+
+#[tauri::command]
+pub fn fx_library_delete(file_path: String, app: AppHandle) -> Result<(), String> {
+    delete_fx_library_item(&app, &file_path)
+}
+
+#[tauri::command]
+pub fn mixer_set_track(
+    bus: u8,
+    volume: f32,
+    pan: f32,
+    muted: bool,
+    solo: bool,
+    engine: State<'_, AudioEngine>,
+) {
+    engine.set_track_mix(bus, volume, pan, muted, solo);
+}
+
+#[tauri::command]
+pub fn mixer_set_master_volume(volume: f32, engine: State<'_, AudioEngine>) {
+    engine.set_master_volume(volume);
+}
+
+#[tauri::command]
+pub fn mixer_get_master_meter(engine: State<'_, AudioEngine>) -> MasterMeterSnapshot {
+    engine.master_meter_snapshot()
+}
+
+#[tauri::command]
+pub async fn export_project_mp3(
+    dest_path: String,
+    request: MixdownRequest,
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> Result<ExportResult, String> {
+    validate_extension(&PathBuf::from(&dest_path), &["mp3"], "MP3 export")?;
+    export_project_to_mp3(app, &engine, dest_path, request).await
+}
+
+#[tauri::command]
+pub async fn project_save(
+    folder_path: String,
+    project: ProjectFile,
+    app: AppHandle,
+) -> Result<ProjectSaveResult, String> {
+    if folder_path.trim().is_empty() {
+        return Err("Project folder path cannot be empty.".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        let engine = app.state::<AudioEngine>();
+        save_project_folder(&PathBuf::from(folder_path), project, Some(&engine))
+    })
+    .await
+    .map_err(|e| format!("Project save worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn project_load(
+    folder_path: String,
+    app: AppHandle,
+) -> Result<ProjectLoadResult, String> {
+    if folder_path.trim().is_empty() {
+        return Err("Project folder path cannot be empty.".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        let engine = app.state::<AudioEngine>();
+        load_project_folder(&PathBuf::from(folder_path), Some(&engine))
+    })
+    .await
+    .map_err(|e| format!("Project load worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn audio_set_project_dir(
+    project_dir: Option<String>,
+    engine: State<'_, AudioEngine>,
+) {
+    let dir_buf = project_dir.map(PathBuf::from);
+    engine.set_project_dir(dir_buf.as_deref());
+}
+
+#[tauri::command]
+pub fn audio_cache_stats(
+    project_dir: Option<String>,
+    engine: State<'_, AudioEngine>,
+) -> AudioCacheStats {
+    let dir_buf = project_dir.map(PathBuf::from);
+    engine.audio_cache_stats(dir_buf.as_deref())
+}
+
+#[tauri::command]
+pub fn audio_cache_clear(
+    project_dir: Option<String>,
+    engine: State<'_, AudioEngine>,
+) -> ClearAudioCacheResult {
+    let dir_buf = project_dir.map(PathBuf::from);
+    engine.clear_audio_cache(dir_buf.as_deref())
+}
+
+#[tauri::command]
+pub async fn song_import_check_tools(app: AppHandle) -> SongImportToolsStatus {
+    check_song_import_tools(app).await
+}
+
+#[tauri::command]
+pub async fn song_import_install_ytdlp(app: AppHandle) -> Result<SongImportToolsStatus, String> {
+    install_ytdlp(app).await
+}
+
+#[tauri::command]
+pub async fn song_import_start(
+    request: SongImportRequest,
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+    manager: State<'_, SongImportManager>,
+) -> Result<ImportedSongResult, String> {
+    start_song_import(app, &engine, &manager, request).await
+}
+
+#[tauri::command]
+pub fn song_import_cancel(manager: State<'_, SongImportManager>) {
+    manager.cancel();
+}
+
+#[tauri::command]
+pub async fn analyze_song_track(path: String) -> Result<SongAnalysisResult, String> {
+    tokio::task::spawn_blocking(move || analyze_audio_file(&PathBuf::from(path)))
+        .await
+        .map_err(|e| format!("Audio analysis worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn keybinds_load_config(app: AppHandle) -> Result<Option<String>, String> {
+    let path = crate::keybinds::keybinds_config_path(&app)?;
+    crate::keybinds::load_keybinds_json_from_path(&path)
+}
+
+#[tauri::command]
+pub fn keybinds_save_config(app: AppHandle, json: String) -> Result<(), String> {
+    let path = crate::keybinds::keybinds_config_path(&app)?;
+    crate::keybinds::save_keybinds_json_to_path(&path, &json)
+}
+
+#[tauri::command]
+pub fn keybinds_export_file(path: String, json: String) -> Result<(), String> {
+    let target = PathBuf::from(path);
+    validate_extension(&target, &["json"], "keybinds")?;
+    crate::keybinds::save_keybinds_json_to_path(&target, &json)
+}
+
+#[tauri::command]
+pub fn keybinds_import_file(path: String) -> Result<String, String> {
+    let target = PathBuf::from(&path);
+    validate_extension(&target, &["json"], "keybinds")?;
+    crate::keybinds::load_keybinds_json_from_path(&target)?
+        .ok_or_else(|| format!("Keybinds file not found: {path}"))
+}

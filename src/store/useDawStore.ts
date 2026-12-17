@@ -1,0 +1,2060 @@
+import { ask, open } from "@tauri-apps/plugin-dialog";
+import { create } from "zustand";
+import { audioApi, isTauriRuntime } from "../lib/audioApi";
+import {
+  buildFxParamsFromPreset,
+  createFxSlot,
+  FX_PRESETS,
+  MAX_FX_SLOTS,
+  normalizeFxParams,
+} from "../lib/fxCatalog";
+import {
+  drumNoteToLabel,
+  getInstrumentById,
+  midiToNoteName,
+  setLoadedSoundFontPresets,
+} from "../lib/instruments";
+import { liveRecordingBuffer } from "../lib/liveRecordingBuffer";
+import { playbackClock } from "../lib/playbackClock";
+import { DEFAULT_FX, DEFAULT_MIC, TRACK_PRESETS } from "../lib/presets";
+import {
+  createBlankProject,
+  getStarterTemplateById,
+  type StarterTemplateId,
+} from "../templates";
+import type {
+  AudioClip,
+  AudioInputDevice,
+  ChordMode,
+  FxEffectType,
+  FxLibraryItem,
+  FxParams,
+  FxSlot,
+  ImportedSongResult,
+  LiveRecordingClip,
+  MicLivePeaksEvent,
+  MicSettings,
+  MixdownRequest,
+  ProjectFile,
+  ScheduledAudioClipInput,
+  ScheduledNote,
+  SoundFontPresetInfo,
+  SoundFontStatus,
+  Track,
+  TrackNote,
+  TrackPreset,
+} from "../types/daw";
+
+const MAX_HISTORY = 50;
+export const TOTAL_BARS = 32;
+export const BEATS_PER_BAR = 4;
+export const TOTAL_BEATS = TOTAL_BARS * BEATS_PER_BAR;
+export const SNAP_SUBDIVISION_BEATS = 0.25; // 16th-note snap grid
+
+/** Computes an audio clip's beat duration, locking to originalBpm when syncToBpm is enabled. */
+export function getAudioClipDurationBeats(
+  clip: Pick<AudioClip, "durationSecs" | "originalBpm" | "syncToBpm">,
+  projectBpm: number
+): number {
+  const refBpm =
+    clip.syncToBpm && clip.originalBpm && clip.originalBpm > 1
+      ? clip.originalBpm
+      : Math.max(40, projectBpm || 120);
+  return Math.max(0.05, clip.durationSecs || 0) * (refBpm / 60);
+}
+
+/** Computes dynamic bar count so full 3–5 min imported songs never clip at Bar 32. */
+export function computeTimelineTotalBars(tracks: Track[], bpm: number): number {
+  let longestBeat = TOTAL_BEATS;
+  for (const track of tracks) {
+    for (const n of track.notes) {
+      const end = n.startBeat + n.durationBeats;
+      if (end > longestBeat) longestBeat = end;
+    }
+    for (const clip of track.audioClips) {
+      const end = clip.startBeat + getAudioClipDurationBeats(clip, bpm);
+      if (end > longestBeat) longestBeat = end;
+    }
+  }
+  const neededBars = Math.ceil(longestBeat / BEATS_PER_BAR) + 4;
+  return Math.max(TOTAL_BARS, Math.min(512, neededBars));
+}
+
+interface HistorySnapshot {
+  tracks: Track[];
+  selectedTrackId: string | null;
+  bpm: number;
+}
+
+export type DockTab = "instrument" | "fx" | "extractor" | "library" | "plugins";
+
+interface DawState {
+  // Musical project state (participates in Undo/Redo)
+  tracks: Track[];
+  selectedTrackId: string | null;
+  selectedNoteId: string | null;
+  selectedClipId: string | null;
+  bpm: number;
+  musicalKey: string | null;
+  highlightScaleKeys: boolean;
+  masterVolume: number; // 0..100
+  projectName: string;
+  projectDir: string | null;
+  isDirty: boolean;
+
+  // Transport & UI state (low-frequency flags only — playhead lives in playbackClock)
+  isPlaying: boolean;
+  isRecording: boolean;
+  metronomeEnabled: boolean;
+  loopEnabled: boolean;
+  loopStartBeat: number;
+  loopEndBeat: number;
+  snapEnabled: boolean;
+  zoom: number; // pixels per beat (24..128)
+  audioBackend: string;
+  soundfont: SoundFontStatus;
+  soundfontPresets: SoundFontPresetInfo[];
+  micDevices: AudioInputDevice[];
+  liveRecording: LiveRecordingClip | null;
+  toastMessage: string | null;
+  activeDockTab: DockTab;
+
+  // Undo / Redo stacks
+  past: HistorySnapshot[];
+  future: HistorySnapshot[];
+
+  // Actions
+  initAudioSync: () => Promise<void>;
+  togglePlay: () => Promise<void>;
+  stopTransport: () => Promise<void>;
+  toggleRecord: () => void;
+  toggleMetronome: () => Promise<void>;
+  setLoopRegion: (
+    enabled: boolean,
+    startBeat?: number,
+    endBeat?: number
+  ) => Promise<void>;
+  toggleLoop: () => Promise<void>;
+  seekToBeat: (beat: number) => Promise<void>;
+  setBpm: (bpm: number, recordHistory?: boolean) => Promise<void>;
+  setMusicalKey: (key: string | null) => void;
+  toggleHighlightScaleKeys: () => void;
+  toggleSnap: () => void;
+  setZoom: (zoom: number) => void;
+
+  selectTrack: (trackId: string) => void;
+  setActiveDockTab: (tab: DockTab) => void;
+  renameProject: (name: string) => void;
+  selectNote: (noteId: string | null) => void;
+  selectClip: (clipId: string | null) => void;
+  addTrack: (preset: TrackPreset) => void;
+  removeTrack: (trackId: string) => void;
+  renameTrack: (trackId: string, name: string) => void;
+  setTrackInstrument: (trackId: string, instrumentId: string) => void;
+  setTrackDockOptions: (
+    trackId: string,
+    patch: Partial<{
+      octave: number;
+      strumEnabled: boolean;
+      oneKeyChords: boolean;
+      chordMode: ChordMode;
+    }>
+  ) => void;
+  toggleMute: (trackId: string) => void;
+  toggleSolo: (trackId: string) => void;
+  setTrackVolume: (trackId: string, volume: number) => void;
+  setTrackPan: (trackId: string, pan: number) => void;
+  setMasterVolume: (volume: number) => void;
+  updateTrackFx: (trackId: string, patch: Partial<FxParams>) => void;
+  addTrackFxSlot: (trackId: string, effect: FxEffectType) => void;
+  removeTrackFxSlot: (trackId: string, slotId: string) => void;
+  updateTrackFxSlot: (
+    trackId: string,
+    slotId: string,
+    patch: Partial<Omit<FxSlot, "id" | "effect">>
+  ) => void;
+  moveTrackFxSlot: (
+    trackId: string,
+    slotId: string,
+    direction: -1 | 1
+  ) => void;
+  applyTrackFxPreset: (trackId: string, presetId: string) => void;
+  clearTrackFx: (trackId: string) => void;
+  updateTrackMic: (trackId: string, patch: Partial<MicSettings>) => void;
+  buildMixdownRequest: (bitrateKbps?: number) => MixdownRequest;
+  saveProject: (saveAs?: boolean) => Promise<void>;
+  openProject: () => Promise<void>;
+  loadTemplate: (templateId: StarterTemplateId) => Promise<boolean>;
+  importSongStems: (
+    result: ImportedSongResult,
+    options?: { applyDetectedBpm?: boolean; includeMidiTracks?: boolean }
+  ) => Promise<void>;
+  refreshMicDevices: () => Promise<void>;
+  selectMicDevice: (trackId: string, deviceName: string | null) => Promise<void>;
+  appendLiveRecordingPeaks: (ev: MicLivePeaksEvent) => void;
+
+  // Live recording & note/clip editing
+  recordNotes: (
+    trackId: string,
+    entries: Array<{
+      pitch: number;
+      startBeat: number;
+      durationBeats: number;
+      velocity?: number;
+      label?: string;
+    }>
+  ) => void;
+  addQuickNote: (trackId: string, rawBeat: number) => void;
+  moveNote: (
+    trackId: string,
+    noteId: string,
+    newStartBeat: number,
+    commitHistory?: boolean,
+    syncNow?: boolean
+  ) => void;
+  moveAudioClip: (
+    trackId: string,
+    clipId: string,
+    newStartBeat: number,
+    commitHistory?: boolean,
+    syncNow?: boolean
+  ) => void;
+  trimAudioClip: (
+    trackId: string,
+    clipId: string,
+    nextStartBeat: number,
+    nextTrimStartSecs: number,
+    nextDurationSecs: number,
+    syncNow?: boolean
+  ) => void;
+  commitSequencerSync: () => void;
+  deleteAudioClip: (trackId: string, clipId: string) => void;
+  toggleClipSyncToBpm: (trackId: string, clipId: string) => void;
+  setClipPitchSemitones: (
+    trackId: string,
+    clipId: string,
+    semitones: number,
+    recordHistory?: boolean
+  ) => void;
+  dropFxClipOnTimeline: (item: FxLibraryItem, targetTrackId?: string) => void;
+  pushHistoryCheckpoint: () => void;
+  deleteNote: (trackId: string, noteId: string) => void;
+  clearTrackNotes: (trackId: string) => void;
+
+  undo: () => void;
+  redo: () => void;
+  setSoundFontStatus: (status: SoundFontStatus) => void;
+  refreshSoundFontPresets: () => Promise<void>;
+  showToast: (message: string) => void;
+  clearToast: () => void;
+}
+
+let nextIdCounter = 100;
+function makeId(prefix: string): string {
+  nextIdCounter += 1;
+  return `${prefix}-${nextIdCounter}`;
+}
+
+export function snapBeat(
+  beat: number,
+  snapEnabled: boolean,
+  maxBeats: number = TOTAL_BEATS
+): number {
+  const upper = Math.max(TOTAL_BEATS, maxBeats) - 0.25;
+  const safe = Math.max(0, Math.min(upper, beat));
+  if (!snapEnabled) {
+    return Math.round(safe * 100) / 100;
+  }
+  return Math.round(safe / SNAP_SUBDIVISION_BEATS) * SNAP_SUBDIVISION_BEATS;
+}
+
+function cloneTracks(tracks: Track[]): Track[] {
+  return tracks.map((t) => ({
+    ...t,
+    notes: t.notes.map((n) => ({ ...n })),
+    audioClips: t.audioClips.map((c) => ({ ...c, peaks: [...c.peaks] })),
+    fx: {
+      ...t.fx,
+      slots: t.fx.slots ? t.fx.slots.map((s) => ({ ...s })) : undefined,
+    },
+    mic: { ...t.mic },
+  }));
+}
+
+function makeSnapshot(
+  state: Pick<DawState, "tracks" | "selectedTrackId" | "bpm">
+): HistorySnapshot {
+  return {
+    tracks: cloneTracks(state.tracks),
+    selectedTrackId: state.selectedTrackId,
+    bpm: state.bpm,
+  };
+}
+
+function pushPast(state: DawState): HistorySnapshot[] {
+  const next = [...state.past, makeSnapshot(state)];
+  return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
+}
+
+/** Compiles all instrument tracks into a flat sorted list for Rust's lock-free sequencer.
+ * Volume, Pan, Mute, and Solo are applied in real time on each bus inside Rust's SharedMixer. */
+function buildScheduledNotes(tracks: Track[]): ScheduledNote[] {
+  const scheduled: ScheduledNote[] = [];
+
+  for (const track of tracks) {
+    if (track.preset === "mic" || track.preset === "fx") continue;
+
+    const inst = getInstrumentById(track.instrumentId);
+
+    for (const note of track.notes) {
+      scheduled.push({
+        channel: track.midiChannel,
+        bank: inst.bank,
+        program: inst.program,
+        isDrum: inst.isDrum,
+        note: note.pitch,
+        velocity: Math.max(1, Math.min(127, Math.round(note.velocity))),
+        startBeat: note.startBeat,
+        durationBeats: note.durationBeats,
+      });
+    }
+  }
+
+  scheduled.sort((a, b) => a.startBeat - b.startBeat);
+  return scheduled;
+}
+
+function buildScheduledAudioClips(tracks: Track[]): ScheduledAudioClipInput[] {
+  const scheduled: ScheduledAudioClipInput[] = [];
+
+  for (const track of tracks) {
+    if (track.audioClips.length === 0) continue;
+
+    for (const clip of track.audioClips) {
+      scheduled.push({
+        clipId: clip.id,
+        filePath: clip.filePath,
+        startBeat: clip.startBeat,
+        trimStartSecs: clip.trimStartSecs,
+        durationSecs: clip.durationSecs,
+        gain: 1.0,
+        trackBus: track.midiChannel,
+        originalBpm: clip.originalBpm ?? null,
+        syncToBpm: Boolean(clip.syncToBpm),
+        pitchSemitones: clip.pitchSemitones ?? 0,
+      });
+    }
+  }
+  return scheduled;
+}
+
+function syncAllTrackFx(tracks: Track[]): void {
+  for (const track of tracks) {
+    audioApi.setTrackFx(track.midiChannel, track.fx);
+  }
+}
+
+function syncAllTrackMix(tracks: Track[]): void {
+  // Reset any unused bus slots so removed tracks don't leave stale solo flags.
+  const activeBuses = new Set<number>();
+  for (const track of tracks) {
+    const bus = track.midiChannel;
+    activeBuses.add(bus);
+    audioApi.setTrackMix(bus, track.volume, track.pan, track.muted, track.solo);
+  }
+  for (let bus = 0; bus < 16; bus++) {
+    if (!activeBuses.has(bus)) {
+      audioApi.setTrackMix(bus, 85, 0, false, false);
+    }
+  }
+}
+
+function syncSequencer(tracks: Track[]): void {
+  audioApi.syncSequencerNotes(buildScheduledNotes(tracks));
+  audioApi.syncAudioClips(buildScheduledAudioClips(tracks));
+  syncAllTrackFx(tracks);
+  syncAllTrackMix(tracks);
+}
+
+function findArmedMicTrack(
+  tracks: Track[],
+  selectedTrackId: string | null
+): Track | null {
+  const selected = tracks.find((t) => t.id === selectedTrackId);
+  if (selected && selected.preset === "mic" && selected.mic.armed) {
+    return selected;
+  }
+  return tracks.find((t) => t.preset === "mic" && t.mic.armed) ?? null;
+}
+
+let livePeaksListenerReady = false;
+
+function pickNextChannel(tracks: Track[]): number {
+  const used = new Set(tracks.map((t) => t.midiChannel));
+  for (let ch = 0; ch < 16; ch++) {
+    if (ch === 9) continue; // Channel 9 is GM drums
+    if (!used.has(ch)) return ch;
+  }
+  return 0;
+}
+
+const INITIAL_PROJECT = createBlankProject();
+const INITIAL_TRACKS: Track[] = INITIAL_PROJECT.tracks;
+
+let toastTimer: number | null = null;
+
+export const useDawStore = create<DawState>((set, get) => ({
+  tracks: INITIAL_TRACKS,
+  selectedTrackId: INITIAL_TRACKS[0].id,
+  selectedNoteId: null,
+  selectedClipId: null,
+  bpm: INITIAL_PROJECT.bpm,
+  masterVolume: INITIAL_PROJECT.masterVolume,
+  projectName: INITIAL_PROJECT.name,
+  projectDir: null,
+  isDirty: false,
+  activeDockTab: "instrument",
+
+  isPlaying: false,
+  isRecording: false,
+  metronomeEnabled: true,
+  loopEnabled: false,
+  loopStartBeat: 0,
+  loopEndBeat: 16,
+  snapEnabled: true,
+  zoom: 64,
+  audioBackend: "initializing",
+  soundfont: {
+    loaded: false,
+    name: null,
+    path: null,
+    label: "Checking SoundFont...",
+    presetCount: 0,
+    drumKitCount: 0,
+  },
+  soundfontPresets: [],
+  micDevices: [],
+  liveRecording: null,
+  toastMessage: null,
+  musicalKey: null,
+  highlightScaleKeys: true,
+
+  past: [],
+  future: [],
+
+  initAudioSync: async () => {
+    try {
+      const snap = await audioApi.getSnapshot();
+      playbackClock.applySnapshot(snap);
+      syncSequencer(get().tracks);
+      audioApi.setMasterVolume(get().masterVolume);
+      set({
+        isPlaying: snap.isPlaying,
+        bpm: Math.round(snap.bpm),
+        metronomeEnabled: snap.metronomeEnabled,
+        loopEnabled: snap.loopEnabled ?? false,
+        loopStartBeat: snap.loopStartBeat ?? 0,
+        loopEndBeat: snap.loopEndBeat ?? 16,
+        audioBackend: snap.audioBackend,
+        soundfont: snap.soundfont,
+      });
+      await get().refreshSoundFontPresets();
+    } catch {
+      set({ audioBackend: "offline" });
+    }
+
+    await get().refreshMicDevices();
+
+    if (!livePeaksListenerReady) {
+      livePeaksListenerReady = true;
+      void audioApi.onMicLivePeaks((ev) => {
+        get().appendLiveRecordingPeaks(ev);
+      });
+    }
+  },
+
+  togglePlay: async () => {
+    const currentlyPlaying = get().isPlaying;
+    if (currentlyPlaying && get().liveRecording) {
+      const live = get().liveRecording!;
+      const track = get().tracks.find((t) => t.id === live.trackId);
+      const offsetMs = track?.mic.latencyOffsetMs ?? 0;
+      const bpm = get().bpm;
+      liveRecordingBuffer.clear();
+      set({ liveRecording: null, isRecording: false });
+      try {
+        const finalized = await audioApi.stopMicRecording(offsetMs, bpm);
+        if (finalized) {
+          set((state) => {
+            const nextTracks = state.tracks.map((t) =>
+              t.id === live.trackId
+                ? {
+                    ...t,
+                    audioClips: [
+                      ...t.audioClips,
+                      {
+                        ...finalized,
+                        originalBpm: bpm,
+                        syncToBpm: false,
+                        pitchSemitones: 0,
+                      },
+                    ],
+                  }
+                : t
+            );
+            syncSequencer(nextTracks);
+            return {
+              past: pushPast(state),
+              future: [],
+              tracks: nextTracks,
+              selectedClipId: finalized.id,
+              isDirty: true,
+            };
+          });
+          get().showToast(`Saved ${finalized.name}.wav to audio/`);
+        }
+      } catch (err) {
+        get().showToast(`Mic recording stop error: ${String(err)}`);
+      }
+    }
+
+    const snap = currentlyPlaying
+      ? await audioApi.pause()
+      : await audioApi.play();
+    playbackClock.applySnapshot(snap);
+    set({
+      isPlaying: snap.isPlaying,
+      audioBackend: snap.audioBackend,
+      soundfont: snap.soundfont,
+    });
+  },
+
+  stopTransport: async () => {
+    if (get().liveRecording) {
+      const live = get().liveRecording!;
+      const track = get().tracks.find((t) => t.id === live.trackId);
+      const offsetMs = track?.mic.latencyOffsetMs ?? 0;
+      const bpm = get().bpm;
+      liveRecordingBuffer.clear();
+      set({ liveRecording: null });
+      try {
+        const finalized = await audioApi.stopMicRecording(offsetMs, bpm);
+        if (finalized) {
+          set((state) => {
+            const nextTracks = state.tracks.map((t) =>
+              t.id === live.trackId
+                ? {
+                    ...t,
+                    audioClips: [
+                      ...t.audioClips,
+                      {
+                        ...finalized,
+                        originalBpm: bpm,
+                        syncToBpm: false,
+                        pitchSemitones: 0,
+                      },
+                    ],
+                  }
+                : t
+            );
+            syncSequencer(nextTracks);
+            return {
+              past: pushPast(state),
+              future: [],
+              tracks: nextTracks,
+              selectedClipId: finalized.id,
+              isDirty: true,
+            };
+          });
+          get().showToast(`Saved ${finalized.name}.wav to audio/`);
+        }
+      } catch (err) {
+        get().showToast(`Mic recording stop error: ${String(err)}`);
+      }
+    }
+
+    const snap = await audioApi.stop();
+    playbackClock.applySnapshot(snap);
+    set({
+      isPlaying: false,
+      isRecording: false,
+      audioBackend: snap.audioBackend,
+    });
+  },
+
+  toggleRecord: () => {
+    const nextRecording = !get().isRecording;
+    set({ isRecording: nextRecording });
+
+    if (nextRecording) {
+      const armedMic = findArmedMicTrack(get().tracks, get().selectedTrackId);
+      const startRecordFlow = async () => {
+        if (!get().isPlaying) {
+          await get().togglePlay();
+        }
+        if (armedMic && !get().liveRecording) {
+          audioApi.setMicSettings(armedMic.mic.gain, armedMic.mic.monitor);
+          const startBeat = playbackClock.getBeat();
+          try {
+            const info = await audioApi.startMicRecording(
+              armedMic.id,
+              startBeat
+            );
+            liveRecordingBuffer.reset(info.clipId);
+            set({
+              liveRecording: {
+                clipId: info.clipId,
+                trackId: info.trackId,
+                name: info.fileName.replace(/\.wav$/i, ""),
+                startBeat: info.startBeat,
+                durationSecs: 0,
+                peaks: [],
+              },
+            });
+          } catch (err) {
+            get().showToast(`Microphone error: ${String(err)}`);
+          }
+        }
+      };
+      void startRecordFlow();
+    } else if (get().liveRecording) {
+      const live = get().liveRecording!;
+      const track = get().tracks.find((t) => t.id === live.trackId);
+      const offsetMs = track?.mic.latencyOffsetMs ?? 0;
+      const bpm = get().bpm;
+      liveRecordingBuffer.clear();
+      set({ liveRecording: null });
+      void audioApi
+        .stopMicRecording(offsetMs, bpm)
+        .then((finalized) => {
+          if (!finalized) return;
+          set((state) => {
+            const nextTracks = state.tracks.map((t) =>
+              t.id === live.trackId
+                ? {
+                    ...t,
+                    audioClips: [
+                      ...t.audioClips,
+                      {
+                        ...finalized,
+                        originalBpm: bpm,
+                        syncToBpm: false,
+                        pitchSemitones: 0,
+                      },
+                    ],
+                  }
+                : t
+            );
+            syncSequencer(nextTracks);
+            return {
+              past: pushPast(state),
+              future: [],
+              tracks: nextTracks,
+              selectedClipId: finalized.id,
+              isDirty: true,
+            };
+          });
+          get().showToast(`Saved ${finalized.name}.wav to audio/`);
+        })
+        .catch((err) => {
+          get().showToast(`Mic recording stop error: ${String(err)}`);
+        });
+    }
+  },
+
+  toggleMetronome: async () => {
+    const next = !get().metronomeEnabled;
+    const snap = await audioApi.setMetronome(next);
+    set({ metronomeEnabled: snap.metronomeEnabled });
+  },
+
+  setLoopRegion: async (enabled: boolean, startBeat?: number, endBeat?: number) => {
+    const nextStart = startBeat ?? get().loopStartBeat;
+    const nextEnd = endBeat ?? get().loopEndBeat;
+    const snap = await audioApi.setLoop(enabled, nextStart, nextEnd);
+    playbackClock.applySnapshot(snap);
+    set({
+      loopEnabled: snap.loopEnabled,
+      loopStartBeat: snap.loopStartBeat,
+      loopEndBeat: snap.loopEndBeat,
+    });
+  },
+
+  toggleLoop: async () => {
+    const { loopEnabled, loopStartBeat, loopEndBeat } = get();
+    await get().setLoopRegion(!loopEnabled, loopStartBeat, loopEndBeat);
+  },
+
+  seekToBeat: async (beat: number) => {
+    const { snapEnabled, tracks, bpm } = get();
+    const maxBeats = computeTimelineTotalBars(tracks, bpm) * BEATS_PER_BAR;
+    const target = snapEnabled ? Math.round(beat * 2) / 2 : beat;
+    const clamped = Math.max(0, Math.min(maxBeats, target));
+    playbackClock.setLocalBeat(clamped);
+    const snap = await audioApi.seek(clamped);
+    playbackClock.applySnapshot(snap);
+  },
+
+  setBpm: async (bpm: number, recordHistory = true) => {
+    const clamped = Math.round(Math.min(240, Math.max(40, bpm)));
+    const prev = get().bpm;
+    if (clamped === prev) return;
+    if (recordHistory) {
+      set((state) => ({
+        past: pushPast(state),
+        future: [],
+        bpm: clamped,
+        isDirty: true,
+      }));
+    } else {
+      set({ bpm: clamped, isDirty: true });
+    }
+    const snap = await audioApi.setBpm(clamped);
+    playbackClock.applySnapshot(snap);
+  },
+
+  setMusicalKey: (key: string | null) =>
+    set({ musicalKey: key, isDirty: true }),
+
+  toggleHighlightScaleKeys: () =>
+    set((state) => ({ highlightScaleKeys: !state.highlightScaleKeys })),
+
+  toggleSnap: () => set((state) => ({ snapEnabled: !state.snapEnabled })),
+
+  setZoom: (zoom: number) =>
+    set({ zoom: Math.round(Math.min(128, Math.max(24, zoom))) }),
+
+  selectTrack: (trackId: string) =>
+    set({ selectedTrackId: trackId, selectedNoteId: null, selectedClipId: null }),
+
+  setActiveDockTab: (tab: DockTab) => set({ activeDockTab: tab }),
+
+  renameProject: (name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    set((state) =>
+      state.projectName === trimmed
+        ? state
+        : { projectName: trimmed, isDirty: true }
+    );
+  },
+
+  selectNote: (noteId: string | null) =>
+    set({ selectedNoteId: noteId, selectedClipId: null }),
+
+  selectClip: (clipId: string | null) =>
+    set({ selectedClipId: clipId, selectedNoteId: null }),
+
+  addTrack: (preset: TrackPreset) => {
+    const meta = TRACK_PRESETS[preset];
+    const inst = getInstrumentById(meta.defaultInstrumentId);
+    set((state) => {
+      const sameCount = state.tracks.filter((t) => t.preset === preset).length;
+      const newTrack: Track = {
+        id: makeId(`track-${preset}`),
+        name: sameCount === 0 ? meta.label : `${meta.label} ${sameCount + 1}`,
+        preset,
+        instrumentId: inst.id,
+        midiChannel: inst.isDrum ? 9 : pickNextChannel(state.tracks),
+        color: meta.color,
+        muted: false,
+        solo: false,
+        volume: 84,
+        pan: 0,
+        octave: inst.defaultOctave,
+        strumEnabled: inst.defaultStrum,
+        oneKeyChords: false,
+        chordMode: "auto",
+        notes: [],
+        audioClips: [],
+        fx: { ...DEFAULT_FX },
+        mic: { ...DEFAULT_MIC },
+      };
+      const nextTracks = [...state.tracks, newTrack];
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        selectedTrackId: newTrack.id,
+        selectedNoteId: null,
+        isDirty: true,
+      };
+    });
+  },
+
+  removeTrack: (trackId: string) => {
+    set((state) => {
+      const remaining = state.tracks.filter((t) => t.id !== trackId);
+      const nextSelected =
+        state.selectedTrackId === trackId
+          ? remaining[0]?.id ?? null
+          : state.selectedTrackId;
+      syncSequencer(remaining);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: remaining,
+        selectedTrackId: nextSelected,
+        selectedNoteId: null,
+        isDirty: true,
+      };
+    });
+  },
+
+  renameTrack: (trackId: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    set((state) => ({
+      past: pushPast(state),
+      future: [],
+      tracks: state.tracks.map((t) =>
+        t.id === trackId ? { ...t, name: trimmed } : t
+      ),
+      isDirty: true,
+    }));
+  },
+
+  setTrackInstrument: (trackId: string, instrumentId: string) => {
+    const inst = getInstrumentById(instrumentId);
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        return {
+          ...t,
+          instrumentId: inst.id,
+          color: inst.color,
+          octave: inst.defaultOctave,
+          strumEnabled: inst.defaultStrum,
+        };
+      });
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  setTrackDockOptions: (trackId, patch) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        const nextOctave =
+          patch.octave !== undefined
+            ? Math.max(2, Math.min(6, patch.octave))
+            : t.octave;
+        return { ...t, ...patch, octave: nextOctave };
+      }),
+    }));
+  },
+
+  toggleMute: (trackId: string) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, muted: !t.muted } : t
+      );
+      syncAllTrackMix(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  toggleSolo: (trackId: string) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, solo: !t.solo } : t
+      );
+      syncAllTrackMix(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  setTrackVolume: (trackId: string, volume: number) => {
+    const clamped = Math.round(Math.min(100, Math.max(0, volume)));
+    set((state) => {
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, volume: clamped } : t
+      );
+      syncAllTrackMix(nextTracks);
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  setTrackPan: (trackId: string, pan: number) => {
+    const clamped = Math.round(Math.min(100, Math.max(-100, pan)));
+    set((state) => {
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, pan: clamped } : t
+      );
+      syncAllTrackMix(nextTracks);
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  setMasterVolume: (volume: number) => {
+    const clamped = Math.round(Math.min(100, Math.max(0, volume)));
+    audioApi.setMasterVolume(clamped);
+    set({ masterVolume: clamped, isDirty: true });
+  },
+
+  updateTrackFx: (trackId: string, patch: Partial<FxParams>) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, fx: { ...t.fx, ...patch } } : t
+      );
+      const updated = nextTracks.find((t) => t.id === trackId);
+      if (updated) {
+        audioApi.setTrackFx(updated.midiChannel, updated.fx);
+      }
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  addTrackFxSlot: (trackId: string, effect: FxEffectType) => {
+    let full = false;
+    set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target) return state;
+      const normalized = normalizeFxParams(target.fx);
+      const existing = normalized.slots ?? [];
+      if (existing.length >= MAX_FX_SLOTS) {
+        full = true;
+        return state;
+      }
+      const nextFx: FxParams = {
+        ...normalized,
+        bypassed: false,
+        slots: [...existing, createFxSlot(effect)],
+      };
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, fx: nextFx } : t
+      );
+      audioApi.setTrackFx(target.midiChannel, nextFx);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+    if (full) {
+      get().showToast(`FX Chain full (max ${MAX_FX_SLOTS} effects per track).`);
+    }
+  },
+
+  removeTrackFxSlot: (trackId: string, slotId: string) => {
+    set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target) return state;
+      const normalized = normalizeFxParams(target.fx);
+      const nextSlots = (normalized.slots ?? []).filter((s) => s.id !== slotId);
+      const nextFx: FxParams = { ...normalized, slots: nextSlots };
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, fx: nextFx } : t
+      );
+      audioApi.setTrackFx(target.midiChannel, nextFx);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  updateTrackFxSlot: (trackId, slotId, patch) => {
+    set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target) return state;
+      const normalized = normalizeFxParams(target.fx);
+      const nextSlots = (normalized.slots ?? []).map((s) =>
+        s.id === slotId ? { ...s, ...patch } : s
+      );
+      const nextFx: FxParams = { ...normalized, slots: nextSlots };
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, fx: nextFx } : t
+      );
+      audioApi.setTrackFx(target.midiChannel, nextFx);
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  moveTrackFxSlot: (trackId, slotId, direction) => {
+    set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target) return state;
+      const normalized = normalizeFxParams(target.fx);
+      const slots = [...(normalized.slots ?? [])];
+      const idx = slots.findIndex((s) => s.id === slotId);
+      const nextIdx = idx + direction;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= slots.length) return state;
+      const [item] = slots.splice(idx, 1);
+      slots.splice(nextIdx, 0, item);
+      const nextFx: FxParams = { ...normalized, slots };
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, fx: nextFx } : t
+      );
+      audioApi.setTrackFx(target.midiChannel, nextFx);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  applyTrackFxPreset: (trackId: string, presetId: string) => {
+    const nextFx = buildFxParamsFromPreset(presetId);
+    const presetMeta = FX_PRESETS.find((p) => p.id === presetId);
+    if (!nextFx || !presetMeta) return;
+    let appliedTargetName: string | null = null;
+    set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target) return state;
+      appliedTargetName = target.name;
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, fx: nextFx } : t
+      );
+      audioApi.setTrackFx(target.midiChannel, nextFx);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+    if (appliedTargetName) {
+      get().showToast(
+        `Applied "${presetMeta.name}" FX preset to ${appliedTargetName}`
+      );
+    }
+  },
+
+  clearTrackFx: (trackId: string) => {
+    set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target) return state;
+      const nextFx: FxParams = { ...DEFAULT_FX, slots: [] };
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, fx: nextFx } : t
+      );
+      audioApi.setTrackFx(target.midiChannel, nextFx);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  buildMixdownRequest: (bitrateKbps = 320): MixdownRequest => {
+    const { bpm, masterVolume, tracks } = get();
+    return {
+      bpm,
+      masterVolume,
+      bitrateKbps,
+      tracks: tracks.map((track) => {
+        const inst = getInstrumentById(track.instrumentId);
+        const isInst = track.preset !== "mic" && track.preset !== "fx";
+        const bus = track.midiChannel;
+        return {
+          bus,
+          volume: track.volume,
+          pan: track.pan,
+          muted: track.muted,
+          solo: track.solo,
+          fx: track.fx,
+          notes: isInst
+            ? track.notes.map((n) => ({
+                channel: bus,
+                bank: inst.bank,
+                program: inst.program,
+                isDrum: inst.isDrum,
+                note: n.pitch,
+                velocity: Math.max(1, Math.min(127, Math.round(n.velocity))),
+                startBeat: n.startBeat,
+                durationBeats: n.durationBeats,
+              }))
+            : [],
+          audioClips: track.audioClips.map((c) => ({
+            clipId: c.id,
+            filePath: c.filePath,
+            startBeat: c.startBeat,
+            trimStartSecs: c.trimStartSecs,
+            durationSecs: c.durationSecs,
+            gain: 1.0,
+            trackBus: bus,
+            originalBpm: c.originalBpm ?? null,
+            syncToBpm: Boolean(c.syncToBpm),
+            pitchSemitones: c.pitchSemitones ?? 0,
+          })),
+        };
+      }),
+    };
+  },
+
+  saveProject: async (saveAs = false) => {
+    if (!isTauriRuntime()) {
+      get().showToast("Project Save requires the desktop app (`pnpm tauri dev`).");
+      return;
+    }
+
+    let folder = saveAs ? null : get().projectDir;
+    if (!folder) {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose a folder to save your Project Harp beat",
+      });
+      if (!picked || Array.isArray(picked)) return;
+      folder = picked;
+    }
+
+    const folderName =
+      folder.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || get().projectName;
+    const currentName = get().projectName.trim();
+    const resolvedProjectName =
+      currentName && currentName !== "Untitled Beat" ? currentName : folderName;
+
+    const payload: ProjectFile = {
+      schemaVersion: 1,
+      name: resolvedProjectName,
+      bpm: get().bpm,
+      musicalKey: get().musicalKey,
+      masterVolume: get().masterVolume,
+      loopEnabled: get().loopEnabled,
+      loopStartBeat: get().loopStartBeat,
+      loopEndBeat: get().loopEndBeat,
+      defaultSelectedTrackId: get().selectedTrackId,
+      tracks: cloneTracks(get().tracks),
+    };
+
+    try {
+      const res = await audioApi.saveProject(folder, payload);
+      audioApi.setProjectDir(res.folderPath);
+      set({
+        projectDir: res.folderPath,
+        projectName: res.projectName,
+        isDirty: false,
+      });
+      const audioNote =
+        res.copiedAudioFiles > 0
+          ? ` (+ ${res.copiedAudioFiles} audio file${res.copiedAudioFiles === 1 ? "" : "s"})`
+          : "";
+      get().showToast(`Saved "${res.projectName}"${audioNote}`);
+    } catch (err) {
+      get().showToast(`Save failed: ${String(err)}`);
+    }
+  },
+
+  openProject: async () => {
+    if (!isTauriRuntime()) {
+      get().showToast("Project Open requires the desktop app (`pnpm tauri dev`).");
+      return;
+    }
+
+    if (get().isDirty) {
+      const proceed = await ask(
+        "You have unsaved changes in your current beat. Open another project anyway?",
+        {
+          title: "Unsaved Changes",
+          kind: "warning",
+          okLabel: "Open Project",
+          cancelLabel: "Cancel",
+        }
+      );
+      if (!proceed) return;
+    }
+
+    const picked = await open({
+      directory: true,
+      multiple: false,
+      title: "Select a Project Harp folder (containing project.json)",
+    });
+    if (!picked || Array.isArray(picked)) return;
+
+    try {
+      if (get().isPlaying) {
+        await get().stopTransport();
+      }
+      const res = await audioApi.loadProject(picked);
+      const hydratedTracks: Track[] = res.project.tracks.map((t) => ({
+        ...t,
+        pan: typeof t.pan === "number" ? t.pan : 0,
+        fx: normalizeFxParams(t.fx),
+        mic: { ...DEFAULT_MIC, ...t.mic },
+      }));
+
+      const nextBpm = Math.round(
+        Math.min(240, Math.max(40, res.project.bpm || 120))
+      );
+      const nextMaster = Math.round(
+        Math.min(100, Math.max(0, res.project.masterVolume ?? 88))
+      );
+
+      const nextLoopEnabled = Boolean(res.project.loopEnabled);
+      const nextLoopStart =
+        typeof res.project.loopStartBeat === "number"
+          ? Math.max(0, res.project.loopStartBeat)
+          : 0;
+      const nextLoopEnd =
+        typeof res.project.loopEndBeat === "number" &&
+        res.project.loopEndBeat > nextLoopStart
+          ? res.project.loopEndBeat
+          : 16;
+
+      audioApi.setMasterVolume(nextMaster);
+      await audioApi.setBpm(nextBpm);
+      audioApi.setProjectDir(res.folderPath);
+      syncSequencer(hydratedTracks);
+      const snap = await audioApi.setLoop(
+        nextLoopEnabled,
+        nextLoopStart,
+        nextLoopEnd
+      );
+      playbackClock.applySnapshot(snap);
+
+      const defaultSel =
+        res.project.defaultSelectedTrackId &&
+        hydratedTracks.some((t) => t.id === res.project.defaultSelectedTrackId)
+          ? res.project.defaultSelectedTrackId
+          : hydratedTracks[0]?.id ?? null;
+
+      set({
+        tracks: hydratedTracks,
+        selectedTrackId: defaultSel,
+        selectedNoteId: null,
+        selectedClipId: null,
+        bpm: nextBpm,
+        musicalKey: res.project.musicalKey ?? null,
+        masterVolume: nextMaster,
+        loopEnabled: snap.loopEnabled,
+        loopStartBeat: snap.loopStartBeat,
+        loopEndBeat: snap.loopEndBeat,
+        projectName: res.project.name || "Untitled Beat",
+        projectDir: res.folderPath,
+        isDirty: false,
+        past: [],
+        future: [],
+      });
+
+      if (res.missingAudioFiles.length > 0) {
+        get().showToast(
+          `Opened "${res.project.name}" (${res.missingAudioFiles.length} audio clip(s) missing).`
+        );
+      } else if (res.preloadedCacheHits && res.preloadedCacheHits > 0) {
+        get().showToast(
+          `Opened "${res.project.name}" (${res.preloadedCacheHits} stretched stem${res.preloadedCacheHits === 1 ? "" : "s"} loaded from cache)`
+        );
+      } else {
+        get().showToast(`Opened "${res.project.name}"`);
+      }
+    } catch (err) {
+      get().showToast(`Open failed: ${String(err)}`);
+    }
+  },
+
+  loadTemplate: async (templateId: StarterTemplateId): Promise<boolean> => {
+    const meta = getStarterTemplateById(templateId);
+    if (!meta) return false;
+
+    if (get().isDirty) {
+      let proceed = false;
+      if (isTauriRuntime()) {
+        proceed = await ask(
+          `You have unsaved changes in "${get().projectName}". Load "${meta.name}" anyway?`,
+          {
+            title: "Unsaved Changes",
+            kind: "warning",
+            okLabel: "Load Template",
+            cancelLabel: "Cancel",
+          }
+        );
+      } else {
+        proceed = window.confirm(
+          `You have unsaved changes in "${get().projectName}". Load "${meta.name}" anyway?`
+        );
+      }
+      if (!proceed) return false;
+    }
+
+    if (get().isPlaying || get().liveRecording) {
+      await get().stopTransport();
+    } else {
+      await audioApi.stop();
+    }
+
+    const project = meta.buildProject();
+    const hydratedTracks: Track[] = project.tracks.map((t) => ({
+      ...t,
+      pan: typeof t.pan === "number" ? t.pan : 0,
+      fx: normalizeFxParams(t.fx),
+      mic: { ...DEFAULT_MIC, ...t.mic },
+    }));
+
+    const nextBpm = Math.round(Math.min(240, Math.max(40, project.bpm || 120)));
+    const nextMaster = Math.round(
+      Math.min(100, Math.max(0, project.masterVolume ?? 88))
+    );
+    const nextLoopEnabled = Boolean(project.loopEnabled);
+    const nextLoopStart = Math.max(0, project.loopStartBeat ?? 0);
+    const nextLoopEnd =
+      project.loopEndBeat && project.loopEndBeat > nextLoopStart
+        ? project.loopEndBeat
+        : 16;
+
+    audioApi.setProjectDir(null);
+    syncSequencer(hydratedTracks);
+    audioApi.setMasterVolume(nextMaster);
+    await audioApi.setBpm(nextBpm);
+    const snap = await audioApi.setLoop(
+      nextLoopEnabled,
+      nextLoopStart,
+      nextLoopEnd
+    );
+    playbackClock.applySnapshot(snap);
+
+    const selectedTrackId =
+      project.defaultSelectedTrackId &&
+      hydratedTracks.some((t) => t.id === project.defaultSelectedTrackId)
+        ? project.defaultSelectedTrackId
+        : hydratedTracks[0]?.id ?? null;
+
+    set({
+      tracks: hydratedTracks,
+      selectedTrackId,
+      selectedNoteId: null,
+      selectedClipId: null,
+      bpm: nextBpm,
+      musicalKey: project.musicalKey ?? null,
+      masterVolume: nextMaster,
+      loopEnabled: snap.loopEnabled,
+      loopStartBeat: snap.loopStartBeat,
+      loopEndBeat: snap.loopEndBeat,
+      projectName: project.name,
+      projectDir: null,
+      isDirty: false,
+      past: [],
+      future: [],
+    });
+
+    if (templateId === "blank") {
+      get().showToast("Started a Blank Project (120 BPM).");
+    } else {
+      get().showToast(
+        `Loaded ${meta.name} (${nextBpm} BPM, 4-bar loop) — press Space to play & jam!`
+      );
+    }
+    return true;
+  },
+
+  importSongStems: async (
+    result: ImportedSongResult,
+    options?: { applyDetectedBpm?: boolean; includeMidiTracks?: boolean }
+  ) => {
+    const applyBpm = options?.applyDetectedBpm ?? true;
+    const includeMidi = options?.includeMidiTracks ?? true;
+
+    const stemStyle: Record<
+      string,
+      { label: string; color: string; midiPreset?: TrackPreset; midiInstId?: string }
+    > = {
+      full: { label: result.songName || "Full Song", color: "#38BDF8" },
+      drums: { label: "Drums", color: "#F59E0B" },
+      bass: {
+        label: "Bass",
+        color: "#F97316",
+        midiPreset: "bass",
+        midiInstId: "gm-bass-finger",
+      },
+      vocals: { label: "Vocals", color: "#EC4899" },
+      guitar: {
+        label: "Guitar",
+        color: "#2DD4BF",
+        midiPreset: "guitar",
+        midiInstId: "gm-eguitar-clean",
+      },
+      piano: {
+        label: "Piano",
+        color: "#38BDF8",
+        midiPreset: "piano",
+        midiInstId: "gm-piano-grand",
+      },
+      other: {
+        label: "Other",
+        color: "#A78BFA",
+        midiPreset: "synth",
+        midiInstId: "gm-synth-saw",
+      },
+    };
+
+    const nextBpm =
+      applyBpm && result.detectedBpm && result.detectedBpm > 0
+        ? Math.round(Math.min(240, Math.max(40, result.detectedBpm)))
+        : get().bpm;
+
+    const firstDownbeat = Math.max(0, result.firstDownbeatSec ?? 0);
+    const nextKey = result.detectedKey ?? get().musicalKey;
+
+    set((state) => {
+      const nextTracks = [...state.tracks];
+      let firstAddedId: string | null = null;
+
+      for (const stem of result.stems) {
+        const meta = stemStyle[stem.stemKind] ?? stemStyle.other;
+        const channel = pickNextChannel(nextTracks);
+        const trimStartSecs =
+          firstDownbeat > 0.005 && firstDownbeat < stem.durationSecs - 0.25
+            ? firstDownbeat
+            : 0;
+        const durationSecs = Math.max(0.1, stem.durationSecs - trimStartSecs);
+
+        const clip: AudioClip = {
+          id: makeId(`clip-${stem.stemKind}`),
+          name: stem.name,
+          filePath: stem.filePath,
+          sampleRate: stem.sampleRate,
+          totalDurationSecs: stem.durationSecs,
+          startBeat: 0,
+          trimStartSecs,
+          durationSecs,
+          peaks: stem.peaks,
+          originalBpm: nextBpm,
+          syncToBpm: true,
+          pitchSemitones: 0,
+        };
+
+        const audioTrack: Track = {
+          id: makeId(`track-stem-${stem.stemKind}`),
+          name: meta.label,
+          preset: "fx",
+          instrumentId: "fx-audio",
+          midiChannel: channel,
+          color: meta.color,
+          muted: false,
+          solo: false,
+          volume: 85,
+          pan: 0,
+          octave: 4,
+          strumEnabled: false,
+          oneKeyChords: false,
+          chordMode: "auto",
+          notes: [],
+          audioClips: [clip],
+          fx: { ...DEFAULT_FX },
+          mic: { ...DEFAULT_MIC },
+        };
+
+        nextTracks.push(audioTrack);
+        if (!firstAddedId) firstAddedId = audioTrack.id;
+
+        if (
+          includeMidi &&
+          stem.midiNotes.length > 0 &&
+          meta.midiPreset &&
+          meta.midiInstId
+        ) {
+          const inst = getInstrumentById(meta.midiInstId);
+          const midiChannel = pickNextChannel(nextTracks);
+          const midiTrack: Track = {
+            id: makeId(`track-midi-${stem.stemKind}`),
+            name: `${meta.label} (MIDI)`,
+            preset: meta.midiPreset,
+            instrumentId: inst.id,
+            midiChannel,
+            color: meta.color,
+            // Muted by default so it doesn't double up with the audio stem until soloed/unmuted
+            muted: true,
+            solo: false,
+            volume: 80,
+            pan: 0,
+            octave: inst.defaultOctave,
+            strumEnabled: inst.defaultStrum,
+            oneKeyChords: false,
+            chordMode: "auto",
+            notes: stem.midiNotes.map((n) => ({
+              id: makeId("note"),
+              pitch: n.pitch,
+              startBeat: n.startBeat,
+              durationBeats: n.durationBeats,
+              velocity: n.velocity,
+              label: n.label,
+            })),
+            audioClips: [],
+            fx: { ...DEFAULT_FX },
+            mic: { ...DEFAULT_MIC },
+          };
+          nextTracks.push(midiTrack);
+        }
+      }
+
+      syncSequencer(nextTracks);
+
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        selectedTrackId: firstAddedId ?? state.selectedTrackId,
+        selectedNoteId: null,
+        selectedClipId: null,
+        bpm: nextBpm,
+        musicalKey: nextKey,
+        projectName:
+          state.tracks.length === 0 && result.songName
+            ? result.songName
+            : state.projectName,
+        isDirty: true,
+      };
+    });
+
+    if (applyBpm && result.detectedBpm && result.detectedBpm > 0) {
+      const snap = await audioApi.setBpm(nextBpm);
+      playbackClock.applySnapshot(snap);
+    }
+
+    const parts: string[] = [];
+    if (result.stems.length === 1 && result.stems[0].stemKind === "full") {
+      parts.push("Full Track");
+    } else {
+      parts.push(`${result.stems.length} stems`);
+    }
+    if (applyBpm && result.detectedBpm && result.detectedBpm > 0) {
+      parts.push(`${nextBpm} BPM`);
+    }
+    if (result.detectedKey) {
+      parts.push(result.detectedKey);
+    }
+    if (firstDownbeat > 0.005) {
+      parts.push("aligned to Bar 1");
+    }
+    get().showToast(`Imported "${result.songName}" (${parts.join(" • ")})!`);
+  },
+
+  dropFxClipOnTimeline: (item: FxLibraryItem, targetTrackId?: string) => {
+    set((state) => {
+      let tracks = state.tracks;
+      let target =
+        (targetTrackId ? tracks.find((t) => t.id === targetTrackId) : null) ??
+        tracks.find(
+          (t) =>
+            t.id === state.selectedTrackId &&
+            (t.preset === "fx" || t.preset === "mic")
+        ) ??
+        tracks.find((t) => t.preset === "fx") ??
+        null;
+
+      if (!target) {
+        const meta = TRACK_PRESETS.fx;
+        const count = tracks.filter((t) => t.preset === "fx").length + 1;
+        const newTrack: Track = {
+          id: makeId("track"),
+          name: count === 1 ? "FX" : `FX ${count}`,
+          preset: "fx",
+          instrumentId: meta.defaultInstrumentId,
+          midiChannel: pickNextChannel(tracks),
+          color: meta.color,
+          muted: false,
+          solo: false,
+          volume: 85,
+          pan: 0,
+          octave: 4,
+          strumEnabled: false,
+          oneKeyChords: false,
+          chordMode: "auto",
+          notes: [],
+          audioClips: [],
+          fx: { ...DEFAULT_FX },
+          mic: { ...DEFAULT_MIC },
+        };
+        tracks = [...tracks, newTrack];
+        target = newTrack;
+      }
+
+      const maxBeats =
+        computeTimelineTotalBars(tracks, state.bpm) * BEATS_PER_BAR;
+      const startBeat = snapBeat(
+        playbackClock.getBeat(),
+        state.snapEnabled,
+        maxBeats
+      );
+      const newClip: AudioClip = {
+        id: makeId("clip"),
+        trackId: target.id,
+        name: item.name,
+        filePath: item.filePath,
+        sampleRate: item.sampleRate,
+        totalDurationSecs: item.durationSecs,
+        startBeat,
+        trimStartSecs: 0,
+        durationSecs: item.durationSecs,
+        peaks: item.peaks,
+        originalBpm: state.bpm,
+        syncToBpm: false,
+        pitchSemitones: 0,
+      };
+
+      const nextTracks = tracks.map((t) =>
+        t.id === target!.id
+          ? { ...t, audioClips: [...t.audioClips, newClip] }
+          : t
+      );
+      syncSequencer(nextTracks);
+
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        selectedTrackId: target.id,
+        selectedClipId: newClip.id,
+        isDirty: true,
+      };
+    });
+    const st = get();
+    const targetTrack = st.tracks.find((t) => t.id === st.selectedTrackId);
+    const placedClip = targetTrack?.audioClips.find(
+      (c) => c.id === st.selectedClipId
+    );
+    if (targetTrack && placedClip) {
+      get().showToast(
+        `Dropped "${item.name}" on ${targetTrack.name} at beat ${(placedClip.startBeat + 1).toFixed(1)}`
+      );
+    }
+  },
+
+  updateTrackMic: (trackId: string, patch: Partial<MicSettings>) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) =>
+        t.id === trackId ? { ...t, mic: { ...t.mic, ...patch } } : t
+      ),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated && (patch.gain !== undefined || patch.monitor !== undefined)) {
+      audioApi.setMicSettings(updated.mic.gain, updated.mic.monitor);
+    }
+  },
+
+  refreshMicDevices: async () => {
+    try {
+      const devices = await audioApi.listMicDevices();
+      set({ micDevices: devices });
+    } catch {
+      set({ micDevices: [] });
+    }
+  },
+
+  selectMicDevice: async (trackId: string, deviceName: string | null) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) =>
+        t.id === trackId
+          ? { ...t, mic: { ...t.mic, inputDevice: deviceName } }
+          : t
+      ),
+    }));
+    try {
+      const status = await audioApi.selectMicDevice(deviceName);
+      if (status.error) {
+        get().showToast(`Mic warning: ${status.error}`);
+      } else if (status.activeDevice) {
+        get().showToast(`Mic switched to ${status.activeDevice}`);
+      }
+    } catch (err) {
+      get().showToast(`Failed to switch mic: ${String(err)}`);
+    }
+  },
+
+  appendLiveRecordingPeaks: (ev: MicLivePeaksEvent) => {
+    liveRecordingBuffer.append(ev.clipId, ev.durationSecs, ev.newPeaks);
+  },
+
+  recordNotes: (trackId, entries) => {
+    if (entries.length === 0) return;
+    set((state) => {
+      const track = state.tracks.find((t) => t.id === trackId);
+      if (!track) return state;
+      const inst = getInstrumentById(track.instrumentId);
+
+      const maxBeats =
+        computeTimelineTotalBars(state.tracks, state.bpm) * BEATS_PER_BAR;
+      const newNotes: TrackNote[] = entries.map((e) => {
+        const snappedStart = snapBeat(e.startBeat, state.snapEnabled, maxBeats);
+        const dur = inst.isDrum
+          ? 0.25
+          : state.snapEnabled
+            ? Math.max(
+                SNAP_SUBDIVISION_BEATS,
+                Math.round(e.durationBeats / SNAP_SUBDIVISION_BEATS) *
+                  SNAP_SUBDIVISION_BEATS
+              )
+            : Math.max(0.15, Math.round(e.durationBeats * 100) / 100);
+        return {
+          id: makeId("note"),
+          pitch: e.pitch,
+          startBeat: snappedStart,
+          durationBeats: dur,
+          velocity: e.velocity ?? 105,
+          label:
+            e.label ??
+            (inst.isDrum ? drumNoteToLabel(e.pitch) : midiToNoteName(e.pitch)),
+        };
+      });
+
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, notes: [...t.notes, ...newNotes] } : t
+      );
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  addQuickNote: (trackId, rawBeat) => {
+    const state = get();
+    const track = state.tracks.find((t) => t.id === trackId);
+    if (!track || track.preset === "mic" || track.preset === "fx") return;
+    const inst = getInstrumentById(track.instrumentId);
+    const pitch = inst.isDrum ? 36 : (track.octave + 1) * 12;
+    const dur = inst.isDrum ? 0.25 : 1.0;
+
+    state.recordNotes(trackId, [
+      {
+        pitch,
+        startBeat: rawBeat,
+        durationBeats: dur,
+        velocity: 102,
+      },
+    ]);
+    audioApi.noteOn(
+      track.midiChannel,
+      pitch,
+      102,
+      inst.program,
+      inst.isDrum,
+      inst.bank
+    );
+    if (!inst.isDrum) {
+      window.setTimeout(() => audioApi.noteOff(track.midiChannel, pitch), 220);
+    }
+  },
+
+  pushHistoryCheckpoint: () => {
+    set((state) => ({
+      past: pushPast(state),
+      future: [],
+    }));
+  },
+
+  commitSequencerSync: () => {
+    syncSequencer(get().tracks);
+  },
+
+  moveNote: (
+    trackId,
+    noteId,
+    newStartBeat,
+    commitHistory = false,
+    syncNow = false
+  ) => {
+    set((state) => {
+      const maxBeats =
+        computeTimelineTotalBars(state.tracks, state.bpm) * BEATS_PER_BAR;
+      const snapped = snapBeat(newStartBeat, state.snapEnabled, maxBeats);
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        return {
+          ...t,
+          notes: t.notes.map((n) =>
+            n.id === noteId ? { ...n, startBeat: snapped } : n
+          ),
+        };
+      });
+      if (syncNow || commitHistory) {
+        syncSequencer(nextTracks);
+      }
+      return commitHistory
+        ? {
+            past: pushPast(state),
+            future: [],
+            tracks: nextTracks,
+            isDirty: true,
+          }
+        : { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  moveAudioClip: (
+    trackId,
+    clipId,
+    newStartBeat,
+    commitHistory = false,
+    syncNow = false
+  ) => {
+    set((state) => {
+      const maxBeats =
+        computeTimelineTotalBars(state.tracks, state.bpm) * BEATS_PER_BAR;
+      const snapped = snapBeat(newStartBeat, state.snapEnabled, maxBeats);
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        return {
+          ...t,
+          audioClips: t.audioClips.map((c) =>
+            c.id === clipId ? { ...c, startBeat: snapped } : c
+          ),
+        };
+      });
+      if (syncNow || commitHistory) {
+        syncSequencer(nextTracks);
+      }
+      return commitHistory
+        ? {
+            past: pushPast(state),
+            future: [],
+            tracks: nextTracks,
+            isDirty: true,
+          }
+        : { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  trimAudioClip: (
+    trackId,
+    clipId,
+    nextStartBeat,
+    nextTrimStartSecs,
+    nextDurationSecs,
+    syncNow = false
+  ) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        return {
+          ...t,
+          audioClips: t.audioClips.map((c) => {
+            if (c.id !== clipId) return c;
+            const maxTrim = Math.max(0, c.totalDurationSecs - 0.1);
+            const clampedTrim = Math.max(0, Math.min(maxTrim, nextTrimStartSecs));
+            const maxDur = Math.max(0.1, c.totalDurationSecs - clampedTrim);
+            const clampedDur = Math.max(0.1, Math.min(maxDur, nextDurationSecs));
+            return {
+              ...c,
+              startBeat: Math.max(0, nextStartBeat),
+              trimStartSecs: clampedTrim,
+              durationSecs: clampedDur,
+            };
+          }),
+        };
+      });
+      if (syncNow) {
+        syncSequencer(nextTracks);
+      }
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  deleteAudioClip: (trackId, clipId) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId
+          ? { ...t, audioClips: t.audioClips.filter((c) => c.id !== clipId) }
+          : t
+      );
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        selectedClipId:
+          state.selectedClipId === clipId ? null : state.selectedClipId,
+        isDirty: true,
+      };
+    });
+  },
+
+  toggleClipSyncToBpm: (trackId, clipId) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        return {
+          ...t,
+          audioClips: t.audioClips.map((c) => {
+            if (c.id !== clipId) return c;
+            const nextSync = !Boolean(c.syncToBpm);
+            const originalBpm =
+              c.originalBpm && c.originalBpm > 1 ? c.originalBpm : state.bpm;
+            return {
+              ...c,
+              syncToBpm: nextSync,
+              originalBpm,
+            };
+          }),
+        };
+      });
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  setClipPitchSemitones: (trackId, clipId, semitones, recordHistory = false) => {
+    const clamped = Math.round(Math.max(-12, Math.min(12, semitones)));
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        return {
+          ...t,
+          audioClips: t.audioClips.map((c) =>
+            c.id === clipId ? { ...c, pitchSemitones: clamped } : c
+          ),
+        };
+      });
+      syncSequencer(nextTracks);
+      return recordHistory
+        ? {
+            past: pushPast(state),
+            future: [],
+            tracks: nextTracks,
+            isDirty: true,
+          }
+        : { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  deleteNote: (trackId, noteId) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId
+          ? { ...t, notes: t.notes.filter((n) => n.id !== noteId) }
+          : t
+      );
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        selectedNoteId:
+          state.selectedNoteId === noteId ? null : state.selectedNoteId,
+        isDirty: true,
+      };
+    });
+  },
+
+  clearTrackNotes: (trackId) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, notes: [], audioClips: [] } : t
+      );
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        selectedNoteId: null,
+        selectedClipId: null,
+        isDirty: true,
+      };
+    });
+  },
+
+  undo: () => {
+    const state = get();
+    if (state.past.length === 0) return;
+    const previous = state.past[state.past.length - 1];
+    const remainingPast = state.past.slice(0, -1);
+    const currentSnap = makeSnapshot(state);
+    syncSequencer(previous.tracks);
+    set({
+      tracks: previous.tracks,
+      selectedTrackId: previous.selectedTrackId,
+      selectedNoteId: null,
+      selectedClipId: null,
+      bpm: previous.bpm,
+      past: remainingPast,
+      future: [currentSnap, ...state.future].slice(0, MAX_HISTORY),
+      isDirty: true,
+    });
+    if (previous.bpm !== state.bpm) {
+      void audioApi
+        .setBpm(previous.bpm)
+        .then((snap) => playbackClock.applySnapshot(snap));
+    }
+  },
+
+  redo: () => {
+    const state = get();
+    if (state.future.length === 0) return;
+    const [next, ...remainingFuture] = state.future;
+    const currentSnap = makeSnapshot(state);
+    syncSequencer(next.tracks);
+    set({
+      tracks: next.tracks,
+      selectedTrackId: next.selectedTrackId,
+      selectedNoteId: null,
+      selectedClipId: null,
+      bpm: next.bpm,
+      past: [...state.past, currentSnap].slice(-MAX_HISTORY),
+      future: remainingFuture,
+      isDirty: true,
+    });
+    if (next.bpm !== state.bpm) {
+      void audioApi
+        .setBpm(next.bpm)
+        .then((snap) => playbackClock.applySnapshot(snap));
+    }
+  },
+
+  setSoundFontStatus: (status) => {
+    set({ soundfont: status });
+    void get().refreshSoundFontPresets();
+  },
+
+  refreshSoundFontPresets: async () => {
+    try {
+      const presets = await audioApi.listSoundFontPresets();
+      setLoadedSoundFontPresets(presets);
+      set({ soundfontPresets: presets });
+    } catch {
+      setLoadedSoundFontPresets([]);
+      set({ soundfontPresets: [] });
+    }
+  },
+
+  showToast: (message: string) => {
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+    }
+    set({ toastMessage: message });
+    toastTimer = window.setTimeout(() => {
+      set({ toastMessage: null });
+      toastTimer = null;
+    }, 3200);
+  },
+
+  clearToast: () => {
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    set({ toastMessage: null });
+  },
+}));

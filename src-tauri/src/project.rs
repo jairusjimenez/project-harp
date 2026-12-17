@@ -1,0 +1,782 @@
+//! Portable folder-based Project Save & Load (`project.json` + `audio/`).
+//! Copies referenced `.wav` clips (mic takes & FX samples) into `<project>/audio/`
+//! and stores relative paths inside `project.json` so projects can be moved or shared freely.
+
+use crate::audio::{
+    clips::{
+        compute_waveform_peaks, effective_tempo_rate, load_wav_mono, resolve_stretch_params,
+    },
+    fx::FxParams,
+    stretch_cache::{prune_disk_cache, StretchKey, CACHE_DIR_NAME},
+    AudioEngine,
+};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTrackNote {
+    pub id: String,
+    pub pitch: u8,
+    pub start_beat: f64,
+    pub duration_beats: f64,
+    pub velocity: u8,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAudioClip {
+    pub id: String,
+    #[serde(default)]
+    pub track_id: Option<String>,
+    pub name: String,
+    pub file_path: String,
+    pub sample_rate: u32,
+    pub total_duration_secs: f64,
+    pub start_beat: f64,
+    pub trim_start_secs: f64,
+    pub duration_secs: f64,
+    #[serde(default)]
+    pub peaks: Vec<f32>,
+    #[serde(default)]
+    pub original_bpm: Option<f32>,
+    #[serde(default)]
+    pub sync_to_bpm: bool,
+    #[serde(default)]
+    pub pitch_semitones: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMicSettings {
+    #[serde(default)]
+    pub armed: bool,
+    #[serde(default)]
+    pub monitor: bool,
+    #[serde(default = "default_true")]
+    pub count_in: bool,
+    #[serde(default = "default_gain")]
+    pub gain: f32,
+    #[serde(default)]
+    pub input_device: Option<String>,
+    #[serde(default)]
+    pub latency_offset_ms: f64,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_gain() -> f32 {
+    100.0
+}
+fn default_master_volume() -> f32 {
+    88.0
+}
+fn default_loop_end_beat() -> f64 {
+    16.0
+}
+fn default_schema_version() -> u32 {
+    PROJECT_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTrack {
+    pub id: String,
+    pub name: String,
+    pub preset: String,
+    pub instrument_id: String,
+    pub midi_channel: u8,
+    pub color: String,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub solo: bool,
+    pub volume: f32,
+    #[serde(default)]
+    pub pan: f32,
+    pub octave: i32,
+    #[serde(default)]
+    pub strum_enabled: bool,
+    #[serde(default)]
+    pub one_key_chords: bool,
+    #[serde(default = "default_chord_mode")]
+    pub chord_mode: String,
+    #[serde(default)]
+    pub notes: Vec<ProjectTrackNote>,
+    #[serde(default)]
+    pub audio_clips: Vec<ProjectAudioClip>,
+    #[serde(default)]
+    pub fx: FxParams,
+    pub mic: ProjectMicSettings,
+}
+
+fn default_chord_mode() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFile {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub name: String,
+    pub bpm: f32,
+    #[serde(default)]
+    pub musical_key: Option<String>,
+    #[serde(default = "default_master_volume")]
+    pub master_volume: f32,
+    #[serde(default)]
+    pub loop_enabled: bool,
+    #[serde(default)]
+    pub loop_start_beat: f64,
+    #[serde(default = "default_loop_end_beat")]
+    pub loop_end_beat: f64,
+    #[serde(default)]
+    pub default_selected_track_id: Option<String>,
+    pub tracks: Vec<ProjectTrack>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSaveResult {
+    pub folder_path: String,
+    pub project_json_path: String,
+    pub copied_audio_files: usize,
+    pub pruned_cache_files: usize,
+    pub project_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectLoadResult {
+    pub folder_path: String,
+    pub project: ProjectFile,
+    pub missing_audio_files: Vec<String>,
+    pub preloaded_cache_hits: usize,
+}
+
+fn safe_wav_filename(src: &Path, fallback_id: &str) -> String {
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fallback_id);
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    let base = if trimmed.is_empty() {
+        fallback_id
+    } else {
+        trimmed
+    };
+    format!("{base}.wav")
+}
+
+/// Collects `(StretchKey, tempo_rate, pitch_semitones)` for every audio clip in `project`
+/// that requires pitch-preserving time-stretching or pitch-shifting at `project.bpm`.
+fn collect_active_stretch_items(project: &ProjectFile) -> Vec<(StretchKey, f64, f32)> {
+    let mut items = Vec::new();
+    for track in &project.tracks {
+        for clip in &track.audio_clips {
+            let tempo_rate =
+                effective_tempo_rate(clip.original_bpm, clip.sync_to_bpm, project.bpm);
+            let (_, _, needs_dsp) = resolve_stretch_params(tempo_rate, clip.pitch_semitones);
+            if needs_dsp {
+                let clip_key_id = if clip.id.is_empty() {
+                    clip.file_path.as_str()
+                } else {
+                    clip.id.as_str()
+                };
+                items.push((
+                    StretchKey::from_params(clip_key_id, tempo_rate, clip.pitch_semitones),
+                    tempo_rate,
+                    clip.pitch_semitones,
+                ));
+            }
+        }
+    }
+    items
+}
+
+/// Saves a Project Harp folder (`<folder>/project.json` + `<folder>/audio/*.wav`),
+/// binds/persists `StretchCache` to `<folder>/.cache/`, and prunes orphaned `.wav`/`.tmp` cache files.
+pub fn save_project_folder(
+    folder_path: &Path,
+    mut project: ProjectFile,
+    engine: Option<&AudioEngine>,
+) -> Result<ProjectSaveResult, String> {
+    let audio_dir = folder_path.join("audio");
+    std::fs::create_dir_all(&audio_dir)
+        .map_err(|e| format!("Failed to create project audio folder: {e}"))?;
+
+    project.schema_version = PROJECT_SCHEMA_VERSION;
+    if project.name.trim().is_empty() {
+        project.name = folder_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled Beat")
+            .to_string();
+    }
+
+    // Track already-copied source files so multiple clips referencing the same WAV share one file.
+    let mut copied_map: HashMap<PathBuf, String> = HashMap::new();
+    let mut used_names: HashMap<String, usize> = HashMap::new();
+    let mut copied_audio_files = 0usize;
+
+    for track in &mut project.tracks {
+        for clip in &mut track.audio_clips {
+            let src_raw = PathBuf::from(&clip.file_path);
+            let src = if src_raw.is_absolute() {
+                src_raw
+            } else {
+                folder_path.join(&src_raw)
+            };
+
+            if !src.is_file() {
+                continue;
+            }
+
+            let canon_src = std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+            if let Some(rel_path) = copied_map.get(&canon_src) {
+                clip.file_path = rel_path.clone();
+                continue;
+            }
+
+            let base_name = safe_wav_filename(&src, &clip.id);
+            let count = used_names.entry(base_name.clone()).or_insert(0);
+            let final_name = if *count == 0 {
+                *count = 1;
+                base_name
+            } else {
+                let stem = base_name.trim_end_matches(".wav");
+                let unique = format!("{stem}_{}.wav", *count);
+                *count += 1;
+                unique
+            };
+
+            let dest = audio_dir.join(&final_name);
+            let same_file = std::fs::canonicalize(&dest)
+                .map(|c| c == canon_src)
+                .unwrap_or(false);
+
+            if !same_file {
+                std::fs::copy(&src, &dest)
+                    .map_err(|e| format!("Failed copying audio clip {}: {e}", final_name))?;
+                copied_audio_files += 1;
+            }
+
+            let rel_path = format!("audio/{final_name}");
+            copied_map.insert(canon_src, rel_path.clone());
+            clip.file_path = rel_path;
+        }
+    }
+
+    let json_path = folder_path.join("project.json");
+    let tmp_path = folder_path.join("project.json.tmp");
+    let json_bytes = serde_json::to_vec_pretty(&project)
+        .map_err(|e| format!("Failed serializing project.json: {e}"))?;
+
+    std::fs::write(&tmp_path, json_bytes)
+        .map_err(|e| format!("Failed writing temporary project.json: {e}"))?;
+    std::fs::rename(&tmp_path, &json_path)
+        .map_err(|e| format!("Failed finalizing project.json: {e}"))?;
+
+    // Bind StretchCache to `<folder>/.cache/`, flush any active RAM-stretched stems to disk,
+    // and prune orphaned `.wav` / `.tmp` files that no longer match active clips & BPM/pitch.
+    let active_items = collect_active_stretch_items(&project);
+    let active_keys: Vec<StretchKey> = active_items.iter().map(|(k, _, _)| k.clone()).collect();
+    if let Some(eng) = engine {
+        eng.set_project_dir(Some(folder_path));
+        eng.stretch_cache().persist_ram_entries_for_keys(&active_keys);
+    }
+
+    let active_filenames: HashSet<String> = active_keys
+        .iter()
+        .map(|k| k.cache_filename())
+        .collect();
+    let pruned_cache_files = prune_disk_cache(&folder_path.join(CACHE_DIR_NAME), &active_filenames);
+
+    Ok(ProjectSaveResult {
+        folder_path: folder_path.to_string_lossy().to_string(),
+        project_json_path: json_path.to_string_lossy().to_string(),
+        copied_audio_files,
+        pruned_cache_files,
+        project_name: project.name,
+    })
+}
+
+/// Loads a Project Harp folder (`<folder>/project.json` + `<folder>/audio/*.wav`),
+/// resolving all clip paths to absolute paths and warming `AudioEngine`'s clip cache
+/// and `.cache/` stretched stems in parallel using `rayon`.
+pub fn load_project_folder(
+    folder_path: &Path,
+    engine: Option<&AudioEngine>,
+) -> Result<ProjectLoadResult, String> {
+    let json_path = if folder_path.is_file()
+        && folder_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("project.json"))
+            .unwrap_or(false)
+    {
+        folder_path.to_path_buf()
+    } else {
+        folder_path.join("project.json")
+    };
+
+    let base_dir = json_path
+        .parent()
+        .ok_or_else(|| "Invalid project folder path.".to_string())?
+        .to_path_buf();
+
+    if !json_path.is_file() {
+        return Err(format!(
+            "No project.json found in {}. Choose a Project Harp project folder.",
+            base_dir.display()
+        ));
+    }
+
+    let raw = std::fs::read_to_string(&json_path)
+        .map_err(|e| format!("Failed reading project.json: {e}"))?;
+    let mut project: ProjectFile =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid project.json format: {e}"))?;
+
+    let canon_base = std::fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
+    let mut missing_audio_files = Vec::new();
+    let mut clip_load_targets: Vec<(usize, usize, PathBuf, String)> = Vec::new();
+
+    for (ti, track) in project.tracks.iter_mut().enumerate() {
+        for (ci, clip) in track.audio_clips.iter_mut().enumerate() {
+            let p = PathBuf::from(&clip.file_path);
+            let has_parent_traversal = p
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+
+            if p.is_absolute() || has_parent_traversal {
+                missing_audio_files.push(clip.file_path.clone());
+                continue;
+            }
+
+            let candidate = base_dir.join(&p);
+            let safe_resolved = std::fs::canonicalize(&candidate)
+                .ok()
+                .filter(|canon| canon.starts_with(&canon_base) && canon.is_file());
+
+            if let Some(resolved) = safe_resolved {
+                let abs_str = resolved.to_string_lossy().to_string();
+                clip.file_path = abs_str.clone();
+                clip_load_targets.push((ti, ci, resolved, abs_str));
+            } else {
+                missing_audio_files.push(clip.file_path.clone());
+            }
+        }
+    }
+
+    // Load source audio WAVs in parallel with rayon
+    type LoadedRawClip = (usize, usize, String, Arc<Vec<f32>>, u32);
+    let loaded_raw: Vec<LoadedRawClip> = clip_load_targets
+        .into_par_iter()
+        .filter_map(|(ti, ci, resolved, abs_str)| {
+            load_wav_mono(&resolved)
+                .ok()
+                .map(|(samples, sr)| (ti, ci, abs_str, Arc::new(samples), sr))
+        })
+        .collect();
+
+    for (ti, ci, abs_str, samples, sr) in loaded_raw {
+        let clip = &mut project.tracks[ti].audio_clips[ci];
+        if clip.peaks.is_empty() {
+            clip.peaks = compute_waveform_peaks(&samples, 96);
+        }
+        if let Some(eng) = engine {
+            eng.cache_clip_samples(abs_str, samples, sr);
+        }
+    }
+
+    // Bind StretchCache to `<project_dir>/.cache/` and preload cached stretched stems in parallel
+    let preloaded_cache_hits = if let Some(eng) = engine {
+        eng.stretch_cache().clear_ram();
+        eng.set_project_dir(Some(&base_dir));
+        let stretch_items = collect_active_stretch_items(&project);
+        eng.stretch_cache().preload_from_disk_parallel(stretch_items)
+    } else {
+        0
+    };
+
+    Ok(ProjectLoadResult {
+        folder_path: base_dir.to_string_lossy().to_string(),
+        project,
+        missing_audio_files,
+        preloaded_cache_hits,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::write_wav_mono;
+
+    #[test]
+    fn save_and_load_project_folder_round_trips_audio_assets() {
+        let root = std::env::temp_dir().join("project_harp_test_project_io");
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("source");
+        let proj_dir = root.join("MyFirstBeat");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let src_wav = src_dir.join("vocal_take.wav");
+        let samples = vec![0.25f32; 4800];
+        write_wav_mono(&src_wav, &samples, 48_000).unwrap();
+
+        let project = ProjectFile {
+            schema_version: 1,
+            name: "MyFirstBeat".to_string(),
+            bpm: 128.0,
+            musical_key: Some("A Minor".to_string()),
+            master_volume: 92.0,
+            loop_enabled: true,
+            loop_start_beat: 0.0,
+            loop_end_beat: 16.0,
+            default_selected_track_id: None,
+            tracks: vec![ProjectTrack {
+                id: "track-mic-1".to_string(),
+                name: "Vocals".to_string(),
+                preset: "mic".to_string(),
+                instrument_id: "gm-piano-grand".to_string(),
+                midi_channel: 2,
+                color: "#FB7185".to_string(),
+                muted: false,
+                solo: false,
+                volume: 85.0,
+                pan: -25.0,
+                octave: 4,
+                strum_enabled: false,
+                one_key_chords: false,
+                chord_mode: "auto".to_string(),
+                notes: vec![],
+                audio_clips: vec![ProjectAudioClip {
+                    id: "clip-1".to_string(),
+                    track_id: Some("track-mic-1".to_string()),
+                    name: "vocal_take".to_string(),
+                    file_path: src_wav.to_string_lossy().to_string(),
+                    sample_rate: 48_000,
+                    total_duration_secs: 0.1,
+                    start_beat: 2.0,
+                    trim_start_secs: 0.0,
+                    duration_secs: 0.1,
+                    peaks: vec![],
+                    original_bpm: Some(110.0),
+                    sync_to_bpm: true,
+                    pitch_semitones: 3.0,
+                }],
+                fx: FxParams::default(),
+                mic: ProjectMicSettings {
+                    armed: false,
+                    monitor: false,
+                    count_in: true,
+                    gain: 100.0,
+                    input_device: None,
+                    latency_offset_ms: 0.0,
+                },
+            }],
+        };
+
+        let saved = save_project_folder(&proj_dir, project, None).unwrap();
+        assert_eq!(saved.copied_audio_files, 1);
+        assert!(proj_dir.join("project.json").is_file());
+        assert!(proj_dir.join("audio").join("vocal_take.wav").is_file());
+
+        // Verify project.json stores a portable relative path
+        let raw_json = std::fs::read_to_string(proj_dir.join("project.json")).unwrap();
+        assert!(raw_json.contains("\"audio/vocal_take.wav\""));
+
+        // Remove original source file to prove the saved project is 100% self-contained
+        let _ = std::fs::remove_file(&src_wav);
+
+        let loaded = load_project_folder(&proj_dir, None).unwrap();
+        assert!(loaded.missing_audio_files.is_empty());
+        assert_eq!(loaded.project.bpm, 128.0);
+        assert_eq!(loaded.project.musical_key.as_deref(), Some("A Minor"));
+        assert_eq!(loaded.project.master_volume, 92.0);
+        assert_eq!(loaded.project.tracks[0].pan, -25.0);
+        assert!(!loaded.project.tracks[0].audio_clips[0].peaks.is_empty());
+        assert!(Path::new(&loaded.project.tracks[0].audio_clips[0].file_path).is_file());
+        assert_eq!(loaded.project.tracks[0].audio_clips[0].original_bpm, Some(110.0));
+        assert!(loaded.project.tracks[0].audio_clips[0].sync_to_bpm);
+        assert_eq!(loaded.project.tracks[0].audio_clips[0].pitch_semitones, 3.0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_starter_templates_match_project_schema() {
+        let templates_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("src")
+            .join("templates");
+
+        let specs = [
+            ("lofi-chill.project.json", 80.0f32, 3usize),
+            ("hip-hop-beat.project.json", 92.0f32, 3usize),
+            ("garage-rock.project.json", 124.0f32, 3usize),
+        ];
+
+        for (file_name, expected_bpm, expected_tracks) in specs {
+            let path = templates_dir.join(file_name);
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed reading template {}: {e}", path.display()));
+            let parsed: ProjectFile = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("template {} failed ProjectFile schema: {e}", file_name));
+
+            assert_eq!(parsed.schema_version, PROJECT_SCHEMA_VERSION);
+            assert_eq!(parsed.bpm, expected_bpm, "unexpected BPM in {file_name}");
+            assert!(parsed.loop_enabled, "{file_name} should enable 4-bar loop");
+            assert_eq!(parsed.loop_start_beat, 0.0);
+            assert_eq!(parsed.loop_end_beat, 16.0);
+            assert_eq!(parsed.tracks.len(), expected_tracks);
+            assert!(
+                parsed.default_selected_track_id.is_some(),
+                "{file_name} should specify a default lead/melody track"
+            );
+
+            for track in &parsed.tracks {
+                assert!(
+                    !track.notes.is_empty(),
+                    "track {} in {file_name} should have notes",
+                    track.name
+                );
+                for n in &track.notes {
+                    assert!(
+                        n.start_beat >= 0.0 && n.start_beat < 16.0,
+                        "note {} in {file_name} out of 4-bar bounds: {}",
+                        n.id,
+                        n.start_beat
+                    );
+                }
+            }
+        }
+
+        // Spot-check required Phase 4 FX presets on each template
+        let lofi: ProjectFile = serde_json::from_str(
+            &std::fs::read_to_string(templates_dir.join("lofi-chill.project.json")).unwrap(),
+        )
+        .unwrap();
+        let lofi_piano = lofi.tracks.iter().find(|t| t.preset == "piano").unwrap();
+        assert!(lofi_piano.fx.reverb_enabled);
+        assert!(lofi_piano.fx.eq_enabled);
+        assert!(lofi_piano.fx.eq_treble < 50);
+
+        let hiphop: ProjectFile = serde_json::from_str(
+            &std::fs::read_to_string(templates_dir.join("hip-hop-beat.project.json")).unwrap(),
+        )
+        .unwrap();
+        let hiphop_drums = hiphop.tracks.iter().find(|t| t.preset == "drums").unwrap();
+        assert!(hiphop_drums.fx.comp_enabled);
+
+        let rock: ProjectFile = serde_json::from_str(
+            &std::fs::read_to_string(templates_dir.join("garage-rock.project.json")).unwrap(),
+        )
+        .unwrap();
+        let rock_guitar = rock.tracks.iter().find(|t| t.preset == "guitar").unwrap();
+        assert!(rock_guitar.fx.amp_enabled);
+        assert!(rock_guitar.strum_enabled);
+    }
+
+    #[test]
+    fn save_prunes_orphaned_cache_and_load_preloads_in_parallel() {
+        use crate::audio::stretch_cache::{write_cached_wav_f32_atomic, StretchCache};
+
+        let root = std::env::temp_dir().join("project_harp_test_project_cache_lifecycle");
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_dir = root.join("CachedBeat");
+        let cache_dir = proj_dir.join(CACHE_DIR_NAME);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let src_wav = root.join("stem_drums.wav");
+        write_wav_mono(&src_wav, &vec![0.3f32; 4800], 48_000).unwrap();
+
+        // Active clip: original 100 BPM -> project 125 BPM (tempo_rate = 1.25, pitch = 0)
+        let active_key = StretchKey::from_params("clip-stem-1", 1.25, 0.0);
+        let active_cache_file = active_key.cache_filename();
+        write_cached_wav_f32_atomic(&cache_dir, &active_cache_file, &[0.2, -0.2, 0.4], 48_000)
+            .unwrap();
+        // Orphaned cache files that must be pruned on save
+        write_cached_wav_f32_atomic(&cache_dir, "stale_orphan.wav", &[0.1, 0.1], 48_000).unwrap();
+        std::fs::write(cache_dir.join("aborted.wav.99-0.tmp"), b"incomplete").unwrap();
+
+        let project = ProjectFile {
+            schema_version: 1,
+            name: "CachedBeat".to_string(),
+            bpm: 125.0,
+            musical_key: None,
+            master_volume: 88.0,
+            loop_enabled: false,
+            loop_start_beat: 0.0,
+            loop_end_beat: 16.0,
+            default_selected_track_id: None,
+            tracks: vec![ProjectTrack {
+                id: "track-1".to_string(),
+                name: "Drums".to_string(),
+                preset: "drums".to_string(),
+                instrument_id: "gm-drums-standard".to_string(),
+                midi_channel: 9,
+                color: "#F97316".to_string(),
+                muted: false,
+                solo: false,
+                volume: 85.0,
+                pan: 0.0,
+                octave: 4,
+                strum_enabled: false,
+                one_key_chords: false,
+                chord_mode: "auto".to_string(),
+                notes: vec![],
+                audio_clips: vec![ProjectAudioClip {
+                    id: "clip-stem-1".to_string(),
+                    track_id: Some("track-1".to_string()),
+                    name: "Drums Stem".to_string(),
+                    file_path: src_wav.to_string_lossy().to_string(),
+                    sample_rate: 48_000,
+                    total_duration_secs: 0.1,
+                    start_beat: 0.0,
+                    trim_start_secs: 0.0,
+                    duration_secs: 0.1,
+                    peaks: vec![],
+                    original_bpm: Some(100.0),
+                    sync_to_bpm: true,
+                    pitch_semitones: 0.0,
+                }],
+                fx: FxParams::default(),
+                mic: ProjectMicSettings {
+                    armed: false,
+                    monitor: false,
+                    count_in: true,
+                    gain: 100.0,
+                    input_device: None,
+                    latency_offset_ms: 0.0,
+                },
+            }],
+        };
+
+        let saved = save_project_folder(&proj_dir, project.clone(), None).unwrap();
+        assert_eq!(saved.pruned_cache_files, 2);
+        assert!(cache_dir.join(&active_cache_file).is_file());
+        assert!(!cache_dir.join("stale_orphan.wav").exists());
+        assert!(!cache_dir.join("aborted.wav.99-0.tmp").exists());
+
+        // Verify rayon parallel preload warms StretchCache directly from <project>/.cache/
+        let cache = StretchCache::new();
+        cache.set_project_dir(Some(&proj_dir));
+        let items = collect_active_stretch_items(&project);
+        assert_eq!(cache.preload_from_disk_parallel(items), 1);
+        let hit = cache.get_ram(&active_key).expect("expected RAM cache hit after preload");
+        assert_eq!(hit.samples.as_slice(), &[0.2, -0.2, 0.4]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_project_rejects_path_traversal_and_absolute_clip_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "project_harp_traversal_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_dir = root.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let outside_wav = root.join("secret.wav");
+        write_wav_mono(&outside_wav, &[0.1, -0.1, 0.2], 48_000).unwrap();
+
+        let project = ProjectFile {
+            schema_version: 1,
+            name: "Traversal Test".to_string(),
+            bpm: 120.0,
+            master_volume: 100.0,
+            loop_enabled: false,
+            loop_start_beat: 0.0,
+            loop_end_beat: 16.0,
+            musical_key: None,
+            default_selected_track_id: None,
+            tracks: vec![ProjectTrack {
+                id: "track-1".to_string(),
+                name: "Vocals".to_string(),
+                preset: "mic".to_string(),
+                color: "#F43F5E".to_string(),
+                instrument_id: "gm-piano-grand".to_string(),
+                midi_channel: 0,
+                muted: false,
+                solo: false,
+                volume: 85.0,
+                pan: 0.0,
+                octave: 4,
+                strum_enabled: false,
+                one_key_chords: false,
+                chord_mode: "auto".to_string(),
+                notes: vec![],
+                audio_clips: vec![
+                    ProjectAudioClip {
+                        id: "clip-dotdot".to_string(),
+                        track_id: Some("track-1".to_string()),
+                        name: "DotDot".to_string(),
+                        file_path: "../secret.wav".to_string(),
+                        sample_rate: 48_000,
+                        total_duration_secs: 0.1,
+                        start_beat: 0.0,
+                        trim_start_secs: 0.0,
+                        duration_secs: 0.1,
+                        peaks: vec![],
+                        original_bpm: None,
+                        sync_to_bpm: false,
+                        pitch_semitones: 0.0,
+                    },
+                    ProjectAudioClip {
+                        id: "clip-abs".to_string(),
+                        track_id: Some("track-1".to_string()),
+                        name: "Absolute".to_string(),
+                        file_path: outside_wav.to_string_lossy().to_string(),
+                        sample_rate: 48_000,
+                        total_duration_secs: 0.1,
+                        start_beat: 1.0,
+                        trim_start_secs: 0.0,
+                        duration_secs: 0.1,
+                        peaks: vec![],
+                        original_bpm: None,
+                        sync_to_bpm: false,
+                        pitch_semitones: 0.0,
+                    },
+                ],
+                fx: FxParams::default(),
+                mic: ProjectMicSettings {
+                    armed: false,
+                    monitor: false,
+                    count_in: true,
+                    gain: 100.0,
+                    input_device: None,
+                    latency_offset_ms: 0.0,
+                },
+            }],
+        };
+
+        let json = serde_json::to_string_pretty(&project).unwrap();
+        std::fs::write(proj_dir.join("project.json"), json).unwrap();
+
+        let loaded = load_project_folder(&proj_dir, None).unwrap();
+        assert_eq!(loaded.missing_audio_files.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

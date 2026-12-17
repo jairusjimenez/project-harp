@@ -1,0 +1,24 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Dependencies & Build outputs
+node_modules
+dist
+dist-ssr
+src-tauri/target
+src-tauri/gen
+src-tauri/binaries/*.exe
+
+# Runtime audio & stretch cache
+audio/
+.cache/
+
+# Editor & OS
+.DS_Store
+Thumbs.db
+*.local

@@ -46,6 +46,9 @@ export function App() {
   const loadTemplate = useDawStore((s) => s.loadTemplate);
   const toastMessage = useDawStore((s) => s.toastMessage);
   const clearToast = useDawStore((s) => s.clearToast);
+  const missingSfzPackIds = useDawStore((s) => s.missingSfzPackIds);
+  const dismissMissingSfzBanner = useDawStore((s) => s.dismissMissingSfzBanner);
+  const setActiveDockTab = useDawStore((s) => s.setActiveDockTab);
   const hydrateKeybinds = useKeybindStore((s) => s.hydrateFromDisk);
 
   // Show Quick Start modal automatically when launching with an empty project
@@ -261,6 +264,30 @@ export function App() {
           setSettingsModal({ open: true, initialTab: tab })
         }
       />
+      {missingSfzPackIds.length > 0 && (
+        <div className="px-4 py-1.5 bg-[#F59E0B]/15 border-b border-[#F59E0B]/35 text-[11px] text-[#FDE68A] flex items-center justify-between gap-3 shrink-0">
+          <span className="truncate">
+            This project uses Studio Pack ({missingSfzPackIds.join(", ")}) which is not installed — playing via fallback SoundFont.
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveDockTab("plugins")}
+              className="px-2.5 py-0.5 rounded bg-[#F59E0B] text-[#121418] font-semibold hover:brightness-110 cursor-pointer"
+            >
+              Install Studio Pack
+            </button>
+            <button
+              type="button"
+              onClick={dismissMissingSfzBanner}
+              aria-label="Dismiss missing pack banner"
+              className="text-[#FDE68A]/75 hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
       <TimelineZone
         onOpenTemplates={() =>
           setTemplatesModal({ open: true, isQuickStart: false })

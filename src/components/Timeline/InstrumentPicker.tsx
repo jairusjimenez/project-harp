@@ -7,8 +7,10 @@ import {
   INSTRUMENT_CATALOG,
   INSTRUMENT_CATEGORIES,
   makeSf2InstrumentId,
+  sfzEntryToInstrumentDef,
 } from "../../lib/instruments";
 import { useDawStore } from "../../store/useDawStore";
+import { usePluginsStore } from "../../store/usePluginsStore";
 import type {
   InstrumentCategory,
   SoundFontPresetInfo,
@@ -62,11 +64,14 @@ function getPresetTypeConfig(preset: TrackPreset): PresetTypeConfig {
       };
     case "guitar":
       return {
-        label: "Guitars",
+        label: "Guitars & Plucked",
         allTabLabel: "All Guitars",
-        searchPlaceholder: "Search acoustic & electric guitars...",
+        searchPlaceholder: "Search acoustic, electric, sitar, koto...",
         categories: ["acoustic-guitar", "electric-guitar"],
-        matchesSf2: (p) => !p.isDrum && p.program >= 24 && p.program <= 31,
+        matchesSf2: (p) =>
+          !p.isDrum &&
+          ((p.program >= 24 && p.program <= 31) ||
+            (p.program >= 104 && p.program <= 111)),
       };
     case "bass":
       return {
@@ -76,14 +81,32 @@ function getPresetTypeConfig(preset: TrackPreset): PresetTypeConfig {
         categories: ["bass"],
         matchesSf2: (p) => !p.isDrum && p.program >= 32 && p.program <= 39,
       };
+    case "strings":
+      return {
+        label: "Strings & Harp",
+        allTabLabel: "All Strings",
+        searchPlaceholder: "Search strings, violin, cello, harp...",
+        categories: ["strings"],
+        matchesSf2: (p) => !p.isDrum && p.program >= 40 && p.program <= 51,
+      };
+    case "brass":
+      return {
+        label: "Brass & Winds",
+        allTabLabel: "All Brass & Winds",
+        searchPlaceholder: "Search brass, horns, choir, flute, sax...",
+        categories: ["brass"],
+        matchesSf2: (p) => !p.isDrum && p.program >= 52 && p.program <= 79,
+      };
     case "synth":
     default:
       return {
         label: "Synth & Melodic",
         allTabLabel: "All Synth & More",
-        searchPlaceholder: "Search synths, strings, brass, leads...",
-        categories: ["synth", "strings"],
-        matchesSf2: (p) => !p.isDrum && p.program >= 40,
+        searchPlaceholder: "Search synths, leads, pads, percussion...",
+        categories: ["synth"],
+        matchesSf2: (p) =>
+          !p.isDrum &&
+          ((p.program >= 80 && p.program <= 103) || p.program >= 112),
       };
   }
 }
@@ -99,6 +122,8 @@ function inferTrackPresetFromInstrument(instrumentId: string): TrackPreset {
     return "guitar";
   }
   if (inst.category === "bass") return "bass";
+  if (inst.category === "strings") return "strings";
+  if (inst.category === "brass") return "brass";
   return "synth";
 }
 
@@ -112,6 +137,7 @@ export function InstrumentPicker({
 }: InstrumentPickerProps) {
   const soundfontPresets = useDawStore((s) => s.soundfontPresets);
   const soundfont = useDawStore((s) => s.soundfont);
+  const sfzInstruments = usePluginsStore((s) => s.sfzInstruments);
   const setActiveDockTab = useDawStore((s) => s.setActiveDockTab);
 
   const [open, setOpen] = useState(false);
@@ -127,7 +153,7 @@ export function InstrumentPicker({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
-  const currentInst = getInstrumentById(value);
+  const currentInst = getInstrumentById(value, sfzInstruments);
   const resolvedPreset = trackPreset ?? inferTrackPresetFromInstrument(value);
   const typeConfig = useMemo(
     () => getPresetTypeConfig(resolvedPreset),
@@ -236,8 +262,27 @@ export function InstrumentPicker({
   const normalizedQuery = query.trim().toLowerCase();
 
   // Starter list: strictly locked to this track type's categories (starts right at the top!)
+  const matchingSfzItems = useMemo(() => {
+    return sfzInstruments
+      .map(sfzEntryToInstrumentDef)
+      .filter((def) => typeConfig.categories.includes(def.category))
+      .filter(
+        (def) =>
+          !normalizedQuery ||
+          def.name.toLowerCase().includes(normalizedQuery) ||
+          def.categoryLabel.toLowerCase().includes(normalizedQuery)
+      )
+      .map((def) => ({
+        id: def.id,
+        altId: def.id,
+        name: def.name,
+        badge: "Studio",
+        color: def.color,
+      }));
+  }, [sfzInstruments, typeConfig, normalizedQuery]);
+
   const starterGroups = useMemo(() => {
-    return INSTRUMENT_CATEGORIES.filter((cat) =>
+    const baseGroups = INSTRUMENT_CATEGORIES.filter((cat) =>
       typeConfig.categories.includes(cat.id)
     )
       .map((cat) => {
@@ -289,7 +334,20 @@ export function InstrumentPicker({
         };
       })
       .filter((g) => g.items.length > 0);
-  }, [matchingSf2Presets, normalizedQuery, typeConfig]);
+
+    if (matchingSfzItems.length > 0) {
+      return [
+        {
+          id: "studio-sfz",
+          label: `Studio Packs (${matchingSfzItems.length})`,
+          color: "#A78BFA",
+          items: matchingSfzItems,
+        },
+        ...baseGroups,
+      ];
+    }
+    return baseGroups;
+  }, [matchingSfzItems, matchingSf2Presets, normalizedQuery, typeConfig]);
 
   // All Sounds list: strictly locked to this track type's SoundFont presets, grouped by GM family
   const allGroups = useMemo(() => {

@@ -92,6 +92,18 @@ function formatDelayMs(value: number): string {
   return `${Math.round(60 + (value / 100) * 590)} ms`;
 }
 
+function formatFilterCutoff(value: number): string {
+  const norm = Math.max(0, Math.min(1, value / 100));
+  const hz = 80 * Math.pow(18000 / 80, norm);
+  return hz >= 1000 ? `${(hz / 1000).toFixed(1)} kHz` : `${Math.round(hz)} Hz`;
+}
+
+export function formatFilterMode(value: number): "LPF" | "HPF" | "BPF" {
+  if (value <= 33) return "LPF";
+  if (value <= 66) return "HPF";
+  return "BPF";
+}
+
 export const FX_EFFECT_CATALOG: FxEffectMeta[] = [
   // Lo-Fi & Color
   {
@@ -124,6 +136,23 @@ export const FX_EFFECT_CATALOG: FxEffectMeta[] = [
     params: [
       { key: "param1", label: "Warmth", min: 0, max: 100, format: formatPct },
       { key: "param2", label: "Flutter", min: 0, max: 100, format: formatPct },
+    ],
+  },
+  {
+    type: "saturator",
+    name: "Warm Saturator",
+    subtitle: "Analog warmth, sub punch & air",
+    category: "Lo-Fi & Color",
+    accent: "#FB923C",
+    isNew: true,
+    defaultMix: 100,
+    defaultParam1: 38,
+    defaultParam2: 40,
+    defaultParam3: 55,
+    params: [
+      { key: "param1", label: "Warmth", min: 0, max: 100, format: formatPct },
+      { key: "param2", label: "Sub Punch", min: 0, max: 100, format: formatPct },
+      { key: "param3", label: "Air", min: 0, max: 100, format: formatPct },
     ],
   },
   {
@@ -255,6 +284,23 @@ export const FX_EFFECT_CATALOG: FxEffectMeta[] = [
   },
 
   // Tone & Dynamics
+  {
+    type: "filter",
+    name: "Resonant Filter",
+    subtitle: "LPF, HPF & Band-Pass sweep",
+    category: "Tone & Dynamics",
+    accent: "#06B6D4",
+    isNew: true,
+    defaultMix: 100,
+    defaultParam1: 68,
+    defaultParam2: 28,
+    defaultParam3: 15,
+    params: [
+      { key: "param1", label: "Cutoff", min: 0, max: 100, format: formatFilterCutoff },
+      { key: "param2", label: "Resonance", min: 0, max: 100, format: formatPct },
+      { key: "param3", label: "Mode", min: 0, max: 100, format: formatFilterMode },
+    ],
+  },
   {
     type: "eq3",
     name: "3-Band EQ",
@@ -478,6 +524,96 @@ export const FX_PRESETS: FxPresetDefinition[] = [
     slots: [
       { effect: "pitchShifter", mix: 50, param1: 0, param2: 50 },
       { effect: "compressor", mix: 100, param1: 55, param2: 50 },
+    ],
+  },
+  {
+    id: "cinematic-strings",
+    name: "Cinematic Strings",
+    tagline: "Lush orchestral hall + gentle chorus + wide stereo",
+    slots: [
+      { effect: "chorus", mix: 28, param1: 42, param2: 24 },
+      { effect: "reverb", mix: 44, param1: 74, param2: 58 },
+      { effect: "stereoWidener", mix: 100, param1: 72, param2: 50 },
+    ],
+  },
+  {
+    id: "epic-brass",
+    name: "Epic Brass",
+    tagline: "Warm analog punch + tight compression + concert hall",
+    slots: [
+      { effect: "saturator", mix: 80, param1: 35, param2: 32, param3: 58 },
+      { effect: "compressor", mix: 100, param1: 50, param2: 50 },
+      { effect: "reverb", mix: 36, param1: 68, param2: 52 },
+    ],
+  },
+  {
+    id: "nylon-oud-pluck",
+    name: "Nylon / Oud Pluck",
+    tagline: "Crisp Spanish guitar articulation + tight studio room",
+    slots: [
+      { effect: "eq3", mix: 100, param1: 44, param2: 54, param3: 60 },
+      { effect: "pingPongDelay", mix: 8, param1: 38, param2: 24 },
+      { effect: "reverb", mix: 20, param1: 40, param2: 62 },
+    ],
+  },
+  {
+    id: "trap-808-drums",
+    name: "Trap / 808 Drums",
+    tagline: "Punchy saturation + tight glue compression + subtle room",
+    slots: [
+      { effect: "saturator", mix: 70, param1: 32, param2: 48, param3: 54 },
+      { effect: "compressor", mix: 100, param1: 58, param2: 50 },
+      { effect: "reverb", mix: 12, param1: 28, param2: 46 },
+    ],
+  },
+  {
+    id: "orchestral-staccato",
+    name: "Orchestral Staccato",
+    tagline: "Crisp rhythmic bite + concert hall depth + stereo width",
+    slots: [
+      { effect: "eq3", mix: 100, param1: 48, param2: 58, param3: 60 },
+      { effect: "compressor", mix: 100, param1: 42, param2: 50 },
+      { effect: "reverb", mix: 38, param1: 68, param2: 56 },
+      { effect: "stereoWidener", mix: 100, param1: 74, param2: 50 },
+    ],
+  },
+  {
+    id: "sub-bass-glue",
+    name: "Sub-Bass Glue",
+    tagline: "Warm sub harmonics + smooth LPF + tight low-end lock",
+    slots: [
+      { effect: "saturator", mix: 100, param1: 44, param2: 62, param3: 36 },
+      { effect: "filter", mix: 100, param1: 44, param2: 18, param3: 15 },
+      { effect: "compressor", mix: 100, param1: 58, param2: 50 },
+    ],
+  },
+  {
+    id: "cinematic-drums",
+    name: "Cinematic Drums",
+    tagline: "Warm tape punch + drum bus glue + room depth",
+    slots: [
+      { effect: "saturator", mix: 85, param1: 40, param2: 54, param3: 56 },
+      { effect: "compressor", mix: 100, param1: 64, param2: 50 },
+      { effect: "reverb", mix: 22, param1: 46, param2: 50 },
+    ],
+  },
+  {
+    id: "warm-piano-hall",
+    name: "Warm Piano Hall",
+    tagline: "Gentle studio hall reverb + warm tonal body",
+    slots: [
+      { effect: "eq3", mix: 100, param1: 54, param2: 50, param3: 46 },
+      { effect: "reverb", mix: 32, param1: 48, param2: 38 },
+    ],
+  },
+  {
+    id: "lush-synth-space",
+    name: "Lush Synth Space",
+    tagline: "Subtle chorus shimmer + warm low-pass polish + hall space",
+    slots: [
+      { effect: "filter", mix: 100, param1: 78, param2: 12, param3: 15 },
+      { effect: "chorus", mix: 30, param1: 45, param2: 28 },
+      { effect: "reverb", mix: 36, param1: 58, param2: 44 },
     ],
   },
 ];

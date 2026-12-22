@@ -13,6 +13,7 @@ import { DRUM_PADS, getInstrumentById } from "../../lib/instruments";
 import { drumActionId, formatKeycapShort } from "../../lib/keybinds";
 import { useDawStore } from "../../store/useDawStore";
 import { useKeybindStore } from "../../store/useKeybindStore";
+import { usePluginsStore } from "../../store/usePluginsStore";
 import { PresetIcon } from "../Timeline/AddTrackMenu";
 import { InstrumentPicker } from "../Timeline/InstrumentPicker";
 import { DrumPadsDock } from "./DrumPadsDock";
@@ -39,6 +40,9 @@ export function BottomDock() {
   const activeTab = useDawStore((s) => s.activeDockTab);
   const setActiveTab = useDawStore((s) => s.setActiveDockTab);
   const bindings = useKeybindStore((s) => s.bindings);
+  const pluginInstalling = usePluginsStore(
+    (s) => s.installingAi || s.installingPackId !== null
+  );
 
   const [libraryRefresh, setLibraryRefresh] = useState(0);
 
@@ -150,11 +154,18 @@ export function BottomDock() {
             >
               <Package className="w-3.5 h-3.5 text-[#38BDF8]" />
               <span>Plugins</span>
-              {soundfont.loaded && (
-                <span
-                  className="w-1.5 h-1.5 rounded-full bg-[#22C55E]"
-                  aria-hidden="true"
+              {pluginInstalling ? (
+                <Loader2
+                  className="w-3 h-3 animate-spin text-[#A78BFA]"
+                  aria-label="Installing plugin"
                 />
+              ) : (
+                soundfont.loaded && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-[#22C55E]"
+                    aria-hidden="true"
+                  />
+                )
               )}
             </button>
           </div>

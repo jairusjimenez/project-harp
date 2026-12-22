@@ -5,9 +5,11 @@ import {
   Drum,
   Guitar,
   Mic,
+  Music2,
   Piano,
   Sparkles,
   Waves,
+  Wind,
 } from "lucide-react";
 import { PRESET_ORDER, TRACK_PRESETS } from "../../lib/presets";
 import type { TrackPreset } from "../../types/daw";
@@ -35,6 +37,10 @@ export function PresetIcon({
       return <Guitar className={className} />;
     case "bass":
       return <Activity className={className} />;
+    case "strings":
+      return <Music2 className={className} />;
+    case "brass":
+      return <Wind className={className} />;
     case "synth":
       return <Waves className={className} />;
     case "mic":

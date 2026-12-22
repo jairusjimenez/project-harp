@@ -1,8 +1,11 @@
 import type {
   ChordMode,
   InstrumentCategory,
+  SfzInstrumentEntry,
   SoundFontPresetInfo,
 } from "../types/daw";
+
+export const HARP_SFZ_BANK = 130;
 
 export interface InstrumentDef {
   id: string;
@@ -24,15 +27,16 @@ export const INSTRUMENT_CATEGORIES: Array<{
 }> = [
   { id: "drums", label: "Drums", color: "#F59E0B" },
   { id: "piano", label: "Piano", color: "#38BDF8" },
-  { id: "acoustic-guitar", label: "Acoustic Guitar", color: "#34D399" },
+  { id: "acoustic-guitar", label: "Acoustic & Plucked", color: "#34D399" },
   { id: "electric-guitar", label: "Electric Guitar", color: "#2DD4BF" },
   { id: "bass", label: "Bass", color: "#F97316" },
+  { id: "strings", label: "Strings & Harp", color: "#F472B6" },
+  { id: "brass", label: "Brass & Winds", color: "#FBBF24" },
   { id: "synth", label: "Synth", color: "#A78BFA" },
-  { id: "strings", label: "Strings", color: "#F472B6" },
 ];
 
 export const INSTRUMENT_CATALOG: InstrumentDef[] = [
-  // Drums (Channel 9 GM Percussion)
+  // Drums (Channel 9 GM/GS Percussion)
   {
     id: "gm-drums-standard",
     name: "Standard Drum Kit",
@@ -40,6 +44,66 @@ export const INSTRUMENT_CATALOG: InstrumentDef[] = [
     categoryLabel: "Drums",
     bank: 128,
     program: 0,
+    isDrum: true,
+    defaultOctave: 4,
+    defaultStrum: false,
+    color: "#F59E0B",
+  },
+  {
+    id: "gm-drums-power",
+    name: "Power / Rock Kit",
+    category: "drums",
+    categoryLabel: "Drums",
+    bank: 128,
+    program: 16,
+    isDrum: true,
+    defaultOctave: 4,
+    defaultStrum: false,
+    color: "#F59E0B",
+  },
+  {
+    id: "gm-drums-808",
+    name: "TR-808 / Electronic Kit",
+    category: "drums",
+    categoryLabel: "Drums",
+    bank: 128,
+    program: 25,
+    isDrum: true,
+    defaultOctave: 4,
+    defaultStrum: false,
+    color: "#F59E0B",
+  },
+  {
+    id: "harp-drums-trap-808",
+    name: "Trap / 808 Studio Kit",
+    category: "drums",
+    categoryLabel: "Drums",
+    bank: 129,
+    program: 25,
+    isDrum: true,
+    defaultOctave: 4,
+    defaultStrum: false,
+    color: "#F59E0B",
+  },
+  {
+    id: "harp-bass-808-sub",
+    name: "808 Sub Bass (Studio)",
+    category: "bass",
+    categoryLabel: "Bass",
+    bank: 129,
+    program: 38,
+    isDrum: false,
+    defaultOctave: 2,
+    defaultStrum: false,
+    color: "#F97316",
+  },
+  {
+    id: "gm-drums-orchestra",
+    name: "Orchestra Kit",
+    category: "drums",
+    categoryLabel: "Drums",
+    bank: 128,
+    program: 48,
     isDrum: true,
     defaultOctave: 4,
     defaultStrum: false,
@@ -82,12 +146,36 @@ export const INSTRUMENT_CATALOG: InstrumentDef[] = [
     defaultStrum: false,
     color: "#38BDF8",
   },
-  // Acoustic Guitar
+  {
+    id: "gm-piano-celesta",
+    name: "Celesta",
+    category: "piano",
+    categoryLabel: "Piano",
+    bank: 0,
+    program: 8,
+    isDrum: false,
+    defaultOctave: 5,
+    defaultStrum: false,
+    color: "#38BDF8",
+  },
+  {
+    id: "gm-piano-musicbox",
+    name: "Music Box",
+    category: "piano",
+    categoryLabel: "Piano",
+    bank: 0,
+    program: 10,
+    isDrum: false,
+    defaultOctave: 5,
+    defaultStrum: false,
+    color: "#38BDF8",
+  },
+  // Acoustic Guitar & Plucked
   {
     id: "gm-aguitar-nylon",
     name: "Nylon Acoustic",
     category: "acoustic-guitar",
-    categoryLabel: "Acoustic Guitar",
+    categoryLabel: "Acoustic & Plucked",
     bank: 0,
     program: 24,
     isDrum: false,
@@ -99,11 +187,35 @@ export const INSTRUMENT_CATALOG: InstrumentDef[] = [
     id: "gm-aguitar-steel",
     name: "Steel Acoustic",
     category: "acoustic-guitar",
-    categoryLabel: "Acoustic Guitar",
+    categoryLabel: "Acoustic & Plucked",
     bank: 0,
     program: 25,
     isDrum: false,
     defaultOctave: 3,
+    defaultStrum: true,
+    color: "#34D399",
+  },
+  {
+    id: "gm-aguitar-sitar",
+    name: "Sitar / Oud",
+    category: "acoustic-guitar",
+    categoryLabel: "Acoustic & Plucked",
+    bank: 0,
+    program: 104,
+    isDrum: false,
+    defaultOctave: 3,
+    defaultStrum: true,
+    color: "#34D399",
+  },
+  {
+    id: "gm-aguitar-koto",
+    name: "Koto / Plucked",
+    category: "acoustic-guitar",
+    categoryLabel: "Acoustic & Plucked",
+    bank: 0,
+    program: 107,
+    isDrum: false,
+    defaultOctave: 4,
     defaultStrum: true,
     color: "#34D399",
   },
@@ -230,12 +342,36 @@ export const INSTRUMENT_CATALOG: InstrumentDef[] = [
     defaultStrum: false,
     color: "#A78BFA",
   },
-  // Strings
+  {
+    id: "gm-synth-taiko",
+    name: "Taiko Drum",
+    category: "synth",
+    categoryLabel: "Synth",
+    bank: 0,
+    program: 116,
+    isDrum: false,
+    defaultOctave: 3,
+    defaultStrum: false,
+    color: "#A78BFA",
+  },
+  // Strings & Harp
+  {
+    id: "harp-strings-spiccato",
+    name: "Spiccato Strings (Studio)",
+    category: "strings",
+    categoryLabel: "Strings & Harp",
+    bank: 129,
+    program: 48,
+    isDrum: false,
+    defaultOctave: 3,
+    defaultStrum: false,
+    color: "#F472B6",
+  },
   {
     id: "gm-strings-ensemble",
-    name: "String Ensemble",
+    name: "String Ensemble 1",
     category: "strings",
-    categoryLabel: "Strings",
+    categoryLabel: "Strings & Harp",
     bank: 0,
     program: 48,
     isDrum: false,
@@ -244,12 +380,12 @@ export const INSTRUMENT_CATALOG: InstrumentDef[] = [
     color: "#F472B6",
   },
   {
-    id: "gm-strings-pizzicato",
-    name: "Pizzicato Strings",
+    id: "gm-strings-slow",
+    name: "Slow Strings",
     category: "strings",
-    categoryLabel: "Strings",
+    categoryLabel: "Strings & Harp",
     bank: 0,
-    program: 45,
+    program: 49,
     isDrum: false,
     defaultOctave: 4,
     defaultStrum: false,
@@ -259,13 +395,158 @@ export const INSTRUMENT_CATALOG: InstrumentDef[] = [
     id: "gm-strings-violin",
     name: "Solo Violin",
     category: "strings",
-    categoryLabel: "Strings",
+    categoryLabel: "Strings & Harp",
     bank: 0,
     program: 40,
     isDrum: false,
     defaultOctave: 4,
     defaultStrum: false,
     color: "#F472B6",
+  },
+  {
+    id: "gm-strings-cello",
+    name: "Cello",
+    category: "strings",
+    categoryLabel: "Strings & Harp",
+    bank: 0,
+    program: 42,
+    isDrum: false,
+    defaultOctave: 3,
+    defaultStrum: false,
+    color: "#F472B6",
+  },
+  {
+    id: "gm-strings-pizzicato",
+    name: "Pizzicato Strings",
+    category: "strings",
+    categoryLabel: "Strings & Harp",
+    bank: 0,
+    program: 45,
+    isDrum: false,
+    defaultOctave: 4,
+    defaultStrum: false,
+    color: "#F472B6",
+  },
+  {
+    id: "gm-strings-tremolo",
+    name: "Tremolo Strings",
+    category: "strings",
+    categoryLabel: "Strings & Harp",
+    bank: 0,
+    program: 44,
+    isDrum: false,
+    defaultOctave: 4,
+    defaultStrum: false,
+    color: "#F472B6",
+  },
+  {
+    id: "gm-strings-harp",
+    name: "Orchestral Harp",
+    category: "strings",
+    categoryLabel: "Strings & Harp",
+    bank: 0,
+    program: 46,
+    isDrum: false,
+    defaultOctave: 4,
+    defaultStrum: true,
+    color: "#F472B6",
+  },
+  {
+    id: "gm-strings-timpani",
+    name: "Timpani",
+    category: "strings",
+    categoryLabel: "Strings & Harp",
+    bank: 0,
+    program: 47,
+    isDrum: false,
+    defaultOctave: 3,
+    defaultStrum: false,
+    color: "#F472B6",
+  },
+  // Brass & Winds
+  {
+    id: "gm-brass-section",
+    name: "Brass Section",
+    category: "brass",
+    categoryLabel: "Brass & Winds",
+    bank: 0,
+    program: 61,
+    isDrum: false,
+    defaultOctave: 4,
+    defaultStrum: false,
+    color: "#FBBF24",
+  },
+  {
+    id: "gm-brass-horn",
+    name: "French Horn",
+    category: "brass",
+    categoryLabel: "Brass & Winds",
+    bank: 0,
+    program: 60,
+    isDrum: false,
+    defaultOctave: 3,
+    defaultStrum: false,
+    color: "#FBBF24",
+  },
+  {
+    id: "gm-brass-trumpet",
+    name: "Trumpet",
+    category: "brass",
+    categoryLabel: "Brass & Winds",
+    bank: 0,
+    program: 56,
+    isDrum: false,
+    defaultOctave: 4,
+    defaultStrum: false,
+    color: "#FBBF24",
+  },
+  {
+    id: "gm-brass-trombone",
+    name: "Trombone",
+    category: "brass",
+    categoryLabel: "Brass & Winds",
+    bank: 0,
+    program: 57,
+    isDrum: false,
+    defaultOctave: 3,
+    defaultStrum: false,
+    color: "#FBBF24",
+  },
+  {
+    id: "gm-brass-choir",
+    name: "Choir Aahs",
+    category: "brass",
+    categoryLabel: "Brass & Winds",
+    bank: 0,
+    program: 52,
+    isDrum: false,
+    defaultOctave: 4,
+    defaultStrum: false,
+    color: "#FBBF24",
+  },
+  {
+    id: "gm-brass-flute",
+    name: "Flute",
+    category: "brass",
+    categoryLabel: "Brass & Winds",
+    bank: 0,
+    program: 73,
+    isDrum: false,
+    defaultOctave: 5,
+    defaultStrum: false,
+    color: "#FBBF24",
+  },
+  {
+    id: "gm-brass-sax",
+    name: "Alto Sax",
+    category: "brass",
+    categoryLabel: "Brass & Winds",
+    bank: 0,
+    program: 65,
+    isDrum: false,
+    defaultOctave: 4,
+    defaultStrum: false,
+    color: "#FBBF24",
   },
 ];
 
@@ -369,13 +650,31 @@ function categoryForProgram(
       defaultStrum: false,
     };
   }
-  if (program >= 40 && program <= 55) {
+  if (program >= 40 && program <= 51) {
     return {
       category: "strings",
       categoryLabel: gmFamilyForProgram(program),
       color: "#F472B6",
       defaultOctave: 4,
+      defaultStrum: program === 46,
+    };
+  }
+  if (program >= 52 && program <= 79) {
+    return {
+      category: "brass",
+      categoryLabel: gmFamilyForProgram(program),
+      color: "#FBBF24",
+      defaultOctave: 4,
       defaultStrum: false,
+    };
+  }
+  if (program >= 104 && program <= 111) {
+    return {
+      category: "acoustic-guitar",
+      categoryLabel: "Acoustic & Plucked",
+      color: "#34D399",
+      defaultOctave: 3,
+      defaultStrum: true,
     };
   }
   return {
@@ -406,6 +705,47 @@ export function soundFontPresetToInstrumentDef(
 }
 
 let loadedSf2PresetMap = new Map<string, InstrumentDef>();
+let loadedSfzInstrumentMap = new Map<string, InstrumentDef>();
+
+export function isSfzInstrumentId(id: string): boolean {
+  return id.includes(":") && !id.startsWith("sf2:");
+}
+
+export function sfzEntryToInstrumentDef(entry: SfzInstrumentEntry): InstrumentDef {
+  const catMap: Record<string, InstrumentCategory> = {
+    drums: "drums",
+    piano: "piano",
+    guitar: "acoustic-guitar",
+    "acoustic-guitar": "acoustic-guitar",
+    "electric-guitar": "electric-guitar",
+    bass: "bass",
+    strings: "strings",
+    brass: "brass",
+    synth: "synth",
+  };
+  const category = catMap[entry.category] ?? (entry.isDrum ? "drums" : "synth");
+  const meta = INSTRUMENT_CATEGORIES.find((c) => c.id === category);
+  return {
+    id: entry.id,
+    name: entry.name,
+    category,
+    categoryLabel: meta?.label ?? "Studio SFZ",
+    bank: HARP_SFZ_BANK,
+    program: entry.fallbackProgram,
+    isDrum: entry.isDrum,
+    defaultOctave: entry.isDrum ? 4 : category === "bass" ? 2 : 4,
+    defaultStrum: category === "acoustic-guitar",
+    color: meta?.color ?? "#A78BFA",
+  };
+}
+
+export function syncLoadedSfzInstruments(entries: SfzInstrumentEntry[]): void {
+  const next = new Map<string, InstrumentDef>();
+  for (const entry of entries) {
+    next.set(entry.id, sfzEntryToInstrumentDef(entry));
+  }
+  loadedSfzInstrumentMap = next;
+}
 
 export function setLoadedSoundFontPresets(presets: SoundFontPresetInfo[]): void {
   const next = new Map<string, InstrumentDef>();
@@ -416,12 +756,54 @@ export function setLoadedSoundFontPresets(presets: SoundFontPresetInfo[]): void 
   loadedSf2PresetMap = next;
 }
 
-export function getInstrumentById(id: string): InstrumentDef {
+export function getInstrumentById(
+  id: string,
+  sfzInstruments?: SfzInstrumentEntry[]
+): InstrumentDef {
   const curated = INSTRUMENT_BY_ID.get(id);
   if (curated) return curated;
 
+  if (sfzInstruments) {
+    const match = sfzInstruments.find((e) => e.id === id);
+    if (match) return sfzEntryToInstrumentDef(match);
+  }
+
+  const loadedSfz = loadedSfzInstrumentMap.get(id);
+  if (loadedSfz) return loadedSfz;
+
   const loaded = loadedSf2PresetMap.get(id);
   if (loaded) return loaded;
+
+  if (isSfzInstrumentId(id)) {
+    const lower = id.toLowerCase();
+    const isDrum = lower.includes("drum") || lower.includes("808") || lower.includes("kit");
+    const fbProg = lower.includes("spiccato")
+      ? 45
+      : lower.includes("string")
+        ? 48
+        : lower.includes("brass")
+          ? 61
+          : lower.includes("nylon")
+            ? 24
+            : lower.includes("steel")
+              ? 25
+              : lower.includes("piano")
+                ? 0
+                : 0;
+    const meta = categoryForProgram(fbProg, isDrum);
+    return {
+      id,
+      name: id.split(":")[1]?.replace(/-/g, " ") || id,
+      category: meta.category,
+      categoryLabel: meta.categoryLabel,
+      bank: HARP_SFZ_BANK,
+      program: fbProg,
+      isDrum,
+      defaultOctave: meta.defaultOctave,
+      defaultStrum: meta.defaultStrum,
+      color: meta.color,
+    };
+  }
 
   const parsed = parseSf2InstrumentId(id);
   if (parsed) {
@@ -443,7 +825,28 @@ export function getInstrumentById(id: string): InstrumentDef {
     };
   }
 
-  return INSTRUMENT_CATALOG[1]; // Grand Piano fallback
+  return INSTRUMENT_CATALOG[4]; // Grand Piano fallback
+}
+
+/**
+ * Resolves a `(isDrum, bank, program)` tuple to the matching curated catalog ID
+ * when available, or falls back to `sf2:<bank>:<program>` so any GM/GS preset works.
+ */
+export function findInstrumentIdForGm(
+  isDrum: boolean,
+  bank: number,
+  program: number
+): string {
+  const effectiveBank = isDrum ? (bank === 129 ? 129 : 128) : bank;
+  const curated = INSTRUMENT_CATALOG.find(
+    (item) =>
+      item.isDrum === isDrum &&
+      item.bank === effectiveBank &&
+      item.program === program
+  );
+  if (curated) return curated.id;
+  if (isDrum && program === 0) return "gm-drums-standard";
+  return makeSf2InstrumentId(effectiveBank, program);
 }
 
 export interface DrumPadDef {
@@ -473,10 +876,59 @@ export const DRUM_PADS: DrumPadDef[] = [
   { midi: 70, label: "Shaker", shortLabel: "SHKR", keyLabel: "V", code: "KeyV", accent: "#FDE68A", isCore: false },
 ];
 
-const DRUM_LABEL_BY_MIDI = new Map(DRUM_PADS.map((p) => [p.midi, p.label]));
+const GM_DRUM_LABELS: Record<number, string> = {
+  35: "Kick 2",
+  36: "Kick",
+  37: "Rim",
+  38: "Snare",
+  39: "Clap",
+  40: "E-Snare",
+  41: "Low Floor",
+  42: "Closed Hat",
+  43: "Floor Tom",
+  44: "Pedal Hat",
+  45: "Low Tom",
+  46: "Open Hat",
+  47: "Mid Tom",
+  48: "Hi-Mid Tom",
+  49: "Crash",
+  50: "Hi Tom",
+  51: "Ride",
+  52: "China",
+  53: "Ride Bell",
+  54: "Tamb",
+  55: "Splash",
+  56: "Cowbell",
+  57: "Crash 2",
+  58: "Vibraslap",
+  59: "Ride 2",
+  60: "Hi Bongo",
+  61: "Lo Bongo",
+  62: "Mute Conga",
+  63: "Open Conga",
+  64: "Lo Conga",
+  65: "Hi Timbale",
+  66: "Lo Timbale",
+  67: "Hi Agogo",
+  68: "Lo Agogo",
+  69: "Cabasa",
+  70: "Shaker",
+  71: "Short Whistle",
+  72: "Long Whistle",
+  73: "Short Guiro",
+  74: "Long Guiro",
+  75: "Claves",
+  76: "Hi Woodblock",
+  77: "Lo Woodblock",
+  78: "Mute Cuica",
+  79: "Open Cuica",
+  80: "Mute Triangle",
+  81: "Triangle",
+  82: "Shaker",
+};
 
 export function drumNoteToLabel(midi: number): string {
-  return DRUM_LABEL_BY_MIDI.get(midi) ?? `Drum ${midi}`;
+  return GM_DRUM_LABELS[midi] ?? `Drum ${midi}`;
 }
 
 export interface MelodicKeyDef {

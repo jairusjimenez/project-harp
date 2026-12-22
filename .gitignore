@@ -15,8 +15,9 @@ src-tauri/gen
 src-tauri/binaries/*.exe
 
 # Runtime audio & stretch cache
-audio/
+/audio/
 .cache/
+.superpowers/
 
 # Editor & OS
 .DS_Store

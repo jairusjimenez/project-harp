@@ -34,6 +34,7 @@ import {
 } from "../lib/keybinds";
 import { useDawStore } from "../store/useDawStore";
 import { useKeybindStore } from "../store/useKeybindStore";
+import { usePluginsStore } from "../store/usePluginsStore";
 import type { AudioCacheStats } from "../types/daw";
 
 export type SettingsTab = "general" | "keybinds";
@@ -83,6 +84,9 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const projectDir = useDawStore((s) => s.projectDir);
   const showToast = useDawStore((s) => s.showToast);
+  const packStorage = usePluginsStore((s) => s.packStorage);
+  const refreshSfzPacks = usePluginsStore((s) => s.refreshSfzPacks);
+  const changePackStorageDir = usePluginsStore((s) => s.changePackStorageDir);
 
   const bindings = useKeybindStore((s) => s.bindings);
   const setRebinding = useKeybindStore((s) => s.setRebinding);
@@ -126,17 +130,18 @@ export function SettingsModal({
     };
   }, [open, listeningId, setRebinding]);
 
-  // Load audio stretch cache stats when General tab is open
+  // Load audio stretch cache stats & pack storage info when General tab is open
   useEffect(() => {
     if (!open || activeTab !== "general") return;
     let alive = true;
+    void refreshSfzPacks();
     void audioApi.getAudioCacheStats(projectDir).then((stats) => {
       if (alive) setCacheStats(stats);
     });
     return () => {
       alive = false;
     };
-  }, [open, activeTab, projectDir]);
+  }, [open, activeTab, projectDir, refreshSfzPacks]);
 
   // Close modal on Escape when NOT actively listening for a keybind
   useEffect(() => {
@@ -457,6 +462,35 @@ export function SettingsModal({
                   <Trash2 className="w-3.5 h-3.5" />
                 )}
                 <span>Clear Audio Cache</span>
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-[#1D212C] border border-[#2C3344] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-[#A78BFA]" />
+                  <span className="font-semibold text-sm text-[#F1F4F9]">
+                    Studio Pack Storage Folder
+                  </span>
+                </div>
+                {packStorage?.freeBytes != null && (
+                  <span className="text-xs tabular-nums text-[#C9D1DF]">
+                    {(packStorage.freeBytes / (1024 * 1024 * 1024)).toFixed(1)} GB free
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-[#8F99AB] leading-relaxed">
+                Choose where downloaded SFZ Studio Instrument Packs are stored (e.g. a secondary drive like D: to keep C: clear).
+              </p>
+              <div className="text-[11px] text-[#C9D1DF] bg-[#121418] border border-[#272D3C] rounded-lg px-3 py-2 truncate" title={packStorage?.path ?? ""}>
+                {packStorage?.path || "Default AppData folder"}
+              </div>
+              <button
+                type="button"
+                onClick={() => void changePackStorageDir()}
+                className="h-9 px-3.5 self-start rounded-lg bg-[#232732] hover:bg-[#2E3442] border border-[#3D4557] text-xs font-medium text-[#E2E8F0] cursor-pointer"
+              >
+                Change Pack Folder…
               </button>
             </div>
           </div>

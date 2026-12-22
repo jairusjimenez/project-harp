@@ -11,7 +11,7 @@ use crate::audio::{
         MicMeterSnapshot, MicStatus, RecordedAudioClip,
     },
     mixer::MasterMeterSnapshot,
-    sequencer::ScheduledNote,
+    sequencer::{ScheduledControlEvent, ScheduledNote},
     soundfont::{SoundFontPresetInfo, SoundFontStatus},
     stretch_cache::{AudioCacheStats, ClearAudioCacheResult},
     AudioEngine, TransportSnapshot,
@@ -20,16 +20,29 @@ use crate::media::{
     delete_fx_library_item, extract_audio_file, import_local_samples, import_url_sample,
     list_fx_library, save_trimmed_clip, ExtractedAudioClip, FxLibraryItem,
 };
+use crate::midi_import::{
+    export_midi_file, parse_midi_file, MidiExportRequest, MidiExportResult,
+    MidiPostProcessOptions, ParsedMidiFile,
+};
 use crate::project::{
     load_project_folder, save_project_folder, ProjectFile, ProjectLoadResult, ProjectSaveResult,
 };
+use crate::sfz_packs::{
+    get_pack_storage_info, import_custom_sfz_folder, import_custom_sfz_zip,
+    install_sfz_pack_command_impl, list_installed_sfz_instruments_in_dir, list_sfz_packs_in_dir,
+    relink_custom_sfz_folder, resolve_pack_storage_dir, resolve_sfz_instrument,
+    set_pack_storage_dir, uninstall_sfz_pack, PackStorageInfo, SfzInstrumentEntry, SfzPackItem,
+    SfzPackManager, SfzPackQuality,
+};
 use crate::soundpacks::{
-    clear_active_filename, find_pack, install_pack, list_packs_in_dir, soundfonts_dir,
-    write_active_filename, SoundPackItem, SoundPackManager,
+    clear_active_filename, import_local_sf2, install_pack, list_packs_in_dir,
+    resolve_pack_filename, soundfonts_dir, validate_sf2_file_full, write_active_filename,
+    SoundPackItem, SoundPackManager,
 };
 use crate::stems::{
-    check_song_import_tools, install_ytdlp, start_song_import, ImportedSongResult,
-    SongImportManager, SongImportRequest, SongImportToolsStatus,
+    check_song_import_tools, install_ai_midi_engine, install_ytdlp, start_song_import,
+    AiMidiInstallManager, ImportedSongResult, SongImportManager, SongImportRequest,
+    SongImportToolsStatus,
 };
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
@@ -129,6 +142,14 @@ pub fn sequencer_sync_notes(notes: Vec<ScheduledNote>, engine: State<'_, AudioEn
 }
 
 #[tauri::command]
+pub fn sequencer_sync_controls(
+    controls: Vec<ScheduledControlEvent>,
+    engine: State<'_, AudioEngine>,
+) {
+    engine.sync_sequencer_controls(controls);
+}
+
+#[tauri::command]
 pub fn audio_get_soundfont_status(engine: State<'_, AudioEngine>) -> SoundFontStatus {
     engine.soundfont_status()
 }
@@ -183,15 +204,42 @@ pub fn soundpack_activate(
     app: AppHandle,
     engine: State<'_, AudioEngine>,
 ) -> Result<SoundFontStatus, String> {
-    let def = find_pack(&pack_id).ok_or_else(|| format!("Unknown sound pack: {pack_id}"))?;
+    let (display_name, filename) = resolve_pack_filename(&pack_id)?;
     let dir = soundfonts_dir(&app)?;
-    let path = dir.join(def.filename);
+    let path = dir.join(&filename);
     if !path.is_file() {
-        return Err(format!("{} is not installed yet.", def.name));
+        return Err(format!("{display_name} is not installed yet."));
     }
     let status = engine.load_soundfont_path(&path)?;
-    write_active_filename(&dir, def.filename);
+    write_active_filename(&dir, &filename);
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn soundpack_import_local(
+    file_path: String,
+    app: AppHandle,
+) -> Result<SoundFontStatus, String> {
+    let src_path = PathBuf::from(file_path);
+    validate_extension(&src_path, &["sf2"], "SoundFont")?;
+    let dir = soundfonts_dir(&app)?;
+
+    tokio::task::spawn_blocking(move || {
+        validate_sf2_file_full(&src_path)?;
+        let (filename, saved_path, _) = import_local_sf2(&src_path, &dir)?;
+        let engine = app.state::<AudioEngine>();
+        let status = match engine.load_soundfont_path(&saved_path) {
+            Ok(st) => st,
+            Err(err) => {
+                let _ = std::fs::remove_file(&saved_path);
+                return Err(err);
+            }
+        };
+        write_active_filename(&dir, &filename);
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("Local SoundFont import worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -211,18 +259,18 @@ pub fn soundpack_uninstall(
     app: AppHandle,
     engine: State<'_, AudioEngine>,
 ) -> Result<SoundFontStatus, String> {
-    let def = find_pack(&pack_id).ok_or_else(|| format!("Unknown sound pack: {pack_id}"))?;
+    let (_, filename) = resolve_pack_filename(&pack_id)?;
     let dir = soundfonts_dir(&app)?;
-    let path = dir.join(def.filename);
+    let path = dir.join(&filename);
     if path.exists() {
         std::fs::remove_file(&path)
-            .map_err(|e| format!("Failed to remove {}: {e}", def.filename))?;
+            .map_err(|e| format!("Failed to remove {filename}: {e}"))?;
     }
     let current = engine.soundfont_status();
     if current
         .name
         .as_deref()
-        .map(|n| n.eq_ignore_ascii_case(def.filename))
+        .map(|n| n.eq_ignore_ascii_case(&filename))
         .unwrap_or(false)
     {
         clear_active_filename(&dir);
@@ -366,9 +414,161 @@ pub fn mixer_set_track(
     pan: f32,
     muted: bool,
     solo: bool,
+    sidechain_duck: Option<f32>,
     engine: State<'_, AudioEngine>,
 ) {
     engine.set_track_mix(bus, volume, pan, muted, solo);
+    if let Some(duck) = sidechain_duck {
+        engine.set_track_sidechain_duck(bus, duck);
+    }
+}
+
+#[tauri::command]
+pub async fn audio_set_bus_sfz(
+    bus: u8,
+    sfz_instrument_id: Option<String>,
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> Result<bool, String> {
+    let Some(id) = sfz_instrument_id.filter(|s| !s.trim().is_empty()) else {
+        engine.set_bus_sfz(bus, None);
+        return Ok(false);
+    };
+    let registry = engine.sfz_registry();
+    if let Some(inst) = registry.get_cached(&id) {
+        engine.set_bus_sfz(bus, Some(inst));
+        return Ok(true);
+    }
+    let storage = match resolve_pack_storage_dir(&app) {
+        Ok((s, _)) => s,
+        Err(_) => {
+            engine.set_bus_sfz(bus, None);
+            return Ok(false);
+        }
+    };
+    let loaded = tokio::task::spawn_blocking(move || {
+        let Some(entry) = resolve_sfz_instrument(&storage, &id) else {
+            return Ok(None);
+        };
+        registry
+            .get_or_load(&entry.id, &entry.name, &entry.sfz_path, &entry.pack_root)
+            .map(Some)
+    })
+    .await
+    .map_err(|e| format!("SFZ load worker failed: {e}"))??;
+
+    if let Some(inst) = loaded {
+        engine.set_bus_sfz(bus, Some(inst));
+        Ok(true)
+    } else {
+        engine.set_bus_sfz(bus, None);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn sfz_pack_list(app: AppHandle) -> Result<Vec<SfzPackItem>, String> {
+    let (storage, _) = resolve_pack_storage_dir(&app)?;
+    Ok(list_sfz_packs_in_dir(&storage))
+}
+
+#[tauri::command]
+pub fn sfz_pack_list_instruments(app: AppHandle) -> Result<Vec<SfzInstrumentEntry>, String> {
+    let (storage, _) = resolve_pack_storage_dir(&app)?;
+    Ok(list_installed_sfz_instruments_in_dir(&storage))
+}
+
+#[tauri::command]
+pub async fn sfz_pack_install(
+    pack_id: String,
+    quality: SfzPackQuality,
+    app: AppHandle,
+    manager: State<'_, SfzPackManager>,
+) -> Result<SfzPackItem, String> {
+    install_sfz_pack_command_impl(app, &manager, pack_id, quality).await
+}
+
+#[tauri::command]
+pub fn sfz_pack_cancel(manager: State<'_, SfzPackManager>) -> bool {
+    manager.cancel_install()
+}
+
+#[tauri::command]
+pub async fn sfz_pack_uninstall(
+    pack_id: String,
+    app: AppHandle,
+    engine: State<'_, AudioEngine>,
+) -> Result<(), String> {
+    let (storage, _) = resolve_pack_storage_dir(&app)?;
+    let registry = engine.sfz_registry();
+    let id_clone = pack_id.clone();
+    tokio::task::spawn_blocking(move || {
+        uninstall_sfz_pack(&storage, &id_clone)?;
+        let packs = list_sfz_packs_in_dir(&storage);
+        let keep: std::collections::HashSet<String> = packs
+            .into_iter()
+            .filter(|p| p.id != id_clone)
+            .flat_map(|p| p.instruments.into_iter().map(|i| i.id))
+            .collect();
+        registry.evict_unused(&keep);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("Uninstall worker failed: {e}"))??;
+
+    for bus in 0..(crate::audio::fx::MAX_FX_BUSES as u8) {
+        engine.set_bus_sfz(bus, None);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sfz_pack_import_folder(
+    folder_path: String,
+    app: AppHandle,
+) -> Result<SfzPackItem, String> {
+    let (storage, _) = resolve_pack_storage_dir(&app)?;
+    tokio::task::spawn_blocking(move || import_custom_sfz_folder(&storage, Path::new(&folder_path)))
+        .await
+        .map_err(|e| format!("Import folder worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn sfz_pack_import_zip(zip_path: String, app: AppHandle) -> Result<SfzPackItem, String> {
+    let (storage, _) = resolve_pack_storage_dir(&app)?;
+    tokio::task::spawn_blocking(move || import_custom_sfz_zip(&storage, Path::new(&zip_path)))
+        .await
+        .map_err(|e| format!("Import ZIP worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn sfz_pack_relink_folder(
+    pack_id: String,
+    new_folder_path: String,
+    app: AppHandle,
+) -> Result<SfzPackItem, String> {
+    let (storage, _) = resolve_pack_storage_dir(&app)?;
+    tokio::task::spawn_blocking(move || {
+        relink_custom_sfz_folder(&storage, &pack_id, Path::new(&new_folder_path))
+    })
+    .await
+    .map_err(|e| format!("Relink folder worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn sfz_pack_get_storage_info(app: AppHandle) -> Result<PackStorageInfo, String> {
+    get_pack_storage_info(&app)
+}
+
+#[tauri::command]
+pub async fn sfz_pack_set_storage_dir(
+    new_dir: String,
+    move_existing: bool,
+    app: AppHandle,
+) -> Result<PackStorageInfo, String> {
+    tokio::task::spawn_blocking(move || set_pack_storage_dir(&app, Path::new(&new_dir), move_existing))
+        .await
+        .map_err(|e| format!("Storage move worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -478,6 +678,19 @@ pub fn song_import_cancel(manager: State<'_, SongImportManager>) {
 }
 
 #[tauri::command]
+pub async fn song_import_install_ai_midi_engine(
+    app: AppHandle,
+    manager: State<'_, AiMidiInstallManager>,
+) -> Result<SongImportToolsStatus, String> {
+    install_ai_midi_engine(app, &manager).await
+}
+
+#[tauri::command]
+pub fn song_import_cancel_ai_midi_install(manager: State<'_, AiMidiInstallManager>) {
+    manager.cancel();
+}
+
+#[tauri::command]
 pub async fn analyze_song_track(path: String) -> Result<SongAnalysisResult, String> {
     tokio::task::spawn_blocking(move || analyze_audio_file(&PathBuf::from(path)))
         .await
@@ -509,4 +722,37 @@ pub fn keybinds_import_file(path: String) -> Result<String, String> {
     validate_extension(&target, &["json"], "keybinds")?;
     crate::keybinds::load_keybinds_json_from_path(&target)?
         .ok_or_else(|| format!("Keybinds file not found: {path}"))
+}
+
+#[tauri::command]
+pub async fn midi_import_file(
+    path: String,
+    target_bpm: Option<f32>,
+    smart_bass_split: Option<bool>,
+) -> Result<ParsedMidiFile, String> {
+    let target = PathBuf::from(&path);
+    validate_extension(&target, &["mid", "midi"], "MIDI")?;
+    tokio::task::spawn_blocking(move || {
+        let opts = MidiPostProcessOptions {
+            target_bpm,
+            min_track_notes: 1,
+            smart_bass_split: smart_bass_split.unwrap_or(false),
+            ..MidiPostProcessOptions::default()
+        };
+        parse_midi_file(&target, &opts)
+    })
+    .await
+    .map_err(|e| format!("MIDI import worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn midi_export_file(
+    dest_path: String,
+    request: MidiExportRequest,
+) -> Result<MidiExportResult, String> {
+    let target = PathBuf::from(&dest_path);
+    validate_extension(&target, &["mid", "midi"], "MIDI export")?;
+    tokio::task::spawn_blocking(move || export_midi_file(&target, &request))
+        .await
+        .map_err(|e| format!("MIDI export worker failed: {e}"))?
 }

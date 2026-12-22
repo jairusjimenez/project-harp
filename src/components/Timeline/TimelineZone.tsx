@@ -104,6 +104,47 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const rulerScrubRef = useRef(false);
 
+  // Track horizontal scroll viewport so 3,000+ note songs only render visible notes (60 FPS)
+  const [viewportPx, setViewportPx] = useState<{ left: number; width: number }>(
+    () => ({
+      left: 0,
+      width: typeof window !== "undefined" ? window.innerWidth : 1440,
+    })
+  );
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    let rafId = 0;
+    const syncViewport = () => {
+      rafId = 0;
+      const nextLeft = el.scrollLeft;
+      const nextWidth = el.clientWidth || window.innerWidth;
+      setViewportPx((prev) =>
+        Math.abs(prev.left - nextLeft) < 24 && Math.abs(prev.width - nextWidth) < 24
+          ? prev
+          : { left: nextLeft, width: nextWidth }
+      );
+    };
+    const scheduleSync = () => {
+      if (!rafId) {
+        rafId = requestAnimationFrame(syncViewport);
+      }
+    };
+    syncViewport();
+    el.addEventListener("scroll", scheduleSync, { passive: true });
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(scheduleSync)
+        : null;
+    ro?.observe(el);
+    return () => {
+      el.removeEventListener("scroll", scheduleSync);
+      ro?.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, []);
+
   const handleMicDeviceChange = useCallback(
     (id: string, dev: string | null) => {
       void selectMicDevice(id, dev);
@@ -164,6 +205,14 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const totalGridWidth = totalBeats * zoom;
   const totalLanesHeight = Math.max(tracks.length * TRACK_ROW_HEIGHT, 240);
   const isLiveRecording = isRecording && isPlaying;
+
+  // Visible beat window with 6-beat overscan on each side for smooth 60 FPS scrolling
+  const visibleStartBeat = Math.max(
+    0,
+    (viewportPx.left - headerWidth) / zoom - 6
+  );
+  const visibleEndBeat =
+    (viewportPx.left + viewportPx.width) / zoom + 6;
 
   const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -581,6 +630,13 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
 
                     {track.notes.map((note) => {
                       const isNoteSelected = note.id === selectedNoteId;
+                      if (
+                        !isNoteSelected &&
+                        (note.startBeat + note.durationBeats < visibleStartBeat ||
+                          note.startBeat > visibleEndBeat)
+                      ) {
+                        return null;
+                      }
                       const widthPx = Math.max(
                         inst.isDrum ? 24 : 28,
                         note.durationBeats * zoom - 2

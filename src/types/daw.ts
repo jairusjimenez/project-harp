@@ -3,6 +3,8 @@ export type TrackPreset =
   | "piano"
   | "guitar"
   | "bass"
+  | "strings"
+  | "brass"
   | "synth"
   | "mic"
   | "fx";
@@ -13,8 +15,9 @@ export type InstrumentCategory =
   | "acoustic-guitar"
   | "electric-guitar"
   | "bass"
-  | "synth"
-  | "strings";
+  | "strings"
+  | "brass"
+  | "synth";
 
 export type ChordMode = "auto" | "major" | "minor";
 
@@ -25,6 +28,21 @@ export interface TrackNote {
   durationBeats: number;
   velocity: number; // 1..127
   label: string;
+}
+
+export type ControlEventKind =
+  | { type: "cc"; controller: number; value: number }
+  | { type: "pitchBend"; value: number };
+
+export interface TrackControlEvent {
+  beat: number;
+  kind: ControlEventKind;
+}
+
+export interface ScheduledControlEvent {
+  channel: number;
+  beat: number;
+  kind: ControlEventKind;
 }
 
 export interface ScheduledNote {
@@ -40,6 +58,8 @@ export interface ScheduledNote {
 
 export type FxEffectType =
   | "eq3"
+  | "filter"
+  | "saturator"
   | "guitarAmp"
   | "compressor"
   | "delay"
@@ -194,7 +214,9 @@ export interface Track {
   name: string;
   preset: TrackPreset;
   instrumentId: string;
-  midiChannel: number; // 0..15 (9 reserved for drums)
+  sfzInstrumentId?: string | null;
+  sidechainDuck?: number; // 0..100
+  midiChannel: number; // 0..31 (9 preferred for primary drums)
   color: string;
   muted: boolean;
   solo: boolean;
@@ -205,6 +227,7 @@ export interface Track {
   oneKeyChords: boolean;
   chordMode: ChordMode;
   notes: TrackNote[];
+  controlEvents?: TrackControlEvent[];
   audioClips: AudioClip[];
   fx: FxParams;
   mic: MicSettings;
@@ -239,6 +262,8 @@ export interface SoundPackItem {
   active: boolean;
   installedBytes: number | null;
   installedPath: string | null;
+  recommended?: boolean;
+  custom?: boolean;
 }
 
 export interface SoundPackProgressEvent {
@@ -290,7 +315,10 @@ export interface MixdownTrack {
   muted: boolean;
   solo: boolean;
   fx: FxParams;
+  sfzInstrumentId?: string | null;
+  sidechainDuck?: number; // 0..1
   notes: ScheduledNote[];
+  controlEvents?: ScheduledControlEvent[];
   audioClips: ScheduledAudioClipInput[];
 }
 
@@ -354,7 +382,7 @@ export interface ClearAudioCacheResult {
   freedBytes: number;
 }
 
-export type StemMode = "full" | "four" | "six";
+export type StemMode = "full" | "four" | "six" | "full_midi" | "stems_and_midi";
 
 export interface SongAnalysisResult {
   bpm: number;
@@ -372,6 +400,8 @@ export interface SongImportRequest {
   source: SongImportSource;
   stemMode: StemMode;
   detectBpmAndMidi: boolean;
+  drumAndBassBoost?: boolean;
+  autoApplyFx?: boolean;
 }
 
 export interface SongImportProgressEvent {
@@ -380,10 +410,28 @@ export interface SongImportProgressEvent {
     | "downloading"
     | "converting"
     | "separating"
+    | "transcribing"
+    | "boosting_drums"
     | "analyzing"
     | "done"
     | "cancelled"
-    | "error";
+    | "error"
+    | string;
+  percent: number;
+  message: string;
+  logLine?: string | null;
+}
+
+export interface AiMidiInstallProgressEvent {
+  stage:
+    | "preparing"
+    | "installing"
+    | "downloading"
+    | "verifying"
+    | "done"
+    | "cancelled"
+    | "error"
+    | string;
   percent: number;
   message: string;
   logLine?: string | null;
@@ -395,6 +443,55 @@ export interface TranscribedNote {
   durationBeats: number;
   velocity: number;
   label: string;
+}
+
+export interface ParsedMidiTrack {
+  name: string;
+  preset: TrackPreset | string;
+  isDrum: boolean;
+  bank: number;
+  program: number;
+  suggestedFxPreset: string | null;
+  sfzInstrumentId?: string | null;
+  defaultSidechainDuck?: number;
+  notes: TranscribedNote[];
+  controlEvents?: TrackControlEvent[];
+  defaultVolume?: number;
+  defaultPan?: number;
+}
+
+export interface ParsedMidiFile {
+  name: string;
+  detectedBpm: number;
+  tracks: ParsedMidiTrack[];
+  totalNotes: number;
+  prunedTracks: number;
+}
+
+export interface MidiExportNote {
+  pitch: number;
+  startBeat: number;
+  durationBeats: number;
+  velocity: number;
+}
+
+export interface MidiExportTrack {
+  name: string;
+  isDrum: boolean;
+  program: number;
+  notes: MidiExportNote[];
+}
+
+export interface MidiExportRequest {
+  bpm: number;
+  tracks: MidiExportTrack[];
+}
+
+export interface MidiExportResult {
+  outputPath: string;
+  trackCount: number;
+  noteCount: number;
+  sizeBytes: number;
 }
 
 export interface ImportedStemClip {
@@ -415,6 +512,9 @@ export interface ImportedSongResult {
   firstDownbeatSec: number;
   downbeats?: number[];
   stems: ImportedStemClip[];
+  midiTracks?: ParsedMidiTrack[];
+  autoApplyFx?: boolean;
+  aiEngineUsed?: string | null;
 }
 
 export interface SongImportToolsStatus {
@@ -424,4 +524,58 @@ export interface SongImportToolsStatus {
   demucsReady: boolean;
   demucsSource: string | null;
   basicPitchReady: boolean;
+  uvReady: boolean;
+  cudaGpuName: string | null;
+  yourmt3Ready: boolean;
+  adtofReady: boolean;
+  mt3ModelsDir: string;
+}
+
+export type SfzPackQuality = "lean" | "full";
+export type SfzPackStatus = "notInstalled" | "installed" | "corrupt" | "missing";
+
+export interface SfzInstrumentEntry {
+  id: string;
+  packId: string;
+  name: string;
+  category: string;
+  sfzPath: string;
+  packRoot: string;
+  fallbackBank: number;
+  fallbackProgram: number;
+  isDrum: boolean;
+}
+
+export interface SfzPackItem {
+  id: string;
+  name: string;
+  author: string;
+  license: string;
+  description: string;
+  homepageUrl: string;
+  leanApproxBytes: number;
+  fullApproxBytes: number;
+  status: SfzPackStatus;
+  installedQuality: SfzPackQuality | null;
+  installedBytes: number | null;
+  installedPath: string | null;
+  custom: boolean;
+  externalReference: boolean;
+  instruments: SfzInstrumentEntry[];
+}
+
+export interface PackStorageInfo {
+  path: string;
+  freeBytes: number | null;
+  isDefault: boolean;
+}
+
+export interface SfzPackProgressEvent {
+  packId: string;
+  stage: string;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  message: string;
+  logLine: string | null;
 }

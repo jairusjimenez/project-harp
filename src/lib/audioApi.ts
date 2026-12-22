@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveRecordingInfo,
+  AiMidiInstallProgressEvent,
   AudioCacheStats,
   AudioClip,
   AudioInputDevice,
@@ -16,11 +17,15 @@ import type {
   MicLivePeaksEvent,
   MicMeterSnapshot,
   MicStatus,
+  MidiExportRequest,
+  MidiExportResult,
   MixdownRequest,
+  ParsedMidiFile,
   ProjectFile,
   ProjectLoadResult,
   ProjectSaveResult,
   ScheduledAudioClipInput,
+  ScheduledControlEvent,
   ScheduledNote,
   SongAnalysisResult,
   SongImportProgressEvent,
@@ -30,6 +35,11 @@ import type {
   SoundFontStatus,
   SoundPackItem,
   SoundPackProgressEvent,
+  SfzInstrumentEntry,
+  SfzPackItem,
+  SfzPackProgressEvent,
+  SfzPackQuality,
+  PackStorageInfo,
   TransportSnapshot,
 } from "../types/daw";
 
@@ -310,6 +320,12 @@ export const audioApi = {
     }
   },
 
+  syncSequencerControls(controls: ScheduledControlEvent[]): void {
+    if (isTauriRuntime()) {
+      void invoke("sequencer_sync_controls", { controls });
+    }
+  },
+
   async getSoundFontStatus(): Promise<SoundFontStatus> {
     if (isTauriRuntime()) {
       return invoke<SoundFontStatus>("audio_get_soundfont_status");
@@ -337,12 +353,46 @@ export const audioApi = {
     }
     return [
       {
+        id: "musescore-general",
+        name: "MuseScore General",
+        author: "S. Christian Collins / MuseScore",
+        version: "v0.2 (MIT)",
+        description:
+          "Studio-grade orchestral strings, concert piano, lush brass, expressive winds, guitars, and acoustic/trap drum kits.",
+        filename: "MuseScore_General.sf2",
+        approxBytes: 215_000_000,
+        homepageUrl: "https://musescore.org/en/handbook/3/soundfonts-and-sfz-files",
+        installed: false,
+        active: false,
+        installedBytes: null,
+        installedPath: null,
+        recommended: true,
+        custom: false,
+      },
+      {
+        id: "fluidr3-gm",
+        name: "FluidR3 GM",
+        author: "Frank Wen",
+        version: "v3.0 (MIT)",
+        description:
+          "Warm classic 148 MB General MIDI bank — rich grand piano, silky strings, vintage synths, and studio band kits.",
+        filename: "FluidR3_GM.sf2",
+        approxBytes: 148_400_000,
+        homepageUrl: "https://member.keymusician.com/Member/FluidR3_GM/index.html",
+        installed: false,
+        active: false,
+        installedBytes: null,
+        installedPath: null,
+        recommended: false,
+        custom: false,
+      },
+      {
         id: "generaluser-gs",
         name: "GeneralUser GS",
         author: "S. Christian Collins",
         version: "v2.0 (GM/GS)",
         description:
-          "261 General MIDI instruments & 13 drum kits — pianos, acoustic & electric guitars, basses, synths, strings, and studio drums.",
+          "Lightweight 32 MB starter pack — 261 General MIDI instruments & 13 drum kits with fast download and low RAM footprint.",
         filename: "GeneralUser-GS.sf2",
         approxBytes: 32_800_000,
         homepageUrl: "https://github.com/mrbumpy409/GeneralUser-GS",
@@ -350,6 +400,8 @@ export const audioApi = {
         active: false,
         installedBytes: null,
         installedPath: null,
+        recommended: false,
+        custom: false,
       },
     ];
   },
@@ -374,6 +426,15 @@ export const audioApi = {
       return invoke<SoundFontStatus>("soundpack_activate", { packId });
     }
     return this.getSoundFontStatus();
+  },
+
+  async importLocalSoundPack(filePath: string): Promise<SoundFontStatus> {
+    if (isTauriRuntime()) {
+      return invoke<SoundFontStatus>("soundpack_import_local", { filePath });
+    }
+    throw new Error(
+      "Importing local .sf2 SoundFonts requires the Project Harp desktop app."
+    );
   },
 
   async useBuiltinSynth(): Promise<SoundFontStatus> {
@@ -596,7 +657,8 @@ export const audioApi = {
     volume: number,
     pan: number,
     muted: boolean,
-    solo: boolean
+    solo: boolean,
+    sidechainDuck?: number
   ): void {
     if (isTauriRuntime()) {
       void invoke("mixer_set_track", {
@@ -605,8 +667,25 @@ export const audioApi = {
         pan: Math.max(-1, Math.min(1, pan / 100)),
         muted,
         solo,
+        sidechainDuck:
+          sidechainDuck === undefined
+            ? null
+            : Math.max(0, Math.min(1, sidechainDuck / 100)),
       });
     }
+  },
+
+  async setBusSfz(
+    bus: number,
+    sfzInstrumentId: string | null
+  ): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("audio_set_bus_sfz", {
+        bus,
+        sfzInstrumentId,
+      });
+    }
+    return false;
   },
 
   setMasterVolume(volume: number): void {
@@ -708,7 +787,70 @@ export const audioApi = {
       demucsReady: false,
       demucsSource: null,
       basicPitchReady: false,
+      uvReady: false,
+      cudaGpuName: null,
+      yourmt3Ready: false,
+      adtofReady: false,
+      mt3ModelsDir: "",
     };
+  },
+
+  async installAiMidiEngine(): Promise<SongImportToolsStatus> {
+    if (isTauriRuntime()) {
+      return invoke<SongImportToolsStatus>("song_import_install_ai_midi_engine");
+    }
+    throw new Error(
+      "AI MIDI Engine installation runs inside the desktop app (run via `pnpm tauri dev`)."
+    );
+  },
+
+  async cancelAiMidiInstall(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("song_import_cancel_ai_midi_install");
+    }
+  },
+
+  async onAiMidiInstallProgress(
+    handler: (ev: AiMidiInstallProgressEvent) => void
+  ): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<AiMidiInstallProgressEvent>("ai-midi-install-progress", (e) => {
+        handler(e.payload);
+      });
+    }
+    return () => {};
+  },
+
+  async importMidiFile(
+    path: string,
+    targetBpm?: number | null,
+    smartBassSplit = false
+  ): Promise<ParsedMidiFile> {
+    if (isTauriRuntime()) {
+      return invoke<ParsedMidiFile>("midi_import_file", {
+        path,
+        targetBpm: targetBpm ?? null,
+        smartBassSplit,
+      });
+    }
+    throw new Error(
+      "MIDI file import runs inside the desktop app (run via `pnpm tauri dev`)."
+    );
+  },
+
+  async exportMidiFile(
+    destPath: string,
+    request: MidiExportRequest
+  ): Promise<MidiExportResult> {
+    if (isTauriRuntime()) {
+      return invoke<MidiExportResult>("midi_export_file", {
+        destPath,
+        request,
+      });
+    }
+    throw new Error(
+      "MIDI file export runs inside the desktop app (run via `pnpm tauri dev`)."
+    );
   },
 
   async installYtDlp(): Promise<SongImportToolsStatus> {
@@ -787,5 +929,99 @@ export const audioApi = {
       return invoke<string>("keybinds_import_file", { path });
     }
     throw new Error("Native file import requires the desktop app.");
+  },
+
+  async listSfzPacks(): Promise<SfzPackItem[]> {
+    if (isTauriRuntime()) {
+      return invoke<SfzPackItem[]>("sfz_pack_list");
+    }
+    return [];
+  },
+
+  async listSfzInstruments(): Promise<SfzInstrumentEntry[]> {
+    if (isTauriRuntime()) {
+      return invoke<SfzInstrumentEntry[]>("sfz_pack_list_instruments");
+    }
+    return [];
+  },
+
+  async installSfzPack(
+    packId: string,
+    quality: SfzPackQuality
+  ): Promise<SfzPackItem> {
+    if (isTauriRuntime()) {
+      return invoke<SfzPackItem>("sfz_pack_install", { packId, quality });
+    }
+    throw new Error("SFZ pack downloads require the desktop app.");
+  },
+
+  async cancelSfzPackInstall(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("sfz_pack_cancel");
+    }
+  },
+
+  async uninstallSfzPack(packId: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("sfz_pack_uninstall", { packId });
+    }
+  },
+
+  async importSfzFolder(folderPath: string): Promise<SfzPackItem> {
+    if (isTauriRuntime()) {
+      return invoke<SfzPackItem>("sfz_pack_import_folder", { folderPath });
+    }
+    throw new Error("Importing .sfz folders requires the desktop app.");
+  },
+
+  async importSfzZip(zipPath: string): Promise<SfzPackItem> {
+    if (isTauriRuntime()) {
+      return invoke<SfzPackItem>("sfz_pack_import_zip", { zipPath });
+    }
+    throw new Error("Importing .sfz archives requires the desktop app.");
+  },
+
+  async relinkSfzFolder(
+    packId: string,
+    newFolderPath: string
+  ): Promise<SfzPackItem> {
+    if (isTauriRuntime()) {
+      return invoke<SfzPackItem>("sfz_pack_relink_folder", {
+        packId,
+        newFolderPath,
+      });
+    }
+    throw new Error("Relinking .sfz folders requires the desktop app.");
+  },
+
+  async getPackStorageInfo(): Promise<PackStorageInfo> {
+    if (isTauriRuntime()) {
+      return invoke<PackStorageInfo>("sfz_pack_get_storage_info");
+    }
+    return { path: "", freeBytes: null, isDefault: true };
+  },
+
+  async setPackStorageDir(
+    newDir: string,
+    moveExisting: boolean
+  ): Promise<PackStorageInfo> {
+    if (isTauriRuntime()) {
+      return invoke<PackStorageInfo>("sfz_pack_set_storage_dir", {
+        newDir,
+        moveExisting,
+      });
+    }
+    return { path: newDir, freeBytes: null, isDefault: false };
+  },
+
+  async onSfzPackProgress(
+    handler: (ev: SfzPackProgressEvent) => void
+  ): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<SfzPackProgressEvent>("sfz-pack-progress", (e) => {
+        handler(e.payload);
+      });
+    }
+    return () => {};
   },
 };

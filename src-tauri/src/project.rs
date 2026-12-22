@@ -7,6 +7,7 @@ use crate::audio::{
         compute_waveform_peaks, effective_tempo_rate, load_wav_mono, resolve_stretch_params,
     },
     fx::FxParams,
+    sequencer::ControlEventKind,
     stretch_cache::{prune_disk_cache, StretchKey, CACHE_DIR_NAME},
     AudioEngine,
 };
@@ -17,6 +18,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectControlEvent {
+    pub beat: f64,
+    pub kind: ControlEventKind,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +100,10 @@ pub struct ProjectTrack {
     pub name: String,
     pub preset: String,
     pub instrument_id: String,
+    #[serde(default)]
+    pub sfz_instrument_id: Option<String>,
+    #[serde(default)]
+    pub sidechain_duck: f32,
     pub midi_channel: u8,
     pub color: String,
     #[serde(default)]
@@ -110,6 +122,8 @@ pub struct ProjectTrack {
     pub chord_mode: String,
     #[serde(default)]
     pub notes: Vec<ProjectTrackNote>,
+    #[serde(default)]
+    pub control_events: Vec<ProjectControlEvent>,
     #[serde(default)]
     pub audio_clips: Vec<ProjectAudioClip>,
     #[serde(default)]
@@ -457,6 +471,8 @@ mod tests {
                 name: "Vocals".to_string(),
                 preset: "mic".to_string(),
                 instrument_id: "gm-piano-grand".to_string(),
+                sfz_instrument_id: None,
+                sidechain_duck: 0.0,
                 midi_channel: 2,
                 color: "#FB7185".to_string(),
                 muted: false,
@@ -468,6 +484,7 @@ mod tests {
                 one_key_chords: false,
                 chord_mode: "auto".to_string(),
                 notes: vec![],
+                control_events: vec![],
                 audio_clips: vec![ProjectAudioClip {
                     id: "clip-1".to_string(),
                     track_id: Some("track-mic-1".to_string()),
@@ -633,6 +650,8 @@ mod tests {
                 name: "Drums".to_string(),
                 preset: "drums".to_string(),
                 instrument_id: "gm-drums-standard".to_string(),
+                sfz_instrument_id: None,
+                sidechain_duck: 0.0,
                 midi_channel: 9,
                 color: "#F97316".to_string(),
                 muted: false,
@@ -644,6 +663,7 @@ mod tests {
                 one_key_chords: false,
                 chord_mode: "auto".to_string(),
                 notes: vec![],
+                control_events: vec![],
                 audio_clips: vec![ProjectAudioClip {
                     id: "clip-stem-1".to_string(),
                     track_id: Some("track-1".to_string()),
@@ -717,6 +737,8 @@ mod tests {
                 preset: "mic".to_string(),
                 color: "#F43F5E".to_string(),
                 instrument_id: "gm-piano-grand".to_string(),
+                sfz_instrument_id: None,
+                sidechain_duck: 0.0,
                 midi_channel: 0,
                 muted: false,
                 solo: false,
@@ -727,6 +749,7 @@ mod tests {
                 one_key_chords: false,
                 chord_mode: "auto".to_string(),
                 notes: vec![],
+                control_events: vec![],
                 audio_clips: vec![
                     ProjectAudioClip {
                         id: "clip-dotdot".to_string(),
@@ -778,5 +801,50 @@ mod tests {
         assert_eq!(loaded.missing_audio_files.len(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_project_json_without_control_events_deserializes_cleanly() {
+        let json = r##"{
+            "schemaVersion": 1,
+            "name": "Legacy Beat",
+            "bpm": 120.0,
+            "masterVolume": 88.0,
+            "tracks": [{
+                "id": "track-1",
+                "name": "Piano",
+                "preset": "piano",
+                "instrumentId": "gm-piano-grand",
+                "midiChannel": 0,
+                "color": "#38BDF8",
+                "volume": 85.0,
+                "octave": 4,
+                "notes": [],
+                "audioClips": [],
+                "mic": {}
+            }]
+        }"##;
+        let parsed: ProjectFile = serde_json::from_str(json).expect("legacy project.json should deserialize");
+        assert_eq!(parsed.tracks.len(), 1);
+        assert!(parsed.tracks[0].control_events.is_empty());
+    }
+
+    #[test]
+    fn project_track_deserializes_legacy_json_without_sfz_or_sidechain_and_roundtrips_new_fields() {
+        let legacy = r##"{"id":"t1","name":"Strings","preset":"strings","instrumentId":"gm-strings-ensemble","midiChannel":2,"color":"#F472B6","volume":85,"octave":4,"mic":{}}"##;
+        let parsed: ProjectTrack = serde_json::from_str(legacy).expect("legacy ok");
+        assert_eq!(parsed.sfz_instrument_id, None);
+        assert_eq!(parsed.sidechain_duck, 0.0);
+
+        let mut upgraded = parsed;
+        upgraded.sfz_instrument_id = Some("vsco2-orchestra:strings-spiccato".into());
+        upgraded.sidechain_duck = 28.0;
+        let json = serde_json::to_string(&upgraded).unwrap();
+        let rt: ProjectTrack = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            rt.sfz_instrument_id.as_deref(),
+            Some("vsco2-orchestra:strings-spiccato")
+        );
+        assert!((rt.sidechain_duck - 28.0).abs() < 1e-4);
     }
 }

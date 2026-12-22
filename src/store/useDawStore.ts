@@ -10,9 +10,12 @@ import {
 } from "../lib/fxCatalog";
 import {
   drumNoteToLabel,
+  findInstrumentIdForGm,
   getInstrumentById,
+  isSfzInstrumentId,
   midiToNoteName,
   setLoadedSoundFontPresets,
+  syncLoadedSfzInstruments,
 } from "../lib/instruments";
 import { liveRecordingBuffer } from "../lib/liveRecordingBuffer";
 import { playbackClock } from "../lib/playbackClock";
@@ -34,9 +37,12 @@ import type {
   LiveRecordingClip,
   MicLivePeaksEvent,
   MicSettings,
+  MidiExportResult,
   MixdownRequest,
+  ParsedMidiFile,
   ProjectFile,
   ScheduledAudioClipInput,
+  ScheduledControlEvent,
   ScheduledNote,
   SoundFontPresetInfo,
   SoundFontStatus,
@@ -46,6 +52,7 @@ import type {
 } from "../types/daw";
 
 const MAX_HISTORY = 50;
+const MAX_AUDIO_BUSES = 32;
 export const TOTAL_BARS = 32;
 export const BEATS_PER_BAR = 4;
 export const TOTAL_BEATS = TOTAL_BARS * BEATS_PER_BAR;
@@ -151,6 +158,10 @@ interface DawState {
   removeTrack: (trackId: string) => void;
   renameTrack: (trackId: string, name: string) => void;
   setTrackInstrument: (trackId: string, instrumentId: string) => void;
+  setTrackSidechainDuck: (trackId: string, amount: number) => void;
+  syncAllBusSfz: () => Promise<void>;
+  missingSfzPackIds: string[];
+  dismissMissingSfzBanner: () => void;
   setTrackDockOptions: (
     trackId: string,
     patch: Partial<{
@@ -189,6 +200,11 @@ interface DawState {
     result: ImportedSongResult,
     options?: { applyDetectedBpm?: boolean; includeMidiTracks?: boolean }
   ) => Promise<void>;
+  importMidiFile: (
+    parsed: ParsedMidiFile,
+    options?: { applyDetectedBpm?: boolean; autoApplyFx?: boolean }
+  ) => Promise<void>;
+  exportProjectMidi: (destPath: string) => Promise<MidiExportResult>;
   refreshMicDevices: () => Promise<void>;
   selectMicDevice: (trackId: string, deviceName: string | null) => Promise<void>;
   appendLiveRecordingPeaks: (ev: MicLivePeaksEvent) => void;
@@ -272,6 +288,9 @@ function cloneTracks(tracks: Track[]): Track[] {
   return tracks.map((t) => ({
     ...t,
     notes: t.notes.map((n) => ({ ...n })),
+    controlEvents: t.controlEvents
+      ? t.controlEvents.map((c) => ({ beat: c.beat, kind: { ...c.kind } }))
+      : undefined,
     audioClips: t.audioClips.map((c) => ({ ...c, peaks: [...c.peaks] })),
     fx: {
       ...t.fx,
@@ -324,6 +343,26 @@ function buildScheduledNotes(tracks: Track[]): ScheduledNote[] {
   return scheduled;
 }
 
+function buildScheduledControls(tracks: Track[]): ScheduledControlEvent[] {
+  const scheduled: ScheduledControlEvent[] = [];
+
+  for (const track of tracks) {
+    if (track.preset === "mic" || track.preset === "fx") continue;
+    if (!track.controlEvents || track.controlEvents.length === 0) continue;
+
+    for (const ev of track.controlEvents) {
+      scheduled.push({
+        channel: track.midiChannel,
+        beat: ev.beat,
+        kind: ev.kind,
+      });
+    }
+  }
+
+  scheduled.sort((a, b) => a.beat - b.beat);
+  return scheduled;
+}
+
 function buildScheduledAudioClips(tracks: Track[]): ScheduledAudioClipInput[] {
   const scheduled: ScheduledAudioClipInput[] = [];
 
@@ -360,17 +399,25 @@ function syncAllTrackMix(tracks: Track[]): void {
   for (const track of tracks) {
     const bus = track.midiChannel;
     activeBuses.add(bus);
-    audioApi.setTrackMix(bus, track.volume, track.pan, track.muted, track.solo);
+    audioApi.setTrackMix(
+      bus,
+      track.volume,
+      track.pan,
+      track.muted,
+      track.solo,
+      track.sidechainDuck ?? 0
+    );
   }
-  for (let bus = 0; bus < 16; bus++) {
+  for (let bus = 0; bus < MAX_AUDIO_BUSES; bus++) {
     if (!activeBuses.has(bus)) {
-      audioApi.setTrackMix(bus, 85, 0, false, false);
+      audioApi.setTrackMix(bus, 85, 0, false, false, 0);
     }
   }
 }
 
 function syncSequencer(tracks: Track[]): void {
   audioApi.syncSequencerNotes(buildScheduledNotes(tracks));
+  audioApi.syncSequencerControls(buildScheduledControls(tracks));
   audioApi.syncAudioClips(buildScheduledAudioClips(tracks));
   syncAllTrackFx(tracks);
   syncAllTrackMix(tracks);
@@ -391,11 +438,29 @@ let livePeaksListenerReady = false;
 
 function pickNextChannel(tracks: Track[]): number {
   const used = new Set(tracks.map((t) => t.midiChannel));
-  for (let ch = 0; ch < 16; ch++) {
-    if (ch === 9) continue; // Channel 9 is GM drums
+  for (let ch = 0; ch < MAX_AUDIO_BUSES; ch++) {
+    if (ch === 9) continue; // Bus 9 reserved for primary drums
     if (!used.has(ch)) return ch;
   }
   return 0;
+}
+
+function pickDrumChannel(tracks: Track[]): number {
+  const used = new Set(tracks.map((t) => t.midiChannel));
+  if (!used.has(9)) return 9;
+  return pickNextChannel(tracks);
+}
+
+/** True when the workspace only holds the untouched default blank-project placeholder tracks. */
+function isUntouchedBlankProject(tracks: Track[]): boolean {
+  if (tracks.length === 0 || tracks.length > 2) return false;
+  return tracks.every(
+    (t) =>
+      t.notes.length === 0 &&
+      t.audioClips.length === 0 &&
+      (t.preset === "drums" || t.preset === "piano") &&
+      (!t.fx.slots || t.fx.slots.length === 0)
+  );
 }
 
 const INITIAL_PROJECT = createBlankProject();
@@ -436,6 +501,8 @@ export const useDawStore = create<DawState>((set, get) => ({
   micDevices: [],
   liveRecording: null,
   toastMessage: null,
+  missingSfzPackIds: [],
+  dismissMissingSfzBanner: () => set({ missingSfzPackIds: [] }),
   musicalKey: null,
   highlightScaleKeys: true,
 
@@ -459,6 +526,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         soundfont: snap.soundfont,
       });
       await get().refreshSoundFontPresets();
+      await get().syncAllBusSfz();
     } catch {
       set({ audioBackend: "offline" });
     }
@@ -800,6 +868,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         isDirty: true,
       };
     });
+    void get().syncAllBusSfz();
   },
 
   renameTrack: (trackId: string, name: string) => {
@@ -817,12 +886,15 @@ export const useDawStore = create<DawState>((set, get) => ({
 
   setTrackInstrument: (trackId: string, instrumentId: string) => {
     const inst = getInstrumentById(instrumentId);
+    const sfzId = isSfzInstrumentId(instrumentId) ? instrumentId : null;
     set((state) => {
       const nextTracks = state.tracks.map((t) => {
         if (t.id !== trackId) return t;
+        void audioApi.setBusSfz(t.midiChannel, sfzId);
         return {
           ...t,
           instrumentId: inst.id,
+          sfzInstrumentId: sfzId,
           color: inst.color,
           octave: inst.defaultOctave,
           strumEnabled: inst.defaultStrum,
@@ -836,6 +908,48 @@ export const useDawStore = create<DawState>((set, get) => ({
         isDirty: true,
       };
     });
+  },
+
+  setTrackSidechainDuck: (trackId: string, amount: number) => {
+    const clamped = Math.max(0, Math.min(100, amount));
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        audioApi.setTrackMix(
+          t.midiChannel,
+          t.volume,
+          t.pan,
+          t.muted,
+          t.solo,
+          clamped
+        );
+        return { ...t, sidechainDuck: clamped };
+      });
+      return {
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  syncAllBusSfz: async () => {
+    try {
+      const installed = await audioApi.listSfzInstruments();
+      syncLoadedSfzInstruments(installed);
+      const installedSet = new Set(installed.map((i) => i.id));
+      const missingPacks = new Set<string>();
+      for (const t of get().tracks) {
+        const sfzId = t.sfzInstrumentId ?? null;
+        if (sfzId && !installedSet.has(sfzId)) {
+          const packId = sfzId.split(":")[0];
+          if (packId) missingPacks.add(packId);
+        }
+        await audioApi.setBusSfz(t.midiChannel, sfzId);
+      }
+      set({ missingSfzPackIds: Array.from(missingPacks) });
+    } catch {
+      // ignore in browser preview
+    }
   },
 
   setTrackDockOptions: (trackId, patch) => {
@@ -1078,6 +1192,8 @@ export const useDawStore = create<DawState>((set, get) => ({
           muted: track.muted,
           solo: track.solo,
           fx: track.fx,
+          sfzInstrumentId: track.sfzInstrumentId ?? null,
+          sidechainDuck: (track.sidechainDuck ?? 0) / 100,
           notes: isInst
             ? track.notes.map((n) => ({
                 channel: bus,
@@ -1090,6 +1206,14 @@ export const useDawStore = create<DawState>((set, get) => ({
                 durationBeats: n.durationBeats,
               }))
             : [],
+          controlEvents:
+            isInst && track.controlEvents && track.controlEvents.length > 0
+              ? track.controlEvents.map((ev) => ({
+                  channel: bus,
+                  beat: ev.beat,
+                  kind: ev.kind,
+                }))
+              : [],
           audioClips: track.audioClips.map((c) => ({
             clipId: c.id,
             filePath: c.filePath,
@@ -1195,6 +1319,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       const hydratedTracks: Track[] = res.project.tracks.map((t) => ({
         ...t,
         pan: typeof t.pan === "number" ? t.pan : 0,
+        controlEvents: Array.isArray(t.controlEvents) ? t.controlEvents : [],
         fx: normalizeFxParams(t.fx),
         mic: { ...DEFAULT_MIC, ...t.mic },
       }));
@@ -1251,6 +1376,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         past: [],
         future: [],
       });
+      void get().syncAllBusSfz();
 
       if (res.missingAudioFiles.length > 0) {
         get().showToast(
@@ -1302,6 +1428,7 @@ export const useDawStore = create<DawState>((set, get) => ({
     const hydratedTracks: Track[] = project.tracks.map((t) => ({
       ...t,
       pan: typeof t.pan === "number" ? t.pan : 0,
+      controlEvents: Array.isArray(t.controlEvents) ? t.controlEvents : [],
       fx: normalizeFxParams(t.fx),
       mic: { ...DEFAULT_MIC, ...t.mic },
     }));
@@ -1351,6 +1478,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       past: [],
       future: [],
     });
+    void get().syncAllBusSfz();
 
     if (templateId === "blank") {
       get().showToast("Started a Blank Project (120 BPM).");
@@ -1411,7 +1539,8 @@ export const useDawStore = create<DawState>((set, get) => ({
     const nextKey = result.detectedKey ?? get().musicalKey;
 
     set((state) => {
-      const nextTracks = [...state.tracks];
+      const replacingBlank = isUntouchedBlankProject(state.tracks);
+      const nextTracks: Track[] = replacingBlank ? [] : [...state.tracks];
       let firstAddedId: string | null = null;
 
       for (const stem of result.stems) {
@@ -1502,6 +1631,81 @@ export const useDawStore = create<DawState>((set, get) => ({
         }
       }
 
+      const aiMidiTracks = result.midiTracks ?? [];
+      const hasAudioStems = result.stems.length > 0;
+      const autoApplyFx = result.autoApplyFx ?? true;
+
+      for (const parsedTrack of aiMidiTracks) {
+        if (parsedTrack.notes.length === 0) continue;
+        const resolvedPreset: TrackPreset =
+          parsedTrack.preset in TRACK_PRESETS
+            ? (parsedTrack.preset as TrackPreset)
+            : parsedTrack.isDrum
+              ? "drums"
+              : "synth";
+        const sfzId = parsedTrack.sfzInstrumentId ?? null;
+        const instId =
+          sfzId ??
+          findInstrumentIdForGm(
+            parsedTrack.isDrum,
+            parsedTrack.bank,
+            parsedTrack.program
+          );
+        const inst = getInstrumentById(instId);
+        const presetMeta = TRACK_PRESETS[resolvedPreset];
+        const midiChannel = parsedTrack.isDrum
+          ? pickDrumChannel(nextTracks)
+          : pickNextChannel(nextTracks);
+        const fx =
+          autoApplyFx && parsedTrack.suggestedFxPreset
+            ? buildFxParamsFromPreset(parsedTrack.suggestedFxPreset) ?? {
+                ...DEFAULT_FX,
+              }
+            : { ...DEFAULT_FX };
+
+        const midiTrack: Track = {
+          id: makeId(`track-aimidi-${resolvedPreset}`),
+          name: parsedTrack.name,
+          preset: resolvedPreset,
+          instrumentId: inst.id,
+          sfzInstrumentId: sfzId,
+          sidechainDuck: parsedTrack.defaultSidechainDuck ?? 0,
+          midiChannel,
+          color: presetMeta.color,
+          // Unmuted when importing Full MIDI; muted when audio stems are also present so they don't double up
+          muted: hasAudioStems,
+          solo: false,
+          volume:
+            typeof parsedTrack.defaultVolume === "number"
+              ? Math.max(0, Math.min(100, parsedTrack.defaultVolume))
+              : parsedTrack.isDrum
+                ? 84
+                : 80,
+          pan:
+            typeof parsedTrack.defaultPan === "number"
+              ? Math.max(-100, Math.min(100, parsedTrack.defaultPan))
+              : 0,
+          octave: inst.defaultOctave,
+          strumEnabled: inst.defaultStrum,
+          oneKeyChords: false,
+          chordMode: "auto",
+          notes: parsedTrack.notes.map((n) => ({
+            id: makeId("note"),
+            pitch: n.pitch,
+            startBeat: n.startBeat,
+            durationBeats: n.durationBeats,
+            velocity: n.velocity,
+            label: n.label,
+          })),
+          controlEvents: parsedTrack.controlEvents ?? [],
+          audioClips: [],
+          fx,
+          mic: { ...DEFAULT_MIC },
+        };
+        nextTracks.push(midiTrack);
+        if (!firstAddedId) firstAddedId = midiTrack.id;
+      }
+
       syncSequencer(nextTracks);
 
       return {
@@ -1514,7 +1718,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         bpm: nextBpm,
         musicalKey: nextKey,
         projectName:
-          state.tracks.length === 0 && result.songName
+          (state.tracks.length === 0 || replacingBlank) && result.songName
             ? result.songName
             : state.projectName,
         isDirty: true,
@@ -1525,12 +1729,23 @@ export const useDawStore = create<DawState>((set, get) => ({
       const snap = await audioApi.setBpm(nextBpm);
       playbackClock.applySnapshot(snap);
     }
+    void get().syncAllBusSfz();
 
     const parts: string[] = [];
+    const aiMidiCount = (result.midiTracks ?? []).filter(
+      (t) => t.notes.length > 0
+    ).length;
+    const totalMidiNotes = (result.midiTracks ?? []).reduce(
+      (acc, t) => acc + t.notes.length,
+      0
+    );
     if (result.stems.length === 1 && result.stems[0].stemKind === "full") {
       parts.push("Full Track");
-    } else {
+    } else if (result.stems.length > 0) {
       parts.push(`${result.stems.length} stems`);
+    }
+    if (aiMidiCount > 0) {
+      parts.push(`${aiMidiCount} MIDI tracks (${totalMidiNotes.toLocaleString()} notes)`);
     }
     if (applyBpm && result.detectedBpm && result.detectedBpm > 0) {
       parts.push(`${nextBpm} BPM`);
@@ -1542,6 +1757,155 @@ export const useDawStore = create<DawState>((set, get) => ({
       parts.push("aligned to Bar 1");
     }
     get().showToast(`Imported "${result.songName}" (${parts.join(" • ")})!`);
+  },
+
+  importMidiFile: async (
+    parsed: ParsedMidiFile,
+    options?: { applyDetectedBpm?: boolean; autoApplyFx?: boolean }
+  ) => {
+    const applyBpm = options?.applyDetectedBpm ?? true;
+    const autoApplyFx = options?.autoApplyFx ?? true;
+    const nextBpm =
+      applyBpm && parsed.detectedBpm > 0
+        ? Math.round(Math.min(240, Math.max(40, parsed.detectedBpm)))
+        : get().bpm;
+
+    set((state) => {
+      const replacingBlank = isUntouchedBlankProject(state.tracks);
+      const nextTracks: Track[] = replacingBlank ? [] : [...state.tracks];
+      let firstAddedId: string | null = null;
+
+      for (const parsedTrack of parsed.tracks) {
+        if (parsedTrack.notes.length === 0) continue;
+        const resolvedPreset: TrackPreset =
+          parsedTrack.preset in TRACK_PRESETS
+            ? (parsedTrack.preset as TrackPreset)
+            : parsedTrack.isDrum
+              ? "drums"
+              : "synth";
+        const sfzId = parsedTrack.sfzInstrumentId ?? null;
+        const instId =
+          sfzId ??
+          findInstrumentIdForGm(
+            parsedTrack.isDrum,
+            parsedTrack.bank,
+            parsedTrack.program
+          );
+        const inst = getInstrumentById(instId);
+        const presetMeta = TRACK_PRESETS[resolvedPreset];
+        const midiChannel = parsedTrack.isDrum
+          ? pickDrumChannel(nextTracks)
+          : pickNextChannel(nextTracks);
+        const fx =
+          autoApplyFx && parsedTrack.suggestedFxPreset
+            ? buildFxParamsFromPreset(parsedTrack.suggestedFxPreset) ?? {
+                ...DEFAULT_FX,
+              }
+            : { ...DEFAULT_FX };
+
+        const track: Track = {
+          id: makeId(`track-mid-${resolvedPreset}`),
+          name: parsedTrack.name,
+          preset: resolvedPreset,
+          instrumentId: inst.id,
+          sfzInstrumentId: sfzId,
+          sidechainDuck: parsedTrack.defaultSidechainDuck ?? 0,
+          midiChannel,
+          color: presetMeta.color,
+          muted: false,
+          solo: false,
+          volume:
+            typeof parsedTrack.defaultVolume === "number"
+              ? Math.max(0, Math.min(100, parsedTrack.defaultVolume))
+              : parsedTrack.isDrum
+                ? 84
+                : 80,
+          pan:
+            typeof parsedTrack.defaultPan === "number"
+              ? Math.max(-100, Math.min(100, parsedTrack.defaultPan))
+              : 0,
+          octave: inst.defaultOctave,
+          strumEnabled: inst.defaultStrum,
+          oneKeyChords: false,
+          chordMode: "auto",
+          notes: parsedTrack.notes.map((n) => ({
+            id: makeId("note"),
+            pitch: n.pitch,
+            startBeat: n.startBeat,
+            durationBeats: n.durationBeats,
+            velocity: n.velocity,
+            label: n.label,
+          })),
+          controlEvents: parsedTrack.controlEvents ?? [],
+          audioClips: [],
+          fx,
+          mic: { ...DEFAULT_MIC },
+        };
+        nextTracks.push(track);
+        if (!firstAddedId) firstAddedId = track.id;
+      }
+
+      syncSequencer(nextTracks);
+
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        selectedTrackId: firstAddedId ?? state.selectedTrackId,
+        selectedNoteId: null,
+        selectedClipId: null,
+        bpm: nextBpm,
+        projectName:
+          (state.tracks.length === 0 || replacingBlank) && parsed.name
+            ? parsed.name
+            : state.projectName,
+        isDirty: true,
+      };
+    });
+
+    if (applyBpm && parsed.detectedBpm > 0) {
+      const snap = await audioApi.setBpm(nextBpm);
+      playbackClock.applySnapshot(snap);
+    }
+    void get().syncAllBusSfz();
+
+    get().showToast(
+      `Imported MIDI "${parsed.name}" (${parsed.tracks.length} tracks • ${parsed.totalNotes.toLocaleString()} notes • ${nextBpm} BPM)`
+    );
+  },
+
+  exportProjectMidi: async (destPath: string) => {
+    const state = get();
+    const anySolo = state.tracks.some((t) => t.solo);
+    const midiTracks = state.tracks
+      .filter((t) => t.notes.length > 0 && !t.muted && (!anySolo || t.solo))
+      .map((t) => {
+        const inst = getInstrumentById(t.instrumentId);
+        return {
+          name: t.name,
+          isDrum: inst.isDrum || t.preset === "drums",
+          program: inst.program,
+          notes: t.notes.map((n) => ({
+            pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
+            startBeat: Math.max(0, n.startBeat),
+            durationBeats: Math.max(0.05, n.durationBeats),
+            velocity: Math.max(1, Math.min(127, Math.round(n.velocity))),
+          })),
+        };
+      });
+
+    if (midiTracks.length === 0) {
+      throw new Error("No active MIDI tracks with notes to export.");
+    }
+
+    const res = await audioApi.exportMidiFile(destPath, {
+      bpm: state.bpm,
+      tracks: midiTracks,
+    });
+    get().showToast(
+      `Exported MIDI (${res.trackCount} tracks, ${res.noteCount.toLocaleString()} notes)`
+    );
+    return res;
   },
 
   dropFxClipOnTimeline: (item: FxLibraryItem, targetTrackId?: string) => {
@@ -1962,7 +2326,9 @@ export const useDawStore = create<DawState>((set, get) => ({
   clearTrackNotes: (trackId) => {
     set((state) => {
       const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, notes: [], audioClips: [] } : t
+        t.id === trackId
+          ? { ...t, notes: [], controlEvents: [], audioClips: [] }
+          : t
       );
       syncSequencer(nextTracks);
       return {
@@ -1993,6 +2359,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       future: [currentSnap, ...state.future].slice(0, MAX_HISTORY),
       isDirty: true,
     });
+    void get().syncAllBusSfz();
     if (previous.bpm !== state.bpm) {
       void audioApi
         .setBpm(previous.bpm)
@@ -2016,6 +2383,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       future: remainingFuture,
       isDirty: true,
     });
+    void get().syncAllBusSfz();
     if (next.bpm !== state.bpm) {
       void audioApi
         .setBpm(next.bpm)

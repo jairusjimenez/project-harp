@@ -6,6 +6,7 @@
 //! - Optionally runs BPM detection and melodic stem-to-MIDI transcription
 //!
 //! Desktop-only CLI execution is cleanly guarded behind `#[cfg(desktop)]`.
+#![cfg_attr(mobile, allow(dead_code, unused_imports))]
 
 use crate::audio::{
     analysis::{analyze_audio_file, detect_bpm, transcribe_melodic_stem, TranscribedNote},
@@ -13,14 +14,29 @@ use crate::audio::{
     mic::project_audio_dir,
     AudioEngine,
 };
+#[cfg(desktop)]
+use crate::audio::{
+    dynamics::AudioDynamicsEnvelope,
+    stem_midi::{
+        detect_drum_active_window, transcribe_bass_stem_808, transcribe_drum_stem_hybrid,
+    },
+    studio_synth::{HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, STUDIO_TRAP_DRUMS_PROGRAM},
+};
+use crate::midi_import::{
+    merge_drum_tracks, parse_midi_file, MidiPostProcessOptions, ParsedMidiTrack,
+};
+#[cfg(desktop)]
+use crate::midi_import::{
+    apply_installed_sfz_routing, enhance_ai_midi_tracks_with_key, fuse_hybrid_drums,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(desktop)]
@@ -28,7 +44,7 @@ use futures_util::StreamExt;
 #[cfg(desktop)]
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 #[cfg(desktop)]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(desktop)]
 use tokio::process::Command;
 
@@ -45,26 +61,46 @@ const YTDLP_TIMEOUT: Duration = Duration::from_secs(600);
 #[cfg(desktop)]
 const DEMUCS_TIMEOUT: Duration = Duration::from_secs(1200);
 #[cfg(desktop)]
-const STDERR_TAIL_LINES: usize = 8;
+const YOURMT3_TIMEOUT: Duration = Duration::from_secs(1800);
+#[cfg(desktop)]
+const ADTOF_TIMEOUT: Duration = Duration::from_secs(600);
+#[cfg(desktop)]
+const AI_INSTALL_TIMEOUT: Duration = Duration::from_secs(1800);
+#[cfg(desktop)]
+const STDERR_TAIL_LINES: usize = 10;
+const MIN_YOURMT3_CHECKPOINT_BYTES: u64 = 50 * 1024 * 1024;
+const ADTOF_READY_MARKER: &str = "adtof_ready.marker";
+const PYTORCH_CUDA_INDEX_URL: &str = "https://download.pytorch.org/whl/cu128";
+const TORCH_CUDA_SPEC: &str = "torch==2.7.1+cu128";
+const TORCHAUDIO_CUDA_SPEC: &str = "torchaudio==2.7.1+cu128";
+const TRANSFORMERS_MT3_SPEC: &str = "transformers==4.43.4";
+const ADTOF_GIT_SPEC: &str = "git+https://github.com/xavriley/ADTOF-pytorch.git";
 
 #[cfg(all(desktop, target_os = "windows"))]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const SONG_IMPORT_PROGRESS_EVENT: &str = "song-import-progress";
+pub const AI_MIDI_INSTALL_PROGRESS_EVENT: &str = "ai-midi-install-progress";
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum StemMode {
     Full,
     Four,
     Six,
+    FullMidi,
+    StemsAndMidi,
 }
 
 impl StemMode {
     pub fn demucs_model(self) -> &'static str {
         match self {
-            StemMode::Full => "none",
-            StemMode::Four => "htdemucs",
+            StemMode::Full | StemMode::FullMidi => "none",
+            StemMode::Four | StemMode::StemsAndMidi => "htdemucs",
             StemMode::Six => "htdemucs_6s",
         }
     }
@@ -72,9 +108,18 @@ impl StemMode {
     pub fn expected_stems(self) -> &'static [&'static str] {
         match self {
             StemMode::Full => &["full"],
-            StemMode::Four => &["drums", "bass", "vocals", "other"],
+            StemMode::FullMidi => &[],
+            StemMode::Four | StemMode::StemsAndMidi => &["drums", "bass", "vocals", "other"],
             StemMode::Six => &["drums", "bass", "vocals", "guitar", "piano", "other"],
         }
+    }
+
+    pub fn needs_demucs(self) -> bool {
+        matches!(self, StemMode::Four | StemMode::Six | StemMode::StemsAndMidi)
+    }
+
+    pub fn uses_ai_full_midi(self) -> bool {
+        matches!(self, StemMode::FullMidi | StemMode::StemsAndMidi)
     }
 }
 
@@ -90,12 +135,29 @@ pub enum SongImportSource {
 pub struct SongImportRequest {
     pub source: SongImportSource,
     pub stem_mode: StemMode,
+    #[serde(default)]
     pub detect_bpm_and_midi: bool,
+    /// When running AI Full MIDI transcription, boost drum recall with `ADTOF-pytorch`
+    /// and split sub-bass foundation notes (`<= G2`) into a dedicated Bass track.
+    #[serde(default = "default_true")]
+    pub drum_and_bass_boost: bool,
+    /// Enable audio-guided dynamics, sustain phrasing, drum cleanup, and studio FX mix defaults.
+    #[serde(default = "default_true", alias = "autoEnhance")]
+    pub auto_apply_fx: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SongImportProgressEvent {
+    pub stage: String,
+    pub percent: f32,
+    pub message: String,
+    pub log_line: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiMidiInstallProgressEvent {
     pub stage: String,
     pub percent: f32,
     pub message: String,
@@ -124,6 +186,9 @@ pub struct ImportedSongResult {
     pub first_downbeat_sec: f64,
     pub downbeats: Vec<f64>,
     pub stems: Vec<ImportedStemClip>,
+    pub midi_tracks: Vec<ParsedMidiTrack>,
+    pub auto_apply_fx: bool,
+    pub ai_engine_used: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +200,11 @@ pub struct SongImportToolsStatus {
     pub demucs_ready: bool,
     pub demucs_source: Option<String>,
     pub basic_pitch_ready: bool,
+    pub uv_ready: bool,
+    pub cuda_gpu_name: Option<String>,
+    pub yourmt3_ready: bool,
+    pub adtof_ready: bool,
+    pub mt3_models_dir: String,
 }
 
 pub struct SongImportManager {
@@ -219,6 +289,54 @@ impl SongImportManager {
         }
         #[cfg(not(desktop))]
         let _ = pid_opt;
+    }
+}
+
+/// Separate cancellation & lifecycle guard for the one-click AI MIDI Engine installer
+/// so Plugins tab installation can be cancelled independently of song imports.
+pub struct AiMidiInstallManager {
+    inner: SongImportManager,
+}
+
+impl Default for AiMidiInstallManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AiMidiInstallManager {
+    pub fn new() -> Self {
+        Self {
+            inner: SongImportManager::new(),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    pub fn reset_for_run(&self) -> Result<(), String> {
+        self.inner
+            .reset_for_run()
+            .map_err(|_| "AI MIDI Engine installation is already in progress.".to_string())
+    }
+
+    pub fn finish_run(&self) {
+        self.inner.finish_run();
+    }
+
+    pub fn set_active_pid(&self, pid: Option<u32>) {
+        self.inner.set_active_pid(pid);
+    }
+
+    pub fn register_child(&self, pid: Option<u32>) -> Result<(), String> {
+        self.inner
+            .register_child(pid)
+            .map_err(|_| "AI MIDI Engine installation cancelled.".to_string())
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancel();
     }
 }
 
@@ -467,6 +585,23 @@ fn emit_progress(
     let _ = app.emit(SONG_IMPORT_PROGRESS_EVENT, payload);
 }
 
+#[cfg(desktop)]
+fn emit_ai_install_progress(
+    app: &AppHandle,
+    stage: &str,
+    percent: f32,
+    message: impl Into<String>,
+    log_line: Option<String>,
+) {
+    let payload = AiMidiInstallProgressEvent {
+        stage: stage.to_string(),
+        percent: percent.clamp(0.0, 100.0),
+        message: message.into(),
+        log_line,
+    };
+    let _ = app.emit(AI_MIDI_INSTALL_PROGRESS_EVENT, payload);
+}
+
 fn timestamp_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -545,6 +680,572 @@ fn tools_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .join("tools");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create tools directory: {e}"))?;
     Ok(dir)
+}
+
+/// Read-only path resolution for `<appLocalData>/models/mt3` (does not create directories).
+pub fn resolve_mt3_models_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .ok()
+        .map(|base| base.join("models").join("mt3"))
+}
+
+#[cfg(desktop)]
+fn ensure_mt3_models_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = resolve_mt3_models_dir(app)
+        .ok_or_else(|| "Failed to resolve local AppData directory for AI MIDI models.".to_string())?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create AI MIDI models directory: {e}"))?;
+    Ok(dir)
+}
+
+/// Validates that a model checkpoint file is large enough (`>= 50 MB`) and begins
+/// with a valid PyTorch ZIP (`PK\x03\x04`), legacy pickle (`0x80`), or safetensors header
+/// so truncated, 0-byte, or HTML-error downloads are treated as corrupted.
+pub fn is_valid_checkpoint_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let len = meta.len();
+    if len < MIN_YOURMT3_CHECKPOINT_BYTES {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    use std::io::Read;
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    match ext.as_str() {
+        "ckpt" | "pt" | "pth" => {
+            // Modern PyTorch checkpoints are ZIP archives (`PK\x03\x04`); legacy pickle starts with 0x80.
+            header.starts_with(b"PK\x03\x04") || header[0] == 0x80
+        }
+        "safetensors" => {
+            let header_len = u64::from_le_bytes(header);
+            header_len > 0 && header_len < 64 * 1024 * 1024 && header_len + 8 < len
+        }
+        _ => false,
+    }
+}
+
+/// Recursively inspects `<models_dir>/yourmt3` (up to depth 4) for a valid checkpoint file
+/// (`>= 50 MB` with valid header) so partial/corrupt downloads never falsely report "Ready".
+pub fn has_yourmt3_checkpoint(models_dir: &Path) -> bool {
+    fn scan(dir: &Path, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if scan(&path, depth - 1) {
+                    return true;
+                }
+            } else if path.is_file() && is_valid_checkpoint_file(&path) {
+                return true;
+            }
+        }
+        false
+    }
+
+    let sub = models_dir.join("yourmt3");
+    if sub.is_dir() && scan(&sub, 4) {
+        return true;
+    }
+    models_dir.is_dir() && scan(models_dir, 3)
+}
+
+#[derive(Debug, Default)]
+pub struct Mt3ModelAudit {
+    pub valid_checkpoints: Vec<(PathBuf, u64)>,
+    pub removed_corrupted: Vec<String>,
+    pub adtof_marker_present: bool,
+}
+
+/// Scans `<models_dir>` for existing checkpoints and deletes any partial (`.incomplete`,
+/// `.tmp`, `.part`) or corrupted model files so the installer automatically replaces them.
+pub fn audit_and_clean_mt3_models(models_dir: &Path) -> Mt3ModelAudit {
+    fn walk(dir: &Path, depth: usize, out: &mut Mt3ModelAudit) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            // Skip active temp probe directories
+            if path.is_dir() {
+                if !name.starts_with(".install-probe-") {
+                    walk(&path, depth - 1, out);
+                }
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+
+            if matches!(ext.as_str(), "incomplete" | "tmp" | "part") {
+                if std::fs::remove_file(&path).is_ok() {
+                    out.removed_corrupted.push(format!("{name} (incomplete download)"));
+                }
+            } else if matches!(ext.as_str(), "ckpt" | "pt" | "pth" | "safetensors") {
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if is_valid_checkpoint_file(&path) {
+                    out.valid_checkpoints.push((path, size_bytes));
+                } else if std::fs::remove_file(&path).is_ok() {
+                    let mb = size_bytes as f64 / (1024.0 * 1024.0);
+                    out.removed_corrupted
+                        .push(format!("{name} ({mb:.1} MB, invalid/corrupted)"));
+                }
+            }
+        }
+    }
+
+    let mut audit = Mt3ModelAudit {
+        adtof_marker_present: has_adtof_marker(models_dir),
+        ..Default::default()
+    };
+    if models_dir.is_dir() {
+        walk(models_dir, 5, &mut audit);
+    }
+    audit
+}
+
+#[cfg(desktop)]
+fn purge_yourmt3_checkpoints(models_dir: &Path) -> usize {
+    let mut removed = 0usize;
+    let sub = models_dir.join("yourmt3");
+    if sub.is_dir() && std::fs::remove_dir_all(&sub).is_ok() {
+        removed += 1;
+    }
+    if let Ok(entries) = std::fs::read_dir(models_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(ext.as_str(), "ckpt" | "pt" | "pth" | "safetensors" | "incomplete" | "tmp" | "part")
+                    && std::fs::remove_file(&path).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Streams a child process pipe chunk-by-chunk and yields every line immediately upon
+/// encountering EITHER `\n` (uvx/Python logs) OR `\r` (tqdm/HuggingFace progress bars).
+#[cfg(desktop)]
+async fn stream_process_lines<R, F>(mut reader: R, mut on_line: F)
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(String),
+{
+    let mut chunk = [0u8; 1024];
+    let mut pending = Vec::with_capacity(256);
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        for &b in &chunk[..n] {
+            if b == b'\n' || b == b'\r' {
+                if !pending.is_empty() {
+                    let line = String::from_utf8_lossy(&pending).trim().to_string();
+                    pending.clear();
+                    if !line.is_empty() {
+                        on_line(line);
+                    }
+                }
+            } else {
+                pending.push(b);
+                // Prevent unbounded growth on giant non-newline blobs
+                if pending.len() >= 4096 {
+                    let line = String::from_utf8_lossy(&pending).trim().to_string();
+                    pending.clear();
+                    if !line.is_empty() {
+                        on_line(line);
+                    }
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let line = String::from_utf8_lossy(&pending).trim().to_string();
+        if !line.is_empty() {
+            on_line(line);
+        }
+    }
+}
+
+/// Maps `uvx` / HuggingFace / PyTorch log lines to a monotonic install progress percentage
+/// and human-readable status message.
+#[cfg(desktop)]
+fn infer_yourmt3_install_status(
+    line: &str,
+    progress: ProgressRange,
+    current_pct: f32,
+) -> (f32, &'static str, String) {
+    let lower = line.to_ascii_lowercase();
+    if let Some(pct) = parse_demucs_progress(line) {
+        let mapped = progress.base + progress.span * (0.45 + 0.50 * (pct / 100.0));
+        return (
+            mapped.max(current_pct),
+            "downloading",
+            format!("Downloading YourMT3+ model ({pct:.0}%)..."),
+        );
+    }
+    if lower.starts_with("resolved ") || lower.contains("resolving") {
+        return (
+            (progress.base + progress.span * 0.14).max(current_pct),
+            "installing",
+            "Resolved Python packages — downloading dependencies...".to_string(),
+        );
+    }
+    if lower.starts_with("downloading ")
+        || lower.starts_with("downloaded ")
+        || lower.contains("fetching ")
+    {
+        let next = (current_pct + 1.0).min(progress.base + progress.span * 0.48);
+        return (
+            next.max(progress.base + progress.span * 0.18),
+            "downloading",
+            format!(
+                "Downloading packages ({})...",
+                line.chars().take(48).collect::<String>()
+            ),
+        );
+    }
+    if lower.starts_with("prepared ") || lower.starts_with("built ") || lower.starts_with("installed ") {
+        return (
+            (progress.base + progress.span * 0.52).max(current_pct),
+            "installing",
+            "Python environment ready — loading YourMT3+ model...".to_string(),
+        );
+    }
+    if lower.contains("checkpoint") || lower.contains("loading") || lower.contains("cuda") {
+        return (
+            (progress.base + progress.span * 0.78).max(current_pct),
+            "verifying",
+            "Loading YourMT3+ checkpoint & running verification...".to_string(),
+        );
+    }
+    let nudged = (current_pct + 0.4).min(progress.base + progress.span * 0.92);
+    (
+        nudged,
+        "installing",
+        "Setting up YourMT3+ Python environment & model...".to_string(),
+    )
+}
+
+/// Formats a byte count into a human-readable KB / MB / GB string.
+pub fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Current epoch timestamp in milliseconds as `u64` for lock-free atomic tracking.
+#[cfg(desktop)]
+fn now_epoch_ms_u64() -> u64 {
+    timestamp_ms().min(u64::MAX as u128) as u64
+}
+
+/// Formats an elapsed duration as `45s` or `2m 15s`.
+fn format_elapsed_short(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// Atomically raises a shared progress percentage (stored as `f32::to_bits`) without
+/// ever stepping backward across concurrent stdout, stderr, and heartbeat tasks.
+fn atomic_max_pct(slot: &AtomicU32, candidate: f32) -> f32 {
+    let mut cur_bits = slot.load(Ordering::Relaxed);
+    loop {
+        let cur = f32::from_bits(cur_bits);
+        let next = cur.max(candidate);
+        let next_bits = next.to_bits();
+        if next_bits == cur_bits {
+            return cur;
+        }
+        match slot.compare_exchange_weak(cur_bits, next_bits, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return next,
+            Err(observed) => cur_bits = observed,
+        }
+    }
+}
+
+/// Resolves the active `uv` cache directory (`UV_CACHE_DIR` if set, otherwise the
+/// platform default `%LOCALAPPDATA%\uv\cache` on Windows / `~/Library/Caches/uv` on macOS /
+/// `$XDG_CACHE_HOME/uv` or `~/.cache/uv` on Linux).
+#[cfg(desktop)]
+fn resolve_uv_cache_dir() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("UV_CACHE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|local| PathBuf::from(local).join("uv").join("cache"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|home| PathBuf::from(home).join("Library").join("Caches").join("uv"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("uv"));
+            }
+        }
+        std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|home| PathBuf::from(home).join(".cache").join("uv"))
+    }
+}
+
+/// Iterative directory size walk that tolerates transient files being written/renamed
+/// mid-download (e.g. `uv` extracting multi-GB PyTorch wheels).
+fn dir_size_bytes(root: &Path) -> u64 {
+    if !root.exists() {
+        return 0;
+    }
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            } else if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+/// Spawns a background heartbeat during AI MIDI Engine installation that polls the active
+/// `uv` cache and `models_dir` size whenever `uvx` stdout/stderr has been silent for >= 5s.
+/// Keeps the Install Log and progress bar alive while multi-GB PyTorch CUDA wheels download.
+#[cfg(desktop)]
+fn spawn_install_heartbeat(
+    app: AppHandle,
+    models_dir: PathBuf,
+    label: String,
+    max_pct: f32,
+    shared_pct: Arc<AtomicU32>,
+    last_output_ms: Arc<AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
+    let uv_cache_dir = resolve_uv_cache_dir();
+    tokio::spawn(async move {
+        let started_at = Instant::now();
+        let baseline_uv = uv_cache_dir.clone();
+        let baseline_models = models_dir.clone();
+        let (base_uv_bytes, base_model_bytes) = tokio::task::spawn_blocking(move || {
+            let uv = baseline_uv.as_deref().map(dir_size_bytes).unwrap_or(0);
+            let mdl = dir_size_bytes(&baseline_models);
+            (uv, mdl)
+        })
+        .await
+        .unwrap_or((0, 0));
+
+        let mut prev_total = base_uv_bytes.saturating_add(base_model_bytes);
+        let mut prev_sample_at = Instant::now();
+        let mut idle_ticks: u32 = 0;
+
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so we wait 5s before the first check.
+        ticker.tick().await;
+
+        loop {
+            ticker.tick().await;
+            let now_ms = now_epoch_ms_u64();
+            let last_ms = last_output_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) < 5_000 {
+                idle_ticks = 0;
+                continue;
+            }
+
+            let uv_dir_clone = uv_cache_dir.clone();
+            let models_dir_clone = models_dir.clone();
+            let (uv_bytes, model_bytes) = tokio::task::spawn_blocking(move || {
+                let uv = uv_dir_clone.as_deref().map(dir_size_bytes).unwrap_or(0);
+                let mdl = dir_size_bytes(&models_dir_clone);
+                (uv, mdl)
+            })
+            .await
+            .unwrap_or((base_uv_bytes, base_model_bytes));
+
+            let sample_now = Instant::now();
+            let dt_secs = sample_now
+                .duration_since(prev_sample_at)
+                .as_secs_f64()
+                .max(0.5);
+            let total_now = uv_bytes.saturating_add(model_bytes);
+            let base_total = base_uv_bytes.saturating_add(base_model_bytes);
+            let session_delta = total_now.saturating_sub(base_total);
+            let step_delta = total_now.saturating_sub(prev_total);
+
+            prev_total = total_now;
+            prev_sample_at = sample_now;
+
+            let uv_fmt = format_byte_size(uv_bytes);
+            let model_fmt = format_byte_size(model_bytes);
+
+            if step_delta > 0 {
+                idle_ticks = 0;
+                let mb_per_sec = (step_delta as f64) / (1024.0 * 1024.0) / dt_secs;
+                let cur = f32::from_bits(shared_pct.load(Ordering::Relaxed));
+                let nudged = atomic_max_pct(&shared_pct, (cur + 0.6).min(max_pct));
+                let delta_fmt = format_byte_size(session_delta);
+                let msg = format!(
+                    "{label} ({delta_fmt} downloaded, {mb_per_sec:.1} MB/s)..."
+                );
+                let log = format!(
+                    "[heartbeat] Active download/extract: +{delta_fmt} ({mb_per_sec:.1} MB/s) — uv cache: {uv_fmt}, models: {model_fmt}"
+                );
+                emit_ai_install_progress(&app, "downloading", nudged, msg, Some(log));
+            } else {
+                idle_ticks = idle_ticks.saturating_add(1);
+                // Emit every ~10s when disk size is steady (e.g. unpacking wheels / loading CUDA)
+                if idle_ticks % 2 == 1 {
+                    let cur = f32::from_bits(shared_pct.load(Ordering::Relaxed));
+                    let elapsed_fmt = format_elapsed_short(started_at.elapsed());
+                    let msg = format!(
+                        "{label} — unpacking / initializing ({uv_fmt} cached)..."
+                    );
+                    let log = format!(
+                        "[heartbeat] Still working ({elapsed_fmt} elapsed) — uv cache: {uv_fmt}, models: {model_fmt}"
+                    );
+                    emit_ai_install_progress(&app, "installing", cur, msg, Some(log));
+                }
+            }
+        }
+    })
+}
+
+pub fn has_adtof_marker(models_dir: &Path) -> bool {
+    models_dir.join(ADTOF_READY_MARKER).is_file()
+}
+
+/// Builds deterministic `uvx` arguments for `YourMT3+` (`mt3-infer[torch]`).
+/// Always pins Python 3.12 and `transformers==4.43.4` (required by `mt3-infer` T5Stack).
+/// When `use_cuda` is true, pins PyTorch 2.7.1+cu128 with `unsafe-best-match` so NVIDIA
+/// Blackwell/Ada/Ampere GPUs run at full speed instead of silently pulling CPU wheels.
+pub fn build_yourmt3_uvx_args(use_cuda: bool) -> Vec<String> {
+    let mut args = vec!["--python".to_string(), "3.12".to_string()];
+    if use_cuda {
+        args.extend([
+            "--index-strategy".to_string(),
+            "unsafe-best-match".to_string(),
+            "--extra-index-url".to_string(),
+            PYTORCH_CUDA_INDEX_URL.to_string(),
+            "--with".to_string(),
+            TORCH_CUDA_SPEC.to_string(),
+            "--with".to_string(),
+            TORCHAUDIO_CUDA_SPEC.to_string(),
+        ]);
+    }
+    args.extend([
+        "--with".to_string(),
+        TRANSFORMERS_MT3_SPEC.to_string(),
+        "--from".to_string(),
+        "mt3-infer[torch]".to_string(),
+    ]);
+    args
+}
+
+/// Builds deterministic `uvx` arguments for `ADTOF-pytorch` neural drum transcription.
+pub fn build_adtof_uvx_args() -> Vec<String> {
+    vec![
+        "--python".to_string(),
+        "3.12".to_string(),
+        "--with".to_string(),
+        ADTOF_GIT_SPEC.to_string(),
+        "python".to_string(),
+        "-c".to_string(),
+        "import adtof_pytorch, sys; adtof_pytorch.transcribe_to_midi(sys.argv[1], sys.argv[2])"
+            .to_string(),
+    ]
+}
+
+#[cfg(desktop)]
+pub fn detect_cuda_gpu() -> Option<String> {
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args(["--query-gpu=name", "--format=csv,noheader"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|s| s.to_string())
 }
 
 fn ytdlp_binary_name() -> &'static str {
@@ -634,14 +1335,28 @@ pub async fn check_song_import_tools(app: AppHandle) -> SongImportToolsStatus {
     {
         let ffmpeg_ready = probe_ffmpeg_ready(&app).await;
         let app_clone = app.clone();
-        let (ytdlp, demucs, basic_pitch_ready) = tokio::task::spawn_blocking(move || {
-            let ytdlp = resolve_ytdlp(&app_clone);
-            let demucs = resolve_demucs_runner();
-            let basic_pitch_ready = which_exists("basic-pitch", &["--help"]);
-            (ytdlp, demucs, basic_pitch_ready)
-        })
-        .await
-        .unwrap_or((None, None, false));
+        let (ytdlp, demucs, basic_pitch_ready, uv_ready, cuda_gpu_name, models_dir) =
+            tokio::task::spawn_blocking(move || {
+                let ytdlp = resolve_ytdlp(&app_clone);
+                let demucs = resolve_demucs_runner();
+                let basic_pitch_ready = which_exists("basic-pitch", &["--help"]);
+                let uv_ready = which_exists("uvx", &["--version"]);
+                let cuda_gpu_name = detect_cuda_gpu();
+                let models_dir = resolve_mt3_models_dir(&app_clone).unwrap_or_default();
+                (
+                    ytdlp,
+                    demucs,
+                    basic_pitch_ready,
+                    uv_ready,
+                    cuda_gpu_name,
+                    models_dir,
+                )
+            })
+            .await
+            .unwrap_or((None, None, false, false, None, PathBuf::new()));
+
+        let yourmt3_ready = uv_ready && has_yourmt3_checkpoint(&models_dir);
+        let adtof_ready = uv_ready && has_adtof_marker(&models_dir);
 
         SongImportToolsStatus {
             ffmpeg_ready,
@@ -650,6 +1365,11 @@ pub async fn check_song_import_tools(app: AppHandle) -> SongImportToolsStatus {
             demucs_ready: demucs.is_some(),
             demucs_source: demucs.map(|r| r.source_label()),
             basic_pitch_ready,
+            uv_ready,
+            cuda_gpu_name,
+            yourmt3_ready,
+            adtof_ready,
+            mt3_models_dir: models_dir.to_string_lossy().to_string(),
         }
     }
     #[cfg(mobile)]
@@ -662,6 +1382,11 @@ pub async fn check_song_import_tools(app: AppHandle) -> SongImportToolsStatus {
             demucs_ready: false,
             demucs_source: None,
             basic_pitch_ready: false,
+            uv_ready: false,
+            cuda_gpu_name: None,
+            yourmt3_ready: false,
+            adtof_ready: false,
+            mt3_models_dir: String::new(),
         }
     }
 }
@@ -1199,20 +1924,81 @@ async fn run_ffmpeg_normalize(
 }
 
 #[cfg(desktop)]
+#[derive(Clone, Copy)]
+struct ProgressRange {
+    base: f32,
+    span: f32,
+}
+
+#[cfg(desktop)]
+struct DemucsRunOptions<'a> {
+    runner: &'a DemucsRunner,
+    model: &'a str,
+    input_wav: &'a Path,
+    out_dir: &'a Path,
+    force_cpu: bool,
+    use_cuda_wheels: bool,
+    progress: ProgressRange,
+}
+
+#[cfg(desktop)]
+struct YourMt3RunOptions<'a> {
+    input_wav: &'a Path,
+    output_mid: &'a Path,
+    models_dir: &'a Path,
+    progress: ProgressRange,
+    event_channel: &'a str,
+}
+
+#[cfg(desktop)]
+struct AiMidiPipelineOptions<'a> {
+    mix_wav: &'a Path,
+    adtof_source_wav: &'a Path,
+    work_dir: &'a Path,
+    final_dir: &'a Path,
+    analysis_bpm: f32,
+    detected_key: Option<&'a str>,
+    first_downbeat_sec: f64,
+    drum_and_bass_boost: bool,
+    auto_enhance: bool,
+    progress: ProgressRange,
+}
+
+#[cfg(desktop)]
 async fn invoke_demucs_once(
     app: &AppHandle,
     manager: &SongImportManager,
-    runner: &DemucsRunner,
-    model: &str,
-    input_wav: &Path,
-    out_dir: &Path,
-    force_cpu: bool,
+    opts: &DemucsRunOptions<'_>,
 ) -> Result<(), String> {
-    let mut cmd = match runner {
+    let mut cmd = match opts.runner {
         DemucsRunner::Direct => Command::new("demucs"),
         DemucsRunner::Uvx => {
             let mut c = Command::new("uvx");
-            c.args(["--from", "demucs", "demucs"]);
+            // `demucs` omits `numpy` from its package metadata on newer PyTorch
+            // wheels and needs `soundfile` for reliable WAV saving on Windows.
+            if opts.use_cuda_wheels && !opts.force_cpu {
+                c.args([
+                    "--python",
+                    "3.12",
+                    "--index-strategy",
+                    "unsafe-best-match",
+                    "--extra-index-url",
+                    PYTORCH_CUDA_INDEX_URL,
+                    "--with",
+                    TORCH_CUDA_SPEC,
+                    "--with",
+                    TORCHAUDIO_CUDA_SPEC,
+                ]);
+            }
+            c.args([
+                "--with",
+                "numpy",
+                "--with",
+                "soundfile",
+                "--from",
+                "demucs",
+                "demucs",
+            ]);
             c
         }
         DemucsRunner::PythonModule(py) => {
@@ -1222,13 +2008,14 @@ async fn invoke_demucs_once(
         }
     };
 
-    cmd.args(["-n", model, "-o", &out_dir.to_string_lossy()]);
-    if force_cpu {
+    cmd.args(["-n", opts.model, "-o", &opts.out_dir.to_string_lossy()]);
+    if opts.force_cpu {
         cmd.args(["-d", "cpu"]);
     }
-    cmd.arg(input_wav.to_string_lossy().as_ref())
+    cmd.arg(opts.input_wav.to_string_lossy().as_ref())
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
+        .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
         // Discard stdout so Demucs/PyTorch cannot deadlock on an unread pipe buffer.
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
@@ -1240,12 +2027,13 @@ async fn invoke_demucs_once(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to start Demucs ({}): {e}", runner.source_label()))?;
+        .map_err(|e| format!("Failed to start Demucs ({}): {e}", opts.runner.source_label()))?;
     let child_pid = child.id();
     manager.register_child(child_pid)?;
 
     let stderr = child.stderr.take();
     let app_err = app.clone();
+    let progress = opts.progress;
     let stderr_task = tokio::spawn(async move {
         let mut tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
         if let Some(err) = stderr {
@@ -1265,7 +2053,7 @@ async fn invoke_demucs_once(
                     }
                     push_stderr_tail(&mut tail, trimmed.to_string());
                     if let Some(pct) = parse_demucs_progress(trimmed) {
-                        let overall = 30.0 + pct * 0.52;
+                        let overall = progress.base + (pct / 100.0) * progress.span;
                         emit_progress(
                             &app_err,
                             "separating",
@@ -1277,7 +2065,7 @@ async fn invoke_demucs_once(
                         emit_progress(
                             &app_err,
                             "separating",
-                            35.0,
+                            progress.base + progress.span * 0.1,
                             "Separating stems with Demucs...",
                             Some(trimmed.to_string()),
                         );
@@ -1315,6 +2103,1285 @@ async fn invoke_demucs_once(
         });
     }
     Ok(())
+}
+
+#[cfg(desktop)]
+async fn invoke_yourmt3_once(
+    app: &AppHandle,
+    manager: &SongImportManager,
+    opts: &YourMt3RunOptions<'_>,
+    use_cuda: bool,
+) -> Result<(), String> {
+    let device = if use_cuda { "cuda" } else { "cpu" };
+    let mut cmd = Command::new("uvx");
+    cmd.args(build_yourmt3_uvx_args(use_cuda))
+        .args([
+            "mt3-infer",
+            "transcribe",
+            &opts.input_wav.to_string_lossy(),
+            "-m",
+            "yourmt3",
+            "-d",
+            device,
+            "-o",
+            &opts.output_mid.to_string_lossy(),
+        ])
+        .env("MT3_CHECKPOINT_DIR", opts.models_dir)
+        .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start YourMT3+ via uvx: {e}"))?;
+    let child_pid = child.id();
+    manager.register_child(child_pid)?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let is_install = opts.event_channel == AI_MIDI_INSTALL_PROGRESS_EVENT;
+    let progress = opts.progress;
+    let shared_pct = Arc::new(AtomicU32::new(progress.base.to_bits()));
+    let last_output_ms = Arc::new(AtomicU64::new(now_epoch_ms_u64()));
+
+    let heartbeat_task = if is_install {
+        let label = if use_cuda {
+            "Downloading CUDA PyTorch & YourMT3+ packages".to_string()
+        } else {
+            "Downloading PyTorch & YourMT3+ packages".to_string()
+        };
+        Some(spawn_install_heartbeat(
+            app.clone(),
+            opts.models_dir.to_path_buf(),
+            label,
+            progress.base + progress.span * 0.46,
+            Arc::clone(&shared_pct),
+            Arc::clone(&last_output_ms),
+        ))
+    } else {
+        None
+    };
+
+    let app_out = app.clone();
+    let shared_pct_out = Arc::clone(&shared_pct);
+    let last_out_ms = Arc::clone(&last_output_ms);
+    let stdout_task = tokio::spawn(async move {
+        if let Some(out) = stdout {
+            stream_process_lines(out, |line| {
+                last_out_ms.store(now_epoch_ms_u64(), Ordering::Relaxed);
+                if is_install {
+                    let cur = f32::from_bits(shared_pct_out.load(Ordering::Relaxed));
+                    let (next_pct, stage, msg) =
+                        infer_yourmt3_install_status(&line, progress, cur);
+                    let pct = atomic_max_pct(&shared_pct_out, next_pct);
+                    emit_ai_install_progress(&app_out, stage, pct, msg, Some(line));
+                } else {
+                    let pct = atomic_max_pct(&shared_pct_out, progress.base + progress.span * 0.25);
+                    emit_progress(
+                        &app_out,
+                        "transcribing",
+                        pct,
+                        format!(
+                            "Transcribing full multi-instrument MIDI ({})...",
+                            if use_cuda { "CUDA GPU" } else { "CPU" }
+                        ),
+                        Some(line),
+                    );
+                }
+            })
+            .await;
+        }
+    });
+
+    let app_err = app.clone();
+    let shared_pct_err = Arc::clone(&shared_pct);
+    let last_err_ms = Arc::clone(&last_output_ms);
+    let stderr_task = tokio::spawn(async move {
+        let mut tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
+        if let Some(err) = stderr {
+            stream_process_lines(err, |trimmed| {
+                last_err_ms.store(now_epoch_ms_u64(), Ordering::Relaxed);
+                push_stderr_tail(&mut tail, trimmed.clone());
+                if is_install {
+                    let cur = f32::from_bits(shared_pct_err.load(Ordering::Relaxed));
+                    let (next_pct, stage, msg) =
+                        infer_yourmt3_install_status(&trimmed, progress, cur);
+                    let pct = atomic_max_pct(&shared_pct_err, next_pct);
+                    emit_ai_install_progress(&app_err, stage, pct, msg, Some(trimmed));
+                } else if let Some(pct) = parse_demucs_progress(&trimmed) {
+                    let overall = progress.base + (pct / 100.0) * progress.span;
+                    let monotonic = atomic_max_pct(&shared_pct_err, overall);
+                    emit_progress(
+                        &app_err,
+                        "transcribing",
+                        monotonic,
+                        format!(
+                            "Transcribing full MIDI ({pct:.0}% • {})...",
+                            if use_cuda { "GPU" } else { "CPU" }
+                        ),
+                        Some(trimmed),
+                    );
+                } else {
+                    let monotonic =
+                        atomic_max_pct(&shared_pct_err, progress.base + progress.span * 0.15);
+                    emit_progress(
+                        &app_err,
+                        "transcribing",
+                        monotonic,
+                        format!(
+                            "Transcribing full multi-instrument MIDI ({})...",
+                            if use_cuda { "CUDA GPU" } else { "CPU" }
+                        ),
+                        Some(trimmed),
+                    );
+                }
+            })
+            .await;
+        }
+        join_stderr_tail(&tail)
+    });
+
+    let timeout = if is_install {
+        AI_INSTALL_TIMEOUT
+    } else {
+        YOURMT3_TIMEOUT
+    };
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(res) => {
+            if let Some(hb) = heartbeat_task {
+                hb.abort();
+            }
+            manager.set_active_pid(None);
+            res.map_err(|e| format!("YourMT3+ process failed: {e}"))?
+        }
+        Err(_) => {
+            if let Some(hb) = heartbeat_task {
+                hb.abort();
+            }
+            manager.set_active_pid(None);
+            if let Some(pid) = child_pid {
+                kill_process_tree(pid);
+            }
+            let _ = child.wait().await;
+            return Err("YourMT3+ MIDI transcription timed out.".to_string());
+        }
+    };
+
+    let _ = stdout_task.await;
+    let stderr_tail = stderr_task.await.unwrap_or_default();
+
+    if manager.is_cancelled() {
+        return Err(if is_install {
+            "AI MIDI Engine installation cancelled.".to_string()
+        } else {
+            "Import cancelled.".to_string()
+        });
+    }
+    if !status.success() {
+        return Err(if stderr_tail.is_empty() {
+            "YourMT3+ exited with a non-zero status.".to_string()
+        } else {
+            stderr_tail
+        });
+    }
+    if !opts.output_mid.is_file() {
+        return Err("YourMT3+ finished without creating an output MIDI file.".to_string());
+    }
+    Ok(())
+}
+
+/// Runs `YourMT3+` with automatic NVIDIA CUDA acceleration and transparent CPU fallback.
+/// Returns `Ok(used_cuda)` on success.
+#[cfg(desktop)]
+async fn run_yourmt3_transcribe(
+    app: &AppHandle,
+    manager: &SongImportManager,
+    opts: &YourMt3RunOptions<'_>,
+) -> Result<bool, String> {
+    let gpu = tokio::task::spawn_blocking(detect_cuda_gpu)
+        .await
+        .ok()
+        .flatten();
+    let is_install = opts.event_channel == AI_MIDI_INSTALL_PROGRESS_EVENT;
+
+    if let Some(gpu_name) = gpu {
+        let msg = if is_install {
+            format!("Installing YourMT3+ with CUDA GPU ({gpu_name})...")
+        } else {
+            format!("Transcribing full MIDI with YourMT3+ on {gpu_name}...")
+        };
+        if is_install {
+            emit_ai_install_progress(app, "installing", opts.progress.base, msg, None);
+        } else {
+            emit_progress(app, "transcribing", opts.progress.base, msg, None);
+        }
+
+        match invoke_yourmt3_once(app, manager, opts, true).await {
+            Ok(()) => return Ok(true),
+            Err(cuda_err) => {
+                if manager.is_cancelled() {
+                    return Err(cuda_err);
+                }
+                let fallback_msg = "CUDA acceleration failed — retrying YourMT3+ on CPU...";
+                if is_install {
+                    emit_ai_install_progress(
+                        app,
+                        "installing",
+                        opts.progress.base + 2.0,
+                        fallback_msg,
+                        Some(cuda_err),
+                    );
+                } else {
+                    emit_progress(
+                        app,
+                        "transcribing",
+                        opts.progress.base + 2.0,
+                        fallback_msg,
+                        Some(cuda_err),
+                    );
+                }
+            }
+        }
+    } else {
+        let msg = if is_install {
+            "No NVIDIA GPU detected — installing YourMT3+ (CPU mode)..."
+        } else {
+            "Transcribing full MIDI with YourMT3+ (CPU mode)..."
+        };
+        if is_install {
+            emit_ai_install_progress(app, "installing", opts.progress.base, msg, None);
+        } else {
+            emit_progress(app, "transcribing", opts.progress.base, msg, None);
+        }
+    }
+
+    invoke_yourmt3_once(app, manager, opts, false).await?;
+    Ok(false)
+}
+
+#[cfg(desktop)]
+async fn invoke_adtof_drums(
+    app: &AppHandle,
+    manager: &SongImportManager,
+    input_wav: &Path,
+    output_mid: &Path,
+    models_dir: &Path,
+    progress_pct: f32,
+    event_channel: &str,
+) -> Result<(), String> {
+    let is_install = event_channel == AI_MIDI_INSTALL_PROGRESS_EVENT;
+    let mut cmd = Command::new("uvx");
+    cmd.args(build_adtof_uvx_args())
+        .arg(input_wav.to_string_lossy().as_ref())
+        .arg(output_mid.to_string_lossy().as_ref())
+        .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start ADTOF-pytorch via uvx: {e}"))?;
+    let child_pid = child.id();
+    manager.register_child(child_pid)?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let shared_pct = Arc::new(AtomicU32::new(progress_pct.to_bits()));
+    let last_output_ms = Arc::new(AtomicU64::new(now_epoch_ms_u64()));
+
+    let heartbeat_task = if is_install {
+        Some(spawn_install_heartbeat(
+            app.clone(),
+            models_dir.to_path_buf(),
+            "Downloading ADTOF neural drum engine".to_string(),
+            (progress_pct + 8.0).min(95.0),
+            Arc::clone(&shared_pct),
+            Arc::clone(&last_output_ms),
+        ))
+    } else {
+        None
+    };
+
+    let app_out = app.clone();
+    let last_out_ms = Arc::clone(&last_output_ms);
+    let shared_pct_out = Arc::clone(&shared_pct);
+    let stdout_task = tokio::spawn(async move {
+        if let Some(out) = stdout {
+            stream_process_lines(out, |line| {
+                last_out_ms.store(now_epoch_ms_u64(), Ordering::Relaxed);
+                if is_install {
+                    let pct = f32::from_bits(shared_pct_out.load(Ordering::Relaxed));
+                    emit_ai_install_progress(
+                        &app_out,
+                        "installing",
+                        pct,
+                        "Setting up ADTOF neural drum engine...",
+                        Some(line),
+                    );
+                } else {
+                    emit_progress(
+                        &app_out,
+                        "transcribing",
+                        progress_pct,
+                        "Boosting drum groove with ADTOF neural drums...",
+                        Some(line),
+                    );
+                }
+            })
+            .await;
+        }
+    });
+
+    let app_err = app.clone();
+    let last_err_ms = Arc::clone(&last_output_ms);
+    let shared_pct_err = Arc::clone(&shared_pct);
+    let stderr_task = tokio::spawn(async move {
+        let mut tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
+        if let Some(err) = stderr {
+            stream_process_lines(err, |line| {
+                last_err_ms.store(now_epoch_ms_u64(), Ordering::Relaxed);
+                push_stderr_tail(&mut tail, line.clone());
+                if is_install {
+                    let pct = f32::from_bits(shared_pct_err.load(Ordering::Relaxed));
+                    emit_ai_install_progress(
+                        &app_err,
+                        "installing",
+                        pct,
+                        "Setting up ADTOF neural drum engine...",
+                        Some(line),
+                    );
+                } else {
+                    emit_progress(
+                        &app_err,
+                        "transcribing",
+                        progress_pct,
+                        "Boosting drum groove with ADTOF neural drums...",
+                        Some(line),
+                    );
+                }
+            })
+            .await;
+        }
+        join_stderr_tail(&tail)
+    });
+
+    let status = match tokio::time::timeout(ADTOF_TIMEOUT, child.wait()).await {
+        Ok(res) => {
+            if let Some(hb) = heartbeat_task {
+                hb.abort();
+            }
+            manager.set_active_pid(None);
+            res.map_err(|e| format!("ADTOF-pytorch process failed: {e}"))?
+        }
+        Err(_) => {
+            if let Some(hb) = heartbeat_task {
+                hb.abort();
+            }
+            manager.set_active_pid(None);
+            if let Some(pid) = child_pid {
+                kill_process_tree(pid);
+            }
+            let _ = child.wait().await;
+            return Err("ADTOF drum transcription timed out.".to_string());
+        }
+    };
+    let _ = stdout_task.await;
+    let stderr_tail = stderr_task.await.unwrap_or_default();
+
+    if manager.is_cancelled() {
+        return Err(if is_install {
+            "AI MIDI Engine installation cancelled.".to_string()
+        } else {
+            "Import cancelled.".to_string()
+        });
+    }
+    if !status.success() {
+        return Err(if stderr_tail.is_empty() {
+            "ADTOF-pytorch exited with a non-zero status.".to_string()
+        } else {
+            stderr_tail
+        });
+    }
+    if !output_mid.is_file() {
+        return Err("ADTOF-pytorch did not create an output MIDI file.".to_string());
+    }
+
+    // Mark ADTOF as verified in the models dir so readiness probes reflect it immediately.
+    let _ = std::fs::write(models_dir.join(ADTOF_READY_MARKER), b"ready\n");
+    Ok(())
+}
+
+/// Runs `YourMT3+` on multiple isolated melodic stems, reusing the verified CUDA/CPU choice.
+#[cfg(desktop)]
+async fn run_yourmt3_transcribe_batch(
+    app: &AppHandle,
+    manager: &SongImportManager,
+    items: &[(PathBuf, PathBuf, String)],
+    models_dir: &Path,
+    progress: ProgressRange,
+) -> Result<bool, String> {
+    if items.is_empty() {
+        return Ok(false);
+    }
+    let total = items.len() as f32;
+    let span_each = progress.span / total;
+    let mut used_cuda_any = false;
+
+    for (idx, (input_wav, output_mid, label)) in items.iter().enumerate() {
+        if manager.is_cancelled() {
+            return Err("Import cancelled.".to_string());
+        }
+        let item_base = progress.base + (idx as f32) * span_each;
+        emit_progress(
+            app,
+            "transcribing",
+            item_base,
+            format!("Transcribing {label} stem ({}/{})...", idx + 1, items.len()),
+            None,
+        );
+        let used_cuda = run_yourmt3_transcribe(
+            app,
+            manager,
+            &YourMt3RunOptions {
+                input_wav,
+                output_mid,
+                models_dir,
+                progress: ProgressRange {
+                    base: item_base,
+                    span: span_each,
+                },
+                event_channel: SONG_IMPORT_PROGRESS_EVENT,
+            },
+        )
+        .await?;
+        used_cuda_any |= used_cuda;
+    }
+
+    Ok(used_cuda_any)
+}
+
+#[cfg(desktop)]
+fn stem_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (sq / samples.len() as f64).sqrt() as f32
+}
+
+/// Stem-Guided Pure-MIDI pipeline:
+/// 1. Demucs `htdemucs_6s` separates stems into temporary `work_dir` (deleted afterwards).
+/// 2. `drums.wav`: Rust multi-band hybrid detector + optional isolated `ADTOF-pytorch` fused via
+///    `fuse_hybrid_drums`; selects built-in Trap/808 Studio Kit (`bank = 129`) when electronic.
+/// 3. `bass.wav`: Rust 808/sub-bass YIN pitch + `PitchBend` glide tracker (`bank = 129` if sub).
+/// 4. `guitar.wav`, `piano.wav`, `other.wav` (+ `vocals.wav` if prominent): clean YourMT3+ per stem.
+/// 5. Post-processes via `enhance_ai_midi_tracks` and returns 100% pure editable MIDI tracks.
+#[cfg(desktop)]
+#[allow(clippy::too_many_arguments)]
+async fn run_stem_guided_full_midi_pipeline(
+    app: &AppHandle,
+    manager: &SongImportManager,
+    runner: &DemucsRunner,
+    opts: &AiMidiPipelineOptions<'_>,
+) -> Result<(Vec<ParsedMidiTrack>, String), String> {
+    let models_dir = ensure_mt3_models_dir(app)?;
+    let demucs_out = opts.work_dir.join("demucs_out");
+    std::fs::create_dir_all(&demucs_out)
+        .map_err(|e| format!("Failed creating Demucs work folder: {e}"))?;
+
+    let has_cuda = tokio::task::spawn_blocking(detect_cuda_gpu)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+
+    let demucs_progress = ProgressRange {
+        base: opts.progress.base,
+        span: opts.progress.span * 0.34,
+    };
+
+    emit_progress(
+        app,
+        "separating",
+        demucs_progress.base,
+        "Isolating instruments with Demucs (6 stems) for clean MIDI...",
+        Some(format!(
+            "Runner: {}{}",
+            runner.source_label(),
+            if has_cuda { " (CUDA GPU)" } else { "" }
+        )),
+    );
+
+    if let Err(first_err) = invoke_demucs_once(
+        app,
+        manager,
+        &DemucsRunOptions {
+            runner,
+            model: "htdemucs_6s",
+            input_wav: opts.mix_wav,
+            out_dir: &demucs_out,
+            force_cpu: false,
+            use_cuda_wheels: has_cuda,
+            progress: demucs_progress,
+        },
+    )
+    .await
+    {
+        if manager.is_cancelled() {
+            return Err("Import cancelled.".to_string());
+        }
+        emit_progress(
+            app,
+            "separating",
+            demucs_progress.base + 2.0,
+            "GPU separation unavailable — retrying Demucs on CPU...",
+            Some(first_err),
+        );
+        invoke_demucs_once(
+            app,
+            manager,
+            &DemucsRunOptions {
+                runner,
+                model: "htdemucs_6s",
+                input_wav: opts.mix_wav,
+                out_dir: &demucs_out,
+                force_cpu: true,
+                use_cuda_wheels: false,
+                progress: demucs_progress,
+            },
+        )
+        .await?;
+    }
+
+    if manager.is_cancelled() {
+        return Err("Import cancelled.".to_string());
+    }
+
+    let stem_folder = demucs_out.join("htdemucs_6s").join("input_48k");
+    if !stem_folder.is_dir() {
+        return Err(format!(
+            "Demucs finished without expected stem folder: {}",
+            stem_folder.display()
+        ));
+    }
+
+    let mut collected_tracks: Vec<ParsedMidiTrack> = Vec::new();
+    let mut engine_parts: Vec<String> = vec!["Demucs 6s".to_string()];
+
+    // 1. Drums stem: pure-Rust hybrid onset detector + optional isolated ADTOF-pytorch
+    let drums_wav = stem_folder.join("drums.wav");
+    if drums_wav.is_file() {
+        let drums_pct = demucs_progress.base + demucs_progress.span + 2.0;
+        emit_progress(
+            app,
+            "transcribing",
+            drums_pct,
+            "Detecting drum groove & trap/808 kit character...",
+            None,
+        );
+        let d_path = drums_wav.clone();
+        let bpm = opts.analysis_bpm;
+        let db_sec = opts.first_downbeat_sec;
+        let rust_drums = tokio::task::spawn_blocking(move || {
+            let (samples, sr) = load_wav_mono(&d_path)?;
+            let active_win = detect_drum_active_window(&samples, sr);
+            Ok::<_, String>((transcribe_drum_stem_hybrid(&samples, sr, bpm, db_sec), active_win))
+        })
+        .await
+        .map_err(|e| format!("Drum stem worker failed: {e}"))??;
+        let drum_active_window = rust_drums.1;
+        let rust_drums = rust_drums.0;
+
+        let mut adtof_hits: Vec<TranscribedNote> = Vec::new();
+        if opts.drum_and_bass_boost {
+            let adtof_mid = opts.work_dir.join("adtof_isolated_drums.mid");
+            if invoke_adtof_drums(
+                app,
+                manager,
+                &drums_wav,
+                &adtof_mid,
+                &models_dir,
+                drums_pct + 3.0,
+                SONG_IMPORT_PROGRESS_EVENT,
+            )
+            .await
+            .is_ok()
+            {
+                let adtof_opts = MidiPostProcessOptions {
+                    target_bpm: Some(opts.analysis_bpm.clamp(40.0, 240.0)),
+                    first_downbeat_sec: opts.first_downbeat_sec.max(0.0),
+                    min_note_duration_ms: 20.0,
+                    dedup_window_ms: 20.0,
+                    min_track_notes: 1,
+                    smart_bass_split: false,
+                    quantize_grid_beats: None,
+                };
+                if let Ok(Ok(ap)) = tokio::task::spawn_blocking(move || {
+                    parse_midi_file(&adtof_mid, &adtof_opts)
+                })
+                .await
+                {
+                    adtof_hits = ap.tracks.into_iter().flat_map(|t| t.notes).collect();
+                    if !adtof_hits.is_empty() {
+                        engine_parts.push("ADTOF".to_string());
+                    }
+                }
+            } else if manager.is_cancelled() {
+                return Err("Import cancelled.".to_string());
+            }
+        }
+
+        let mut fused_notes = fuse_hybrid_drums(
+            &adtof_hits,
+            &rust_drums.notes,
+            &[],
+            opts.analysis_bpm,
+            rust_drums.is_electronic_trap,
+        );
+        if let Some((win_start, win_end)) = drum_active_window {
+            let secs_per_beat = 60.0 / (opts.analysis_bpm.clamp(40.0, 240.0) as f64);
+            fused_notes.retain(|n| {
+                let t_sec = n.start_beat * secs_per_beat + opts.first_downbeat_sec;
+                t_sec >= (win_start - 0.15) && t_sec <= (win_end + 0.25)
+            });
+        }
+        if !fused_notes.is_empty() {
+            let (bank, program, name, fx) = if rust_drums.is_electronic_trap {
+                (
+                    HARP_STUDIO_SYNTH_BANK,
+                    STUDIO_TRAP_DRUMS_PROGRAM,
+                    "Trap / 808 Drums",
+                    "trap-808-drums",
+                )
+            } else {
+                (128, 0, "Drum Kit", "cinematic-drums")
+            };
+            collected_tracks.push(ParsedMidiTrack {
+                name: name.to_string(),
+                preset: "drums".to_string(),
+                is_drum: true,
+                bank,
+                program,
+                suggested_fx_preset: Some(fx.to_string()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: fused_notes,
+                control_events: Vec::new(),
+                default_volume: 86,
+                default_pan: 0,
+            });
+        }
+    }
+
+    // 2. Bass stem: pure-Rust 808/sub-bass pitch + PitchBend glide tracker
+    let bass_wav = stem_folder.join("bass.wav");
+    if bass_wav.is_file() {
+        let b_path = bass_wav.clone();
+        let bpm = opts.analysis_bpm;
+        let db_sec = opts.first_downbeat_sec;
+        if let Ok(Ok(bass_res)) = tokio::task::spawn_blocking(move || {
+            let (samples, sr) = load_wav_mono(&b_path)?;
+            Ok::<_, String>(transcribe_bass_stem_808(&samples, sr, bpm, db_sec))
+        })
+        .await
+        {
+            if !bass_res.notes.is_empty() {
+                let (bank, program, name) = if bass_res.is_808_sub {
+                    (HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, "808 Sub Bass")
+                } else {
+                    (0, 33, "Finger Bass")
+                };
+                collected_tracks.push(ParsedMidiTrack {
+                    name: name.to_string(),
+                    preset: "bass".to_string(),
+                    is_drum: false,
+                    bank,
+                    program,
+                    suggested_fx_preset: Some("sub-bass-glue".to_string()),
+                    sfz_instrument_id: None,
+                    default_sidechain_duck: 0,
+                    notes: bass_res.notes,
+                    control_events: bass_res.control_events,
+                    default_volume: 82,
+                    default_pan: 0,
+                });
+            }
+        }
+    }
+
+    // 3. Melodic stems: filter non-silent stems and transcribe cleanly via YourMT3+
+    // Use a sensitive threshold for piano/other so quiet intro/outro bells & cello are preserved.
+    let melodic_candidates = [
+        ("guitar", "Guitar", 0.004f32),
+        ("piano", "Piano / Bells", 0.0015f32),
+        ("other", "Strings / Pads", 0.0015f32),
+        ("vocals", "Vocals", 0.015f32),
+    ];
+    let mut batch_items: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+    let mut stem_kinds: Vec<(&'static str, PathBuf)> = Vec::new();
+
+    for (stem_kind, label, min_rms) in melodic_candidates {
+        let wav_path = stem_folder.join(format!("{stem_kind}.wav"));
+        if !wav_path.is_file() {
+            continue;
+        }
+        let check_path = wav_path.clone();
+        let rms = tokio::task::spawn_blocking(move || {
+            load_wav_mono(&check_path)
+                .map(|(s, _)| stem_rms(&s))
+                .unwrap_or(0.0)
+        })
+        .await
+        .unwrap_or(0.0);
+        if rms >= min_rms {
+            let out_mid = opts.work_dir.join(format!("yourmt3_{stem_kind}.mid"));
+            batch_items.push((wav_path, out_mid.clone(), label.to_string()));
+            stem_kinds.push((stem_kind, out_mid));
+        }
+    }
+
+    let mt3_base = demucs_progress.base + demucs_progress.span + 6.0;
+    let mt3_span = (opts.progress.base + opts.progress.span - mt3_base - 4.0).max(10.0);
+    let used_cuda = run_yourmt3_transcribe_batch(
+        app,
+        manager,
+        &batch_items,
+        &models_dir,
+        ProgressRange {
+            base: mt3_base,
+            span: mt3_span,
+        },
+    )
+    .await?;
+
+    engine_parts.push(if used_cuda {
+        "YourMT3+ (CUDA)".to_string()
+    } else {
+        "YourMT3+ (CPU)".to_string()
+    });
+
+    for (stem_kind, mid_path) in stem_kinds {
+        if !mid_path.is_file() {
+            continue;
+        }
+        let min_notes = if stem_kind == "vocals" { 12 } else { 6 };
+        let parse_opts = MidiPostProcessOptions {
+            target_bpm: Some(opts.analysis_bpm.clamp(40.0, 240.0)),
+            first_downbeat_sec: opts.first_downbeat_sec.max(0.0),
+            min_note_duration_ms: 35.0,
+            dedup_window_ms: 25.0,
+            min_track_notes: min_notes,
+            smart_bass_split: false,
+            quantize_grid_beats: None,
+        };
+        if let Ok(Ok(parsed)) =
+            tokio::task::spawn_blocking(move || parse_midi_file(&mid_path, &parse_opts)).await
+        {
+            for mut tr in parsed.tracks {
+                // Drop stray drum bleed from melodic stems
+                if tr.is_drum {
+                    continue;
+                }
+                if stem_kind == "guitar" && matches!(tr.program, 0..=7 | 24..=25) {
+                    tr.program = 24;
+                    tr.preset = "guitar".to_string();
+                    tr.name = "Nylon Guitar".to_string();
+                    tr.suggested_fx_preset = Some("nylon-oud-pluck".to_string());
+                } else if stem_kind == "piano" && !tr.name.to_ascii_lowercase().contains("bell") {
+                    tr.name = format!("Piano / {}", tr.name);
+                } else if stem_kind == "vocals" {
+                    tr.name = format!("Lead / {}", tr.name);
+                }
+                collected_tracks.push(tr);
+            }
+        }
+    }
+
+    let mut final_tracks = if opts.auto_enhance {
+        emit_progress(
+            app,
+            "transcribing",
+            (opts.progress.base + opts.progress.span - 2.0).min(97.0),
+            "Shaping audio-guided dynamics, sustain & studio mix...",
+            None,
+        );
+        let env_wav = opts.mix_wav.to_path_buf();
+        let bpm = opts.analysis_bpm;
+        let db = opts.first_downbeat_sec;
+        let key_owned = opts.detected_key.map(str::to_string);
+        tokio::task::spawn_blocking(move || match AudioDynamicsEnvelope::from_wav_path(&env_wav) {
+            Ok(env) => enhance_ai_midi_tracks_with_key(
+                collected_tracks,
+                &env,
+                bpm,
+                db,
+                key_owned.as_deref(),
+            ),
+            Err(_) => collected_tracks,
+        })
+        .await
+        .map_err(|e| format!("Audio dynamics enhancement worker failed: {e}"))?
+    } else {
+        collected_tracks
+    };
+
+    if let Ok((storage, _)) = crate::sfz_packs::resolve_pack_storage_dir(app) {
+        let is_trap = final_tracks
+            .iter()
+            .any(|t| t.is_drum && t.bank == HARP_STUDIO_SYNTH_BANK);
+        let installed = crate::sfz_packs::list_installed_sfz_instrument_ids(&storage);
+        apply_installed_sfz_routing(&mut final_tracks, &installed, is_trap);
+    }
+
+    Ok((final_tracks, engine_parts.join(" + ")))
+}
+
+/// Runs the full neural Audio-to-MIDI pipeline (`YourMT3+` + optional `ADTOF` drum boost
+/// + Smart Bass Split + Bar 1 downbeat alignment) and returns clean `ParsedMidiTrack`s.
+#[cfg(desktop)]
+async fn run_ai_full_midi_pipeline(
+    app: &AppHandle,
+    manager: &SongImportManager,
+    opts: &AiMidiPipelineOptions<'_>,
+) -> Result<(Vec<ParsedMidiTrack>, String), String> {
+    let models_dir = ensure_mt3_models_dir(app)?;
+    let yourmt3_mid = opts.work_dir.join("yourmt3.mid");
+
+    let mt3_span = if opts.drum_and_bass_boost {
+        opts.progress.span * 0.72
+    } else {
+        opts.progress.span * 0.92
+    };
+
+    let used_cuda = run_yourmt3_transcribe(
+        app,
+        manager,
+        &YourMt3RunOptions {
+            input_wav: opts.mix_wav,
+            output_mid: &yourmt3_mid,
+            models_dir: &models_dir,
+            progress: ProgressRange {
+                base: opts.progress.base,
+                span: mt3_span,
+            },
+            event_channel: SONG_IMPORT_PROGRESS_EVENT,
+        },
+    )
+    .await?;
+
+    if manager.is_cancelled() {
+        return Err("Import cancelled.".to_string());
+    }
+
+    // Archive raw YourMT3+ MIDI next to the imported song for easy inspection/re-use
+    let _ = std::fs::copy(&yourmt3_mid, opts.final_dir.join("yourmt3_arrangement.mid"));
+
+    let parse_path = yourmt3_mid.clone();
+    let parse_opts = MidiPostProcessOptions::for_ai_transcription(
+        opts.analysis_bpm,
+        opts.first_downbeat_sec,
+        opts.drum_and_bass_boost,
+    );
+    let mut parsed = tokio::task::spawn_blocking(move || parse_midi_file(&parse_path, &parse_opts))
+        .await
+        .map_err(|e| format!("MIDI post-processing worker failed: {e}"))??;
+
+    let mut engine_label = if used_cuda {
+        "YourMT3+ (CUDA GPU)".to_string()
+    } else {
+        "YourMT3+ (CPU)".to_string()
+    };
+
+    if opts.drum_and_bass_boost {
+        let adtof_pct = opts.progress.base + mt3_span + 2.0;
+        emit_progress(
+            app,
+            "transcribing",
+            adtof_pct,
+            "Enhancing drum hits with ADTOF neural drum engine...",
+            None,
+        );
+        let adtof_mid = opts.work_dir.join("adtof_drums.mid");
+        match invoke_adtof_drums(
+            app,
+            manager,
+            opts.adtof_source_wav,
+            &adtof_mid,
+            &models_dir,
+            adtof_pct + 4.0,
+            SONG_IMPORT_PROGRESS_EVENT,
+        )
+        .await
+        {
+            Ok(()) => {
+                let adtof_parse_path = adtof_mid.clone();
+                let adtof_opts = MidiPostProcessOptions {
+                    target_bpm: Some(opts.analysis_bpm.clamp(40.0, 240.0)),
+                    first_downbeat_sec: opts.first_downbeat_sec.max(0.0),
+                    min_note_duration_ms: 20.0,
+                    dedup_window_ms: 20.0,
+                    min_track_notes: 1,
+                    smart_bass_split: false,
+                    quantize_grid_beats: None,
+                };
+                if let Ok(Ok(adtof_parsed)) = tokio::task::spawn_blocking(move || {
+                    parse_midi_file(&adtof_parse_path, &adtof_opts)
+                })
+                .await
+                {
+                    let adtof_hits: Vec<TranscribedNote> = adtof_parsed
+                        .tracks
+                        .into_iter()
+                        .flat_map(|t| t.notes)
+                        .collect();
+                    if !adtof_hits.is_empty() {
+                        if let Some(drum_track) = parsed.tracks.iter_mut().find(|t| t.is_drum) {
+                            drum_track.notes =
+                                merge_drum_tracks(&drum_track.notes, &adtof_hits, opts.analysis_bpm);
+                        } else {
+                            parsed.tracks.insert(
+                                0,
+                                ParsedMidiTrack {
+                                    name: "Drum Kit (ADTOF)".to_string(),
+                                    preset: "drums".to_string(),
+                                    is_drum: true,
+                                    bank: 128,
+                                    program: 0,
+                                    suggested_fx_preset: Some("cinematic-drums".to_string()),
+                                    sfz_instrument_id: None,
+                                    default_sidechain_duck: 0,
+                                    notes: adtof_hits,
+                                    control_events: Vec::new(),
+                                    default_volume: 84,
+                                    default_pan: 0,
+                                },
+                            );
+                        }
+                        engine_label.push_str(" + ADTOF Drums");
+                    }
+                }
+            }
+            Err(adtof_err) => {
+                if manager.is_cancelled() {
+                    return Err(adtof_err);
+                }
+                // Non-fatal: keep YourMT3+'s own drums and inform the log.
+                emit_progress(
+                    app,
+                    "transcribing",
+                    adtof_pct + 6.0,
+                    "Keeping YourMT3+ drums (ADTOF drum boost skipped).",
+                    Some(format!("ADTOF note: {adtof_err}")),
+                );
+            }
+        }
+    }
+
+    let mut final_tracks = if opts.auto_enhance {
+        emit_progress(
+            app,
+            "transcribing",
+            (opts.progress.base + opts.progress.span - 2.0).min(97.0),
+            "Shaping audio-guided dynamics, sustain & studio mix...",
+            None,
+        );
+        let env_wav = opts.mix_wav.to_path_buf();
+        let raw_tracks = parsed.tracks;
+        let bpm = opts.analysis_bpm;
+        let first_downbeat = opts.first_downbeat_sec;
+        let key_owned = opts.detected_key.map(str::to_string);
+        tokio::task::spawn_blocking(move || match AudioDynamicsEnvelope::from_wav_path(&env_wav) {
+            Ok(env) => enhance_ai_midi_tracks_with_key(
+                raw_tracks,
+                &env,
+                bpm,
+                first_downbeat,
+                key_owned.as_deref(),
+            ),
+            Err(_) => raw_tracks,
+        })
+        .await
+        .map_err(|e| format!("Audio dynamics enhancement worker failed: {e}"))?
+    } else {
+        // Raw escape hatch: bypass expressive shaping, FX defaults, and mix staging
+        parsed
+            .tracks
+            .into_iter()
+            .map(|mut t| {
+                t.suggested_fx_preset = None;
+                t.default_volume = 80;
+                t.default_pan = 0;
+                t
+            })
+            .collect()
+    };
+
+    if let Ok((storage, _)) = crate::sfz_packs::resolve_pack_storage_dir(app) {
+        let is_trap = final_tracks
+            .iter()
+            .any(|t| t.is_drum && t.bank == HARP_STUDIO_SYNTH_BANK);
+        let installed = crate::sfz_packs::list_installed_sfz_instrument_ids(&storage);
+        apply_installed_sfz_routing(&mut final_tracks, &installed, is_trap);
+    }
+
+    Ok((final_tracks, engine_label))
+}
+
+#[cfg(desktop)]
+fn write_silent_probe_wav(path: &Path, sample_rate: u32, duration_secs: f32) -> Result<(), String> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)
+        .map_err(|e| format!("Failed creating probe WAV: {e}"))?;
+    let total_samples = ((sample_rate as f32) * duration_secs).round().max(1.0) as usize;
+    for _ in 0..total_samples {
+        writer
+            .write_sample(0i16)
+            .map_err(|e| format!("Failed writing probe WAV: {e}"))?;
+    }
+    writer
+        .finalize()
+        .map_err(|e| format!("Failed finalizing probe WAV: {e}"))?;
+    Ok(())
+}
+
+/// One-click installer for the AI MIDI Studio Engine (`YourMT3+` + `ADTOF-pytorch`).
+/// Streams live setup progress via `ai-midi-install-progress`, supports cancellation,
+/// stores checkpoints in `<appLocalData>/models/mt3`, and returns fresh readiness status.
+pub async fn install_ai_midi_engine(
+    app: AppHandle,
+    manager: &AiMidiInstallManager,
+) -> Result<SongImportToolsStatus, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, manager);
+        return Err("AI MIDI Engine installation is only supported on desktop.".to_string());
+    }
+
+    #[cfg(desktop)]
+    {
+        manager.reset_for_run()?;
+        let res = install_ai_midi_engine_inner(&app, manager).await;
+        manager.finish_run();
+        if let Err(ref err) = res {
+            let stage = if manager.is_cancelled() {
+                "cancelled"
+            } else {
+                "error"
+            };
+            emit_ai_install_progress(&app, stage, 0.0, err.clone(), None);
+        }
+        res
+    }
+}
+
+#[cfg(desktop)]
+async fn install_ai_midi_engine_inner(
+    app: &AppHandle,
+    manager: &AiMidiInstallManager,
+) -> Result<SongImportToolsStatus, String> {
+    emit_ai_install_progress(
+        app,
+        "preparing",
+        3.0,
+        "Checking uv runtime & NVIDIA GPU...",
+        None,
+    );
+
+    let uv_ok = tokio::task::spawn_blocking(|| which_exists("uvx", &["--version"]))
+        .await
+        .unwrap_or(false);
+    if !uv_ok {
+        return Err(
+            "The `uv` Python tool runner is required (`uvx` was not found in PATH). Install it once from https://docs.astral.sh/uv/ (or run `winget install --id=astral-sh.uv`) and restart Project Harp."
+                .to_string(),
+        );
+    }
+
+    let models_dir = ensure_mt3_models_dir(app)?;
+
+    // Step 0: Inspect existing model files & auto-delete any partial/corrupted files
+    emit_ai_install_progress(
+        app,
+        "preparing",
+        5.0,
+        "Checking existing model files & integrity...",
+        Some(format!("Scanning {}", models_dir.display())),
+    );
+    let audit_dir = models_dir.clone();
+    let audit = tokio::task::spawn_blocking(move || audit_and_clean_mt3_models(&audit_dir))
+        .await
+        .map_err(|e| format!("Model integrity check failed: {e}"))?;
+
+    for removed in &audit.removed_corrupted {
+        emit_ai_install_progress(
+            app,
+            "preparing",
+            6.0,
+            "Removed corrupted/incomplete model files — will download fresh copy...",
+            Some(format!("Deleted corrupted file: {removed}")),
+        );
+    }
+
+    let had_valid_checkpoint = !audit.valid_checkpoints.is_empty();
+    if let Some((ckpt_path, bytes)) = audit.valid_checkpoints.first() {
+        let mb = *bytes as f64 / (1024.0 * 1024.0);
+        let fname = ckpt_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("checkpoint");
+        emit_ai_install_progress(
+            app,
+            "verifying",
+            7.0,
+            format!("Found existing YourMT3+ checkpoint ({mb:.1} MB) — verifying..."),
+            Some(format!(
+                "Existing valid checkpoint found: {fname} ({mb:.1} MB). Skipping re-download unless verification fails."
+            )),
+        );
+    } else {
+        emit_ai_install_progress(
+            app,
+            "installing",
+            7.0,
+            "Downloading Python 3.12 + PyTorch CUDA + YourMT3+ (~536 MB)...",
+            Some(
+                "No valid YourMT3+ checkpoint found locally. First-time install downloads PyTorch CUDA wheels + model checkpoint."
+                    .to_string(),
+            ),
+        );
+    }
+
+    let probe_dir = models_dir.join(format!(".install-probe-{}", timestamp_ms()));
+    std::fs::create_dir_all(&probe_dir)
+        .map_err(|e| format!("Failed creating AI installer temp folder: {e}"))?;
+    let _probe_guard = TempDirGuard(probe_dir.clone());
+
+    let probe_wav = probe_dir.join("probe_1s.wav");
+    write_silent_probe_wav(&probe_wav, 16_000, 1.0)?;
+
+    // Step 1: Warm YourMT3+ uvx environment + download ~536 MB checkpoint + verify inference.
+    // If an existing checkpoint fails to load (e.g. internal CRC corruption), purge & re-download once.
+    let probe_mt3_mid = probe_dir.join("probe_mt3.mid");
+    let mt3_opts = YourMt3RunOptions {
+        input_wav: &probe_wav,
+        output_mid: &probe_mt3_mid,
+        models_dir: &models_dir,
+        progress: ProgressRange {
+            base: 8.0,
+            span: 62.0,
+        },
+        event_channel: AI_MIDI_INSTALL_PROGRESS_EVENT,
+    };
+
+    let used_cuda = match run_yourmt3_transcribe(app, &manager.inner, &mt3_opts).await {
+        Ok(cuda) => cuda,
+        Err(first_err) if had_valid_checkpoint && !manager.is_cancelled() => {
+            emit_ai_install_progress(
+                app,
+                "installing",
+                12.0,
+                "Existing checkpoint failed verification — deleting corrupted files & re-downloading...",
+                Some(format!("Verification error: {first_err}")),
+            );
+            let purge_dir = models_dir.clone();
+            let removed = tokio::task::spawn_blocking(move || purge_yourmt3_checkpoints(&purge_dir))
+                .await
+                .unwrap_or(0);
+            emit_ai_install_progress(
+                app,
+                "downloading",
+                15.0,
+                "Downloading fresh YourMT3+ checkpoint...",
+                Some(format!(
+                    "Cleared {removed} corrupted checkpoint folder/file(s). Retrying clean download..."
+                )),
+            );
+            run_yourmt3_transcribe(app, &manager.inner, &mt3_opts).await?
+        }
+        Err(err) => return Err(err),
+    };
+
+    if !has_yourmt3_checkpoint(&models_dir) {
+        let purge_dir = models_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || purge_yourmt3_checkpoints(&purge_dir)).await;
+        return Err(format!(
+            "YourMT3+ ran, but no valid model checkpoint (>= 50 MB) was found in {}. Cleaned up partial files — please click Install again.",
+            models_dir.display()
+        ));
+    }
+
+    // Step 2: Warm ADTOF-pytorch neural drum booster + verify inference
+    emit_ai_install_progress(
+        app,
+        "installing",
+        74.0,
+        if audit.adtof_marker_present {
+            "Verifying ADTOF neural drum booster..."
+        } else {
+            "Installing ADTOF neural drum booster..."
+        },
+        Some("Running 1-second verification probe on ADTOF-pytorch...".to_string()),
+    );
+    let probe_adtof_mid = probe_dir.join("probe_adtof.mid");
+    if let Err(adtof_err) = invoke_adtof_drums(
+        app,
+        &manager.inner,
+        &probe_wav,
+        &probe_adtof_mid,
+        &models_dir,
+        86.0,
+        AI_MIDI_INSTALL_PROGRESS_EVENT,
+    )
+    .await
+    {
+        if manager.is_cancelled() {
+            return Err(adtof_err);
+        }
+        // Remove stale marker so readiness accurately reflects ADTOF state
+        let _ = std::fs::remove_file(models_dir.join(ADTOF_READY_MARKER));
+        emit_ai_install_progress(
+            app,
+            "verifying",
+            94.0,
+            "YourMT3+ is ready! (ADTOF drum booster had a warning — will retry on demand)",
+            Some(adtof_err),
+        );
+    }
+
+    emit_ai_install_progress(
+        app,
+        "done",
+        100.0,
+        if used_cuda {
+            "AI MIDI Engine installed & verified with CUDA GPU!"
+        } else {
+            "AI MIDI Engine installed & verified (CPU mode)!"
+        },
+        Some(format!("Models stored in {}", models_dir.display())),
+    );
+
+    Ok(check_song_import_tools(app.clone()).await)
 }
 
 /// Main async Song Import pipeline:
@@ -1370,14 +3437,26 @@ async fn run_song_import_inner(
         None,
     );
 
-    let runner = if request.stem_mode == StemMode::Full {
-        None
-    } else {
+    let runner = if request.stem_mode.needs_demucs() {
         Some(resolve_demucs_runner().ok_or_else(|| {
-            "Demucs stem separator was not found on your system. Install Python + Demucs (`pip install demucs`) or `uv` (`uvx demucs`), or choose \"Full Song (Grid Align Only)\"."
+            "Demucs stem separator was not found on your system. Install Python + Demucs (`pip install demucs`) or `uv` (`uvx demucs`), or choose \"Full MIDI (AI Studio)\" / \"Full Song\"."
                 .to_string()
         })?)
+    } else {
+        None
     };
+
+    if request.stem_mode.uses_ai_full_midi() {
+        let uv_ok = tokio::task::spawn_blocking(|| which_exists("uvx", &["--version"]))
+            .await
+            .unwrap_or(false);
+        if !uv_ok {
+            return Err(
+                "Full MIDI AI transcription requires `uv` (`uvx` was not found). Install `uv` from https://docs.astral.sh/uv/ or set up the AI MIDI Engine in the Plugins tab."
+                    .to_string(),
+            );
+        }
+    }
 
     let imports_root = project_audio_dir(app)?.join("imports");
     std::fs::create_dir_all(&imports_root)
@@ -1478,7 +3557,7 @@ async fn run_song_import_inner(
     std::fs::create_dir_all(&final_dir)
         .map_err(|e| format!("Failed creating final stem folder: {e}"))?;
 
-    // Fast path: Full Song import without Demucs stem splitting
+    // Fast path 1: Full Song import without Demucs stem splitting
     if request.stem_mode == StemMode::Full {
         emit_progress(
             app,
@@ -1526,36 +3605,142 @@ async fn run_song_import_inner(
                 peaks,
                 midi_notes: Vec::new(),
             }],
+            midi_tracks: Vec::new(),
+            auto_apply_fx: request.auto_apply_fx,
+            ai_engine_used: None,
+        });
+    }
+
+    // Fast path 2: Full MIDI (AI Studio) — Stem-Guided Pure-MIDI transcription!
+    // Runs Demucs `htdemucs_6s` in temp `work_dir` first (when available), transcribes each
+    // isolated stem cleanly (hybrid Rust+ADTOF drums, 808 pitch+glide bass, YourMT3+ melodic
+    // stems), deletes `work_dir`, and returns 100% pure editable MIDI tracks (zero audio stems).
+    if request.stem_mode == StemMode::FullMidi {
+        let ai_opts = AiMidiPipelineOptions {
+            mix_wav: &normalized_wav,
+            adtof_source_wav: &normalized_wav,
+            work_dir: &work_dir,
+            final_dir: &final_dir,
+            analysis_bpm,
+            detected_key: detected_key.as_deref(),
+            first_downbeat_sec,
+            drum_and_bass_boost: request.drum_and_bass_boost,
+            auto_enhance: request.auto_apply_fx,
+            progress: ProgressRange {
+                base: 30.0,
+                span: 66.0,
+            },
+        };
+        let demucs_runner = tokio::task::spawn_blocking(resolve_demucs_runner)
+            .await
+            .ok()
+            .flatten();
+
+        let (midi_tracks, ai_engine_used) = if let Some(ref d_runner) = demucs_runner {
+            match run_stem_guided_full_midi_pipeline(app, manager, d_runner, &ai_opts).await {
+                Ok(res) => res,
+                Err(err) => {
+                    if manager.is_cancelled() {
+                        return Err(err);
+                    }
+                    emit_progress(
+                        app,
+                        "transcribing",
+                        40.0,
+                        "Demucs stem isolation unavailable — falling back to full-mix YourMT3+...",
+                        Some(err),
+                    );
+                    run_ai_full_midi_pipeline(app, manager, &ai_opts).await?
+                }
+            }
+        } else {
+            run_ai_full_midi_pipeline(app, manager, &ai_opts).await?
+        };
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+
+        if midi_tracks.is_empty() {
+            return Err("AI transcription produced no playable MIDI notes for this track.".to_string());
+        }
+
+        let total_notes: usize = midi_tracks.iter().map(|t| t.notes.len()).sum();
+        emit_progress(
+            app,
+            "done",
+            100.0,
+            format!(
+                "Transcribed {} MIDI tracks ({} notes) for \"{song_name}\"!",
+                midi_tracks.len(),
+                total_notes
+            ),
+            Some(format!("Engine: {ai_engine_used}")),
+        );
+
+        return Ok(ImportedSongResult {
+            song_name,
+            detected_bpm,
+            bpm_confidence,
+            detected_key,
+            first_downbeat_sec,
+            downbeats,
+            stems: Vec::new(),
+            midi_tracks,
+            auto_apply_fx: request.auto_apply_fx,
+            ai_engine_used: Some(ai_engine_used),
         });
     }
 
     let runner = runner.expect("Demucs runner checked above");
 
-    // Step 4: Run Demucs stem separation (auto device first, fallback to CPU if GPU errors)
+    // Step 4: Run Demucs stem separation (auto CUDA GPU first, fallback to CPU if GPU errors)
     let model = request.stem_mode.demucs_model();
     let demucs_out = work_dir.join("demucs_out");
     std::fs::create_dir_all(&demucs_out)
         .map_err(|e| format!("Failed to create Demucs output folder: {e}"))?;
 
+    let has_cuda = tokio::task::spawn_blocking(detect_cuda_gpu)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    let (demucs_base, demucs_span) = if request.stem_mode == StemMode::StemsAndMidi {
+        (30.0, 26.0)
+    } else {
+        (30.0, 52.0)
+    };
+
     emit_progress(
         app,
         "separating",
-        30.0,
+        demucs_base,
         format!(
             "Separating into {} stems ({model})...",
             request.stem_mode.expected_stems().len()
         ),
-        Some(format!("Runner: {}", runner.source_label())),
+        Some(format!(
+            "Runner: {}{}",
+            runner.source_label(),
+            if has_cuda { " (CUDA GPU)" } else { "" }
+        )),
     );
+
+    let demucs_progress = ProgressRange {
+        base: demucs_base,
+        span: demucs_span,
+    };
 
     if let Err(first_err) = invoke_demucs_once(
         app,
         manager,
-        &runner,
-        model,
-        &normalized_wav,
-        &demucs_out,
-        false,
+        &DemucsRunOptions {
+            runner: &runner,
+            model,
+            input_wav: &normalized_wav,
+            out_dir: &demucs_out,
+            force_cpu: false,
+            use_cuda_wheels: has_cuda,
+            progress: demucs_progress,
+        },
     )
     .await
     {
@@ -1565,18 +3750,22 @@ async fn run_song_import_inner(
         emit_progress(
             app,
             "separating",
-            32.0,
+            demucs_base + 2.0,
             "GPU acceleration unavailable — switching to CPU mode...",
             Some(first_err),
         );
         invoke_demucs_once(
             app,
             manager,
-            &runner,
-            model,
-            &normalized_wav,
-            &demucs_out,
-            true,
+            &DemucsRunOptions {
+                runner: &runner,
+                model,
+                input_wav: &normalized_wav,
+                out_dir: &demucs_out,
+                force_cpu: true,
+                use_cuda_wheels: false,
+                progress: demucs_progress,
+            },
         )
         .await?;
     }
@@ -1586,10 +3775,11 @@ async fn run_song_import_inner(
     }
 
     // Step 5: Locate stem WAVs, compute peaks, cache samples, and optionally transcribe MIDI
+    let post_demucs_pct = demucs_base + demucs_span + 2.0;
     emit_progress(
         app,
         "analyzing",
-        84.0,
+        post_demucs_pct,
         "Building waveforms & aligning stems to Bar 1...",
         None,
     );
@@ -1605,6 +3795,7 @@ async fn run_song_import_inner(
     let expected = request.stem_mode.expected_stems();
     let mut imported_stems: Vec<ImportedStemClip> = Vec::with_capacity(expected.len());
     let downbeat_offset_beats = first_downbeat_sec * (analysis_bpm as f64 / 60.0);
+    let mut saved_drums_wav: Option<PathBuf> = None;
 
     for (idx, &stem_kind) in expected.iter().enumerate() {
         if manager.is_cancelled() {
@@ -1618,6 +3809,9 @@ async fn run_song_import_inner(
         let dest_wav = final_dir.join(format!("{stem_kind}.wav"));
         std::fs::copy(&src_wav, &dest_wav)
             .map_err(|e| format!("Failed saving {stem_kind} stem: {e}"))?;
+        if stem_kind == "drums" {
+            saved_drums_wav = Some(dest_wav.clone());
+        }
 
         let (samples, sr) = load_wav_mono(&dest_wav)?;
         if samples.is_empty() {
@@ -1629,7 +3823,9 @@ async fn run_song_import_inner(
         let peak_bins = ((duration_secs * 6.0).round() as usize).clamp(180, 1200);
         let peaks = compute_waveform_peaks(&samples, peak_bins);
 
-        let raw_midi_notes = if request.detect_bpm_and_midi {
+        let raw_midi_notes = if request.detect_bpm_and_midi
+            && !request.stem_mode.uses_ai_full_midi()
+        {
             let pct = 89.0 + ((idx as f32) / (expected.len().max(1) as f32)) * 9.0;
             match stem_kind {
                 "bass" => {
@@ -1687,20 +3883,51 @@ async fn run_song_import_inner(
         });
     }
 
+    // Step 6 (StemsAndMidi): Run YourMT3+ on the clean full mix + ADTOF on isolated drums.wav
+    let (midi_tracks, ai_engine_used) = if request.stem_mode == StemMode::StemsAndMidi {
+        let adtof_src = saved_drums_wav.as_deref().unwrap_or(&normalized_wav);
+        let (tracks, engine_label) = run_ai_full_midi_pipeline(
+            app,
+            manager,
+            &AiMidiPipelineOptions {
+                mix_wav: &normalized_wav,
+                adtof_source_wav: adtof_src,
+                work_dir: &work_dir,
+                final_dir: &final_dir,
+                analysis_bpm,
+                detected_key: detected_key.as_deref(),
+                first_downbeat_sec,
+                drum_and_bass_boost: request.drum_and_bass_boost,
+                auto_enhance: request.auto_apply_fx,
+                progress: ProgressRange {
+                    base: 60.0,
+                    span: 37.0,
+                },
+            },
+        )
+        .await?;
+        (tracks, Some(engine_label))
+    } else {
+        (Vec::new(), None)
+    };
+
     // Clean up temporary job folder (final stems live safely in `final_dir`).
     let _ = std::fs::remove_dir_all(&work_dir);
 
-    if imported_stems.is_empty() {
-        return Err("No stem audio files were produced.".to_string());
+    if imported_stems.is_empty() && midi_tracks.is_empty() {
+        return Err("No stem audio files or MIDI tracks were produced.".to_string());
     }
 
-    emit_progress(
-        app,
-        "done",
-        100.0,
-        format!("Imported {} stems for \"{song_name}\"!", imported_stems.len()),
-        None,
-    );
+    let done_msg = if !midi_tracks.is_empty() {
+        format!(
+            "Imported {} stems + {} MIDI tracks for \"{song_name}\"!",
+            imported_stems.len(),
+            midi_tracks.len()
+        )
+    } else {
+        format!("Imported {} stems for \"{song_name}\"!", imported_stems.len())
+    };
+    emit_progress(app, "done", 100.0, done_msg, None);
 
     Ok(ImportedSongResult {
         song_name,
@@ -1710,6 +3937,9 @@ async fn run_song_import_inner(
         first_downbeat_sec,
         downbeats,
         stems: imported_stems,
+        midi_tracks,
+        auto_apply_fx: request.auto_apply_fx,
+        ai_engine_used,
     })
 }
 
@@ -1745,16 +3975,129 @@ mod tests {
 
     #[test]
     fn stem_mode_maps_to_expected_model_and_stem_names() {
+        assert_eq!(StemMode::Full.demucs_model(), "none");
+        assert!(!StemMode::Full.needs_demucs());
+        assert!(!StemMode::Full.uses_ai_full_midi());
+
         assert_eq!(StemMode::Four.demucs_model(), "htdemucs");
+        assert!(StemMode::Four.needs_demucs());
+        assert!(!StemMode::Four.uses_ai_full_midi());
         assert_eq!(
             StemMode::Four.expected_stems(),
             &["drums", "bass", "vocals", "other"]
         );
+
         assert_eq!(StemMode::Six.demucs_model(), "htdemucs_6s");
+        assert!(StemMode::Six.needs_demucs());
         assert_eq!(
             StemMode::Six.expected_stems(),
             &["drums", "bass", "vocals", "guitar", "piano", "other"]
         );
+
+        assert_eq!(StemMode::FullMidi.demucs_model(), "none");
+        assert!(!StemMode::FullMidi.needs_demucs());
+        assert!(StemMode::FullMidi.uses_ai_full_midi());
+        assert!(StemMode::FullMidi.expected_stems().is_empty());
+
+        assert_eq!(StemMode::StemsAndMidi.demucs_model(), "htdemucs");
+        assert!(StemMode::StemsAndMidi.needs_demucs());
+        assert!(StemMode::StemsAndMidi.uses_ai_full_midi());
+        assert_eq!(
+            StemMode::StemsAndMidi.expected_stems(),
+            &["drums", "bass", "vocals", "other"]
+        );
+    }
+
+    #[test]
+    fn song_import_request_deserializes_legacy_and_full_midi_payloads() {
+        // Legacy payload (before Batch 2) omits drumAndBassBoost & autoApplyFx
+        let legacy_json = r#"{
+            "source": { "kind": "localFile", "path": "C:/music/test.mp3" },
+            "stemMode": "four",
+            "detectBpmAndMidi": false
+        }"#;
+        let legacy: SongImportRequest = serde_json::from_str(legacy_json).expect("legacy parse");
+        assert_eq!(legacy.stem_mode, StemMode::Four);
+        assert!(legacy.drum_and_bass_boost);
+        assert!(legacy.auto_apply_fx);
+
+        let full_midi_json = r#"{
+            "source": { "kind": "localFile", "path": "C:/music/test.mp3" },
+            "stemMode": "full_midi",
+            "detectBpmAndMidi": true,
+            "drumAndBassBoost": false,
+            "autoApplyFx": false
+        }"#;
+        let modern: SongImportRequest =
+            serde_json::from_str(full_midi_json).expect("full_midi parse");
+        assert_eq!(modern.stem_mode, StemMode::FullMidi);
+        assert!(!modern.drum_and_bass_boost);
+        assert!(!modern.auto_apply_fx);
+
+        let stems_and_midi_json = r#"{
+            "source": { "kind": "url", "url": "https://example.com/a.mp3" },
+            "stemMode": "stems_and_midi"
+        }"#;
+        let both: SongImportRequest =
+            serde_json::from_str(stems_and_midi_json).expect("stems_and_midi parse");
+        assert_eq!(both.stem_mode, StemMode::StemsAndMidi);
+        assert!(both.drum_and_bass_boost);
+    }
+
+    #[test]
+    fn yourmt3_and_adtof_uvx_args_pin_compatible_python_and_cuda_wheels() {
+        let cuda_args = build_yourmt3_uvx_args(true);
+        assert!(cuda_args.windows(2).any(|w| w == ["--python", "3.12"]));
+        assert!(cuda_args
+            .windows(2)
+            .any(|w| w == ["--index-strategy", "unsafe-best-match"]));
+        assert!(cuda_args.iter().any(|a| a == TORCH_CUDA_SPEC));
+        assert!(cuda_args.iter().any(|a| a == TORCHAUDIO_CUDA_SPEC));
+        assert!(cuda_args.iter().any(|a| a == TRANSFORMERS_MT3_SPEC));
+        assert!(cuda_args.iter().any(|a| a == "mt3-infer[torch]"));
+
+        let cpu_args = build_yourmt3_uvx_args(false);
+        assert!(cpu_args.windows(2).any(|w| w == ["--python", "3.12"]));
+        assert!(!cpu_args.iter().any(|a| a.contains("cu128")));
+        assert!(cpu_args.iter().any(|a| a == TRANSFORMERS_MT3_SPEC));
+
+        let adtof_args = build_adtof_uvx_args();
+        assert!(adtof_args.windows(2).any(|w| w == ["--python", "3.12"]));
+        assert!(adtof_args.iter().any(|a| a == ADTOF_GIT_SPEC));
+        assert!(adtof_args
+            .iter()
+            .any(|a| a.contains("adtof_pytorch.transcribe_to_midi")));
+    }
+
+    #[test]
+    fn checkpoint_probe_rejects_empty_or_tiny_files_and_detects_marker() {
+        let tmp = std::env::temp_dir().join(format!("harp-mt3-probe-test-{}", timestamp_ms()));
+        let nested = tmp.join("yourmt3").join("run_dir");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+
+        // Empty directory => false
+        assert!(!has_yourmt3_checkpoint(&tmp));
+        assert!(!has_adtof_marker(&tmp));
+
+        // Tiny / corrupt .ckpt (< 50 MB) => still false (honest readiness!)
+        let bad_ckpt = nested.join("last.ckpt");
+        let incomplete = nested.join("model.ckpt.incomplete");
+        std::fs::write(&bad_ckpt, b"<html>502 Bad Gateway</html>").expect("write tiny ckpt");
+        std::fs::write(&incomplete, b"partial").expect("write incomplete");
+        assert!(!has_yourmt3_checkpoint(&tmp));
+
+        // Audit should automatically delete both corrupted/incomplete files
+        let audit = audit_and_clean_mt3_models(&tmp);
+        assert!(audit.valid_checkpoints.is_empty());
+        assert_eq!(audit.removed_corrupted.len(), 2);
+        assert!(!bad_ckpt.exists());
+        assert!(!incomplete.exists());
+
+        // ADTOF marker file => true
+        std::fs::write(tmp.join(ADTOF_READY_MARKER), b"ready\n").expect("write marker");
+        assert!(has_adtof_marker(&tmp));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1792,5 +4135,30 @@ mod tests {
         assert_eq!(sanitize_audio_extension(Some("exe")), "mp3");
         assert_eq!(sanitize_audio_extension(Some("../../evil")), "mp3");
         assert_eq!(sanitize_audio_extension(None), "mp3");
+    }
+
+    #[test]
+    fn heartbeat_helpers_format_sizes_and_advance_progress_monotonically() {
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(2048), "2 KB");
+        assert_eq!(format_byte_size(536 * 1024 * 1024), "536.0 MB");
+        assert_eq!(format_byte_size(2_587_717_632), "2.41 GB");
+
+        assert_eq!(format_elapsed_short(Duration::from_secs(42)), "42s");
+        assert_eq!(format_elapsed_short(Duration::from_secs(125)), "2m 05s");
+
+        let slot = AtomicU32::new(10.0f32.to_bits());
+        assert_eq!(atomic_max_pct(&slot, 24.5), 24.5);
+        assert_eq!(atomic_max_pct(&slot, 12.0), 24.5);
+        assert_eq!(atomic_max_pct(&slot, 30.0), 30.0);
+
+        let tmp = std::env::temp_dir().join(format!("harp-dirsize-test-{}", timestamp_ms()));
+        let nested = tmp.join("sub");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::write(tmp.join("a.bin"), vec![0u8; 1024]).expect("write a");
+        std::fs::write(nested.join("b.bin"), vec![1u8; 2048]).expect("write b");
+        assert_eq!(dir_size_bytes(&tmp), 3072);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(dir_size_bytes(&tmp), 0);
     }
 }

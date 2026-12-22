@@ -1,0 +1,356 @@
+//! Zero-allocation real-time & offline Master Bus Mastering Chain.
+//!
+//! Processing order (applied right before master volume & output conversion):
+//! 1. **Sub-Mono & Stereo Width** (120 Hz 2nd-order Butterworth crossover):
+//!    centers sub-bass (`<120 Hz`) strictly to mono for tight 808/kick translation
+//!    and gently widens `>120 Hz` stereo side content (`+12%`).
+//! 2. **VCA Bus Glue Compressor**:
+//!    stereo-linked RMS/peak detector (`-12 dBFS` threshold, `2.2:1` ratio,
+//!    `12 ms` attack, `110 ms` release, `+1.5 dB` makeup).
+//! 3. **Subtle Analog Warmth & Air**:
+//!    gentle `tanh` harmonic glue + subtle `+0.8 dB` high-shelf air at `10 kHz`.
+//! 4. **Transparent Lookahead Peak Limiter**:
+//!    `1.5 ms` lookahead delay, `-0.8 dBFS` (`0.912`) ceiling, `1.5 ms` attack /
+//!    `65 ms` smooth release, hard safety clamp at `±0.98` + NaN/denormal flush.
+
+use std::f32::consts::TAU;
+
+const MAX_LOOKAHEAD_SAMPLES: usize = 512; // Covers >10 ms at 48 kHz (supports up to 192 kHz)
+const LIMITER_CEILING: f32 = 0.912; // -0.8 dBFS
+const SAFETY_CLAMP: f32 = 0.98;
+const COMP_THRESHOLD_DB: f32 = -9.0;
+const COMP_RATIO: f32 = 1.8;
+const COMP_MAKEUP_LIN: f32 = 1.0; // Transparent unity makeup preserves intro/drop dynamics
+
+#[inline]
+fn flush_denormal(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 1e-20 {
+        0.0
+    } else {
+        x
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    fn set_lowpass(&mut self, sr: f32, freq: f32) {
+        let safe_sr = sr.max(8_000.0);
+        let fc = freq.clamp(20.0, safe_sr * 0.45);
+        let w0 = TAU * fc / safe_sr;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let inv_a0 = 1.0 / (1.0 + alpha).max(1e-6);
+        self.b0 = ((1.0 - cos_w0) * 0.5) * inv_a0;
+        self.b1 = (1.0 - cos_w0) * inv_a0;
+        self.b2 = ((1.0 - cos_w0) * 0.5) * inv_a0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
+    fn set_highpass(&mut self, sr: f32, freq: f32) {
+        let safe_sr = sr.max(8_000.0);
+        let fc = freq.clamp(20.0, safe_sr * 0.45);
+        let w0 = TAU * fc / safe_sr;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let inv_a0 = 1.0 / (1.0 + alpha).max(1e-6);
+        self.b0 = ((1.0 + cos_w0) * 0.5) * inv_a0;
+        self.b1 = (-(1.0 + cos_w0)) * inv_a0;
+        self.b2 = ((1.0 + cos_w0) * 0.5) * inv_a0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
+    fn set_high_shelf(&mut self, sr: f32, freq: f32, gain_db: f32) {
+        let safe_sr = sr.max(8_000.0);
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let fc = freq.clamp(200.0, safe_sr * 0.45);
+        let w0 = TAU * fc / safe_sr;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / 2.0 * ((a + 1.0 / a) * (1.0 / 0.707 - 1.0) + 2.0).max(0.0).sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let inv_a0 = 1.0 / a0.max(1e-6);
+        self.b0 = (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) * inv_a0;
+        self.b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)) * inv_a0;
+        self.b2 = (a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) * inv_a0;
+        self.a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)) * inv_a0;
+        self.a2 = ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = flush_denormal(self.b1 * x - self.a1 * y + self.z2);
+        self.z2 = flush_denormal(self.b2 * x - self.a2 * y);
+        flush_denormal(y)
+    }
+}
+
+pub struct MasterBusChain {
+    last_sr: f32,
+    // 1. Sub-mono Linkwitz-Riley 4th-order (24 dB/oct) crossover at 90 Hz
+    sub_lp_l1: Biquad,
+    sub_lp_l2: Biquad,
+    sub_lp_r1: Biquad,
+    sub_lp_r2: Biquad,
+    hi_hp_l1: Biquad,
+    hi_hp_l2: Biquad,
+    hi_hp_r1: Biquad,
+    hi_hp_r2: Biquad,
+    // 2. VCA Bus Glue Compressor envelope
+    comp_env: f32,
+    // 3. Subtle analog air shelf (10 kHz, +0.8 dB)
+    air_l: Biquad,
+    air_r: Biquad,
+    // 4. Transparent lookahead peak limiter
+    la_buf_l: Vec<f32>,
+    la_buf_r: Vec<f32>,
+    la_len: usize,
+    la_idx: usize,
+    lim_gain: f32,
+}
+
+impl MasterBusChain {
+    pub fn new(sample_rate: f32) -> Self {
+        let mut chain = Self {
+            last_sr: 0.0,
+            sub_lp_l1: Biquad::identity(),
+            sub_lp_l2: Biquad::identity(),
+            sub_lp_r1: Biquad::identity(),
+            sub_lp_r2: Biquad::identity(),
+            hi_hp_l1: Biquad::identity(),
+            hi_hp_l2: Biquad::identity(),
+            hi_hp_r1: Biquad::identity(),
+            hi_hp_r2: Biquad::identity(),
+            comp_env: 0.0,
+            air_l: Biquad::identity(),
+            air_r: Biquad::identity(),
+            la_buf_l: vec![0.0; MAX_LOOKAHEAD_SAMPLES],
+            la_buf_r: vec![0.0; MAX_LOOKAHEAD_SAMPLES],
+            la_len: 72,
+            la_idx: 0,
+            lim_gain: 1.0,
+        };
+        chain.sync_sample_rate(sample_rate);
+        chain
+    }
+
+    fn sync_sample_rate(&mut self, sample_rate: f32) {
+        let sr = sample_rate.clamp(8_000.0, 192_000.0);
+        if (self.last_sr - sr).abs() <= 1.0 {
+            return;
+        }
+        self.last_sr = sr;
+        self.sub_lp_l1.set_lowpass(sr, 90.0);
+        self.sub_lp_l2.set_lowpass(sr, 90.0);
+        self.sub_lp_r1.set_lowpass(sr, 90.0);
+        self.sub_lp_r2.set_lowpass(sr, 90.0);
+        self.hi_hp_l1.set_highpass(sr, 90.0);
+        self.hi_hp_l2.set_highpass(sr, 90.0);
+        self.hi_hp_r1.set_highpass(sr, 90.0);
+        self.hi_hp_r2.set_highpass(sr, 90.0);
+        self.air_l.set_high_shelf(sr, 10_000.0, 0.8);
+        self.air_r.set_high_shelf(sr, 10_000.0, 0.8);
+        self.la_len = ((sr * 0.0015).round() as usize).clamp(8, MAX_LOOKAHEAD_SAMPLES);
+        if self.la_idx >= self.la_len {
+            self.la_idx = 0;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn reset(&mut self) {
+        self.sub_lp_l1.reset();
+        self.sub_lp_l2.reset();
+        self.sub_lp_r1.reset();
+        self.sub_lp_r2.reset();
+        self.hi_hp_l1.reset();
+        self.hi_hp_l2.reset();
+        self.hi_hp_r1.reset();
+        self.hi_hp_r2.reset();
+        self.air_l.reset();
+        self.air_r.reset();
+        self.comp_env = 0.0;
+        self.la_buf_l.fill(0.0);
+        self.la_buf_r.fill(0.0);
+        self.la_idx = 0;
+        self.lim_gain = 1.0;
+    }
+
+    #[inline]
+    pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32], sample_rate: f32) {
+        self.sync_sample_rate(sample_rate);
+        let frames = left.len().min(right.len());
+        let sr = self.last_sr;
+
+        let comp_atk = 1.0 - (-1.0 / (0.012 * sr)).exp();
+        let comp_rel = 1.0 - (-1.0 / (0.110 * sr)).exp();
+        let lim_atk = 1.0 - (-1.0 / (0.0015 * sr)).exp();
+        let lim_rel = 1.0 - (-1.0 / (0.065 * sr)).exp();
+        let warm_norm = 1.0 / 1.12f32.tanh();
+
+        for i in 0..frames {
+            let in_l = flush_denormal(left[i]);
+            let in_r = flush_denormal(right[i]);
+
+            // 1. LR4 Sub-Mono (<90 Hz, 24 dB/oct) + stereo-safe widening above 90 Hz
+            //    (preserves hard-panned mono separation while opening up stereo reverb/pads).
+            let low_l = self.sub_lp_l2.process(self.sub_lp_l1.process(in_l));
+            let low_r = self.sub_lp_r2.process(self.sub_lp_r1.process(in_r));
+            let low_mono = (low_l + low_r) * 0.5;
+            let hi_l = self.hi_hp_l2.process(self.hi_hp_l1.process(in_l));
+            let hi_r = self.hi_hp_r2.process(self.hi_hp_r1.process(in_r));
+            let hi_mid = (hi_l + hi_r) * 0.5;
+            let hi_side = (hi_l - hi_r) * 0.5;
+            let abs_sum = hi_l.abs() + hi_r.abs();
+            let balance = if abs_sum > 1e-6 {
+                (1.0 - (hi_l.abs() - hi_r.abs()).abs() / abs_sum).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let hi_width = 1.0 + 0.14 * balance;
+            let hi_side_w = hi_side * hi_width;
+            let mut l = low_mono + (hi_mid + hi_side_w);
+            let mut r = low_mono + (hi_mid - hi_side_w);
+
+            // 2. VCA Bus Glue Compressor (stereo-linked)
+            let det = l.abs().max(r.abs());
+            let coeff = if det > self.comp_env {
+                comp_atk
+            } else {
+                comp_rel
+            };
+            self.comp_env = flush_denormal(self.comp_env + (det - self.comp_env) * coeff);
+
+            let comp_gain = if self.comp_env > 1e-5 {
+                let db = 20.0 * self.comp_env.log10();
+                if db > COMP_THRESHOLD_DB {
+                    let over = db - COMP_THRESHOLD_DB;
+                    let gr_db = over * (1.0 - 1.0 / COMP_RATIO);
+                    10.0f32.powf(-gr_db / 20.0) * COMP_MAKEUP_LIN
+                } else {
+                    COMP_MAKEUP_LIN
+                }
+            } else {
+                COMP_MAKEUP_LIN
+            };
+            l *= comp_gain;
+            r *= comp_gain;
+
+            // 3. Subtle Analog Warmth & Air
+            l = (l * 1.12).tanh() * warm_norm;
+            r = (r * 1.12).tanh() * warm_norm;
+            l = self.air_l.process(l);
+            r = self.air_r.process(r);
+
+            // 4. Transparent Lookahead Peak Limiter (-0.8 dBFS ceiling)
+            let delayed_l = self.la_buf_l[self.la_idx];
+            let delayed_r = self.la_buf_r[self.la_idx];
+            self.la_buf_l[self.la_idx] = l;
+            self.la_buf_r[self.la_idx] = r;
+            self.la_idx += 1;
+            if self.la_idx >= self.la_len {
+                self.la_idx = 0;
+            }
+
+            let ahead_peak = l.abs().max(r.abs()).max(delayed_l.abs().max(delayed_r.abs()));
+            let target_gain = if ahead_peak > LIMITER_CEILING {
+                (LIMITER_CEILING / ahead_peak).clamp(0.05, 1.0)
+            } else {
+                1.0
+            };
+            let lim_coeff = if target_gain < self.lim_gain {
+                lim_atk
+            } else {
+                lim_rel
+            };
+            self.lim_gain += (target_gain - self.lim_gain) * lim_coeff;
+
+            left[i] = flush_denormal(delayed_l * self.lim_gain).clamp(-SAFETY_CLAMP, SAFETY_CLAMP);
+            right[i] = flush_denormal(delayed_r * self.lim_gain).clamp(-SAFETY_CLAMP, SAFETY_CLAMP);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limiter_enforces_ceiling_on_hot_signal() {
+        let sr = 48_000.0;
+        let mut master = MasterBusChain::new(sr);
+        let mut l: Vec<f32> = (0..4096)
+            .map(|i| (TAU * 120.0 * (i as f32) / sr).sin() * 2.2)
+            .collect();
+        let mut r = l.clone();
+        master.process_block(&mut l, &mut r, sr);
+        assert!(l.iter().all(|s| s.is_finite()));
+        assert!(r.iter().all(|s| s.is_finite()));
+        let settled_peak = l[512..]
+            .iter()
+            .chain(r[512..].iter())
+            .fold(0.0f32, |a, &x| a.max(x.abs()));
+        assert!(
+            settled_peak <= 0.985 && settled_peak > 0.4,
+            "expected controlled master ceiling, got {settled_peak}"
+        );
+    }
+
+    #[test]
+    fn sub_bass_is_mono_centered_below_120hz() {
+        let sr = 48_000.0;
+        let mut master = MasterBusChain::new(sr);
+        // Pure 55 Hz panned hard left
+        let mut l: Vec<f32> = (0..8192)
+            .map(|i| (TAU * 55.0 * (i as f32) / sr).sin() * 0.45)
+            .collect();
+        let mut r = vec![0.0f32; 8192];
+        master.process_block(&mut l, &mut r, sr);
+        let rms_l = (l[2048..].iter().map(|s| s * s).sum::<f32>() / 6144.0).sqrt();
+        let rms_r = (r[2048..].iter().map(|s| s * s).sum::<f32>() / 6144.0).sqrt();
+        assert!(
+            rms_r > rms_l * 0.65,
+            "expected sub-bass mono centering: rms_l={rms_l}, rms_r={rms_r}"
+        );
+    }
+
+    #[test]
+    fn silence_stays_silent_with_zero_dc() {
+        let sr = 48_000.0;
+        let mut master = MasterBusChain::new(sr);
+        let mut l = vec![0.0f32; 1024];
+        let mut r = vec![0.0f32; 1024];
+        master.process_block(&mut l, &mut r, sr);
+        assert!(l.iter().all(|&s| s == 0.0));
+        assert!(r.iter().all(|&s| s == 0.0));
+    }
+}

@@ -1,0 +1,2894 @@
+//! Pure-Rust Standard MIDI File (`.mid`) parser, AI-transcription post-processor,
+//! drum-fusion engine, and `.mid` exporter powered by `midly`.
+//!
+//! Cross-platform (compiles identically on Windows/macOS/Linux desktop and Android/iOS mobile).
+
+use crate::audio::analysis::{midi_to_label, TranscribedNote};
+use crate::audio::dynamics::{
+    generate_cc11_expression_curve, shape_note_velocity, AudioDynamicsEnvelope,
+};
+use crate::audio::sequencer::ControlEventKind;
+use crate::audio::studio_synth::{HARP_STUDIO_SYNTH_BANK, STUDIO_SPICCATO_STRINGS_PROGRAM};
+use midly::{
+    Format, Header, MetaMessage, MidiMessage, Smf, Timing, Track as MidlyTrack, TrackEvent,
+    TrackEventKind,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+const EXPORT_TPQ: u16 = 480;
+
+/// Options controlling how parsed MIDI tracks are aligned and cleaned up.
+#[derive(Debug, Clone)]
+pub struct MidiPostProcessOptions {
+    /// If `Some(bpm)`, converts MIDI timestamps from seconds to beats at `bpm`
+    /// (ideal for AI engines like `YourMT3+` and `ADTOF` whose seconds match the audio).
+    /// If `None`, preserves the MIDI file's own musical tempo & beat structure.
+    pub target_bpm: Option<f32>,
+    /// Shift all note timestamps earlier by `first_downbeat_sec` so Bar 1 lands on Beat 0.
+    pub first_downbeat_sec: f64,
+    /// Minimum melodic note duration in milliseconds (drops short AI glitches).
+    pub min_note_duration_ms: f64,
+    /// Near-duplicate pitch dedup window in milliseconds.
+    pub dedup_window_ms: f64,
+    /// Drop sparse ghost tracks with fewer than this many notes (unless all tracks are sparse).
+    pub min_track_notes: usize,
+    /// When no dedicated GM Bass track exists, split low foundation notes (`<= G2`)
+    /// from Strings/Piano into a dedicated Bass track.
+    pub smart_bass_split: bool,
+    /// Optional rhythmic grid quantization in beats (e.g. `Some(0.25)` for 1/16 notes).
+    pub quantize_grid_beats: Option<f64>,
+}
+
+impl Default for MidiPostProcessOptions {
+    fn default() -> Self {
+        Self {
+            target_bpm: None,
+            first_downbeat_sec: 0.0,
+            min_note_duration_ms: 35.0,
+            dedup_window_ms: 25.0,
+            min_track_notes: 8,
+            smart_bass_split: false,
+            quantize_grid_beats: None,
+        }
+    }
+}
+
+impl MidiPostProcessOptions {
+    /// Preset tuned for full-song AI transcription (`YourMT3+`).
+    pub fn for_ai_transcription(bpm: f32, first_downbeat_sec: f64, smart_bass_split: bool) -> Self {
+        Self {
+            target_bpm: Some(bpm.clamp(40.0, 240.0)),
+            first_downbeat_sec: first_downbeat_sec.max(0.0),
+            min_note_duration_ms: 35.0,
+            dedup_window_ms: 25.0,
+            min_track_notes: 8,
+            smart_bass_split,
+            quantize_grid_beats: None,
+        }
+    }
+}
+
+fn default_track_volume() -> u8 {
+    80
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscribedControlEvent {
+    pub beat: f64,
+    pub kind: ControlEventKind,
+}
+
+/// Recommended balanced initial `(volume: 0..100, pan: -100..100)` for imported tracks.
+pub fn default_track_mix(preset: &str, slot_idx: usize) -> (u8, i8) {
+    let side = if slot_idx.is_multiple_of(2) { 1 } else { -1 };
+    match preset {
+        "drums" => (74, 0),
+        "bass" => (60, 0),
+        "guitar" => (84, -14 * side),
+        "piano" => (82, -10 * side),
+        "strings" => (88, 12 * side),
+        "brass" => (84, -14 * side),
+        _ => (84, 16 * side),
+    }
+}
+
+/// A cleaned, Project Harp-ready MIDI track ready to populate the timeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedMidiTrack {
+    pub name: String,
+    /// Project Harp `TrackPreset`: `"drums" | "piano" | "guitar" | "bass" | "strings" | "brass" | "synth"`
+    pub preset: String,
+    pub is_drum: bool,
+    pub bank: u16,
+    pub program: u8,
+    /// Optional recommended FX preset ID from `fxCatalog.ts` for auto-polish.
+    pub suggested_fx_preset: Option<String>,
+    #[serde(default)]
+    pub sfz_instrument_id: Option<String>,
+    #[serde(default)]
+    pub default_sidechain_duck: u8,
+    pub notes: Vec<TranscribedNote>,
+    #[serde(default)]
+    pub control_events: Vec<TranscribedControlEvent>,
+    #[serde(default = "default_track_volume")]
+    pub default_volume: u8,
+    #[serde(default)]
+    pub default_pan: i8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedMidiFile {
+    pub name: String,
+    pub detected_bpm: f32,
+    pub tracks: Vec<ParsedMidiTrack>,
+    pub total_notes: usize,
+    pub pruned_tracks: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiExportNote {
+    pub pitch: u8,
+    pub start_beat: f64,
+    pub duration_beats: f64,
+    pub velocity: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiExportTrack {
+    pub name: String,
+    pub is_drum: bool,
+    pub program: u8,
+    pub notes: Vec<MidiExportNote>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiExportRequest {
+    pub bpm: f32,
+    pub tracks: Vec<MidiExportTrack>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiExportResult {
+    pub output_path: String,
+    pub track_count: usize,
+    pub note_count: usize,
+    pub size_bytes: u64,
+}
+
+/// Human-friendly label for standard General MIDI percussion pitches (Channel 10).
+pub fn drum_note_to_label(midi: u8) -> &'static str {
+    match midi {
+        35 => "Kick 2",
+        36 => "Kick",
+        37 => "Rim",
+        38 => "Snare",
+        39 => "Clap",
+        40 => "E-Snare",
+        41 => "Low Floor",
+        42 => "Closed Hat",
+        43 => "Floor Tom",
+        44 => "Pedal Hat",
+        45 => "Low Tom",
+        46 => "Open Hat",
+        47 => "Mid Tom",
+        48 => "Hi-Mid Tom",
+        49 => "Crash",
+        50 => "Hi Tom",
+        51 => "Ride",
+        52 => "China",
+        53 => "Ride Bell",
+        54 => "Tamb",
+        55 => "Splash",
+        56 => "Cowbell",
+        57 => "Crash 2",
+        59 => "Ride 2",
+        60 => "Hi Bongo",
+        61 => "Lo Bongo",
+        62 | 63 => "Conga",
+        64 => "Lo Conga",
+        65 | 66 => "Timbale",
+        69 | 70 | 82 => "Shaker",
+        75 => "Claves",
+        _ => "Perc",
+    }
+}
+
+/// Maps a General MIDI `(is_drum, program)` pair to `(preset, display_name, bank, suggested_fx_preset)`.
+pub fn map_gm_program(is_drum: bool, program: u8) -> (&'static str, &'static str, u16, Option<&'static str>) {
+    if is_drum {
+        return ("drums", "Drum Kit", 128, Some("cinematic-drums"));
+    }
+    match program {
+        0 => ("piano", "Grand Piano", 0, Some("warm-piano-hall")),
+        1 => ("piano", "Bright Piano", 0, Some("warm-piano-hall")),
+        2..=3 => ("piano", "Electric Grand", 0, Some("warm-piano-hall")),
+        4..=5 => ("piano", "Electric Piano", 0, Some("warm-piano-hall")),
+        6..=7 => ("piano", "Harpsichord / Clav", 0, Some("warm-piano-hall")),
+        8 => ("piano", "Celesta", 0, Some("nylon-oud-pluck")),
+        9..=10 => ("piano", "Glockenspiel / Music Box", 0, Some("nylon-oud-pluck")),
+        11..=15 => ("piano", "Mallet Percussion", 0, None),
+        16..=23 => ("piano", "Organ", 0, Some("warm-piano-hall")),
+        24 => ("guitar", "Nylon Guitar", 0, Some("nylon-oud-pluck")),
+        25 => ("guitar", "Steel Acoustic Guitar", 0, Some("nylon-oud-pluck")),
+        26 => ("guitar", "Jazz Guitar", 0, Some("dreamy-guitar")),
+        27 => ("guitar", "Clean Electric Guitar", 0, Some("dreamy-guitar")),
+        28 => ("guitar", "Muted Guitar", 0, None),
+        29..=31 => ("guitar", "Rock Electric Guitar", 0, None),
+        32 => ("bass", "Acoustic Bass", 0, Some("sub-bass-glue")),
+        33 => ("bass", "Finger Bass", 0, Some("sub-bass-glue")),
+        34 => ("bass", "Picked Bass", 0, Some("sub-bass-glue")),
+        35 => ("bass", "Fretless Bass", 0, Some("sub-bass-glue")),
+        36..=37 => ("bass", "Slap Bass", 0, Some("sub-bass-glue")),
+        38..=39 => ("bass", "Synth Bass", 0, Some("sub-bass-glue")),
+        40 => ("strings", "Solo Violin", 0, Some("cinematic-strings")),
+        41 => ("strings", "Viola", 0, Some("cinematic-strings")),
+        42 => ("strings", "Cello", 0, Some("cinematic-strings")),
+        43 => ("strings", "Contrabass", 0, Some("sub-bass-glue")),
+        44 => ("strings", "Tremolo Strings", 0, Some("cinematic-strings")),
+        45 => ("strings", "Pizzicato Strings", 0, Some("nylon-oud-pluck")),
+        46 => ("strings", "Orchestral Harp", 0, Some("nylon-oud-pluck")),
+        47 => ("drums", "Timpani", 0, Some("cinematic-drums")),
+        48 => ("strings", "String Ensemble", 0, Some("cinematic-strings")),
+        49 => ("strings", "Slow Strings", 0, Some("cinematic-strings")),
+        50..=51 => ("strings", "Synth Strings", 0, Some("cinematic-strings")),
+        52..=54 => ("brass", "Choir & Voice", 0, Some("cinematic-strings")),
+        55 => ("brass", "Orchestra Hit", 0, Some("epic-brass")),
+        56 => ("brass", "Trumpet", 0, Some("epic-brass")),
+        57 => ("brass", "Trombone", 0, Some("epic-brass")),
+        58 => ("brass", "Tuba", 0, Some("epic-brass")),
+        59 => ("brass", "Muted Trumpet", 0, Some("epic-brass")),
+        60 => ("brass", "French Horn", 0, Some("epic-brass")),
+        61 => ("brass", "Brass Section", 0, Some("epic-brass")),
+        62..=63 => ("brass", "Synth Brass", 0, Some("epic-brass")),
+        64..=67 => ("brass", "Saxophone", 0, Some("epic-brass")),
+        68..=71 => ("brass", "Woodwinds", 0, Some("cinematic-strings")),
+        72..=79 => ("brass", "Flute & Pipe", 0, Some("cinematic-strings")),
+        80..=87 => ("synth", "Synth Lead", 0, Some("lush-synth-space")),
+        88..=95 => ("synth", "Synth Pad", 0, Some("lush-synth-space")),
+        96..=103 => ("synth", "Synth FX", 0, Some("lush-synth-space")),
+        104 => ("guitar", "Sitar / Oud", 0, Some("nylon-oud-pluck")),
+        105..=107 => ("guitar", "Plucked Ethnic", 0, Some("nylon-oud-pluck")),
+        108..=111 => ("strings", "World Folk", 0, Some("nylon-oud-pluck")),
+        112..=119 => ("drums", "Melodic Percussion", 0, Some("cinematic-drums")),
+        _ => ("synth", "Synth", 0, None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tempo Map (Absolute MIDI Ticks -> Exact Seconds)
+// ---------------------------------------------------------------------------
+
+struct TempoSegment {
+    start_tick: u64,
+    start_sec: f64,
+    us_per_quarter: u32,
+}
+
+struct TempoMap {
+    tpq: Option<f64>,
+    smpte_ticks_per_sec: f64,
+    segments: Vec<TempoSegment>,
+    initial_bpm: f32,
+}
+
+impl TempoMap {
+    fn from_smf(smf: &Smf<'_>) -> Self {
+        let (tpq, smpte_tps) = match smf.header.timing {
+            Timing::Metrical(t) => (Some(t.as_int().max(1) as f64), 0.0),
+            Timing::Timecode(fps, sub) => (None, (fps.as_f32() as f64) * (sub.max(1) as f64)),
+        };
+
+        let mut tempo_events: Vec<(u64, u32)> = Vec::new();
+        for track in &smf.tracks {
+            let mut abs_tick: u64 = 0;
+            for ev in track {
+                abs_tick = abs_tick.saturating_add(ev.delta.as_int() as u64);
+                if let TrackEventKind::Meta(MetaMessage::Tempo(us)) = ev.kind {
+                    let us_val = us.as_int().max(1);
+                    tempo_events.push((abs_tick, us_val));
+                }
+            }
+        }
+        tempo_events.sort_by_key(|&(tick, _)| tick);
+
+        // Deduplicate same-tick tempo events (keep last at that tick)
+        let mut deduped: Vec<(u64, u32)> = Vec::new();
+        for (tick, us) in tempo_events {
+            if let Some(last) = deduped.last_mut() {
+                if last.0 == tick {
+                    last.1 = us;
+                    continue;
+                }
+            }
+            deduped.push((tick, us));
+        }
+
+        let initial_us = deduped
+            .first()
+            .filter(|(t, _)| *t == 0)
+            .map(|(_, us)| *us)
+            .or_else(|| deduped.first().map(|(_, us)| *us))
+            .unwrap_or(500_000);
+        let initial_bpm = ((60_000_000.0 / (initial_us as f64)) as f32).clamp(40.0, 240.0);
+
+        let mut segments = vec![TempoSegment {
+            start_tick: 0,
+            start_sec: 0.0,
+            us_per_quarter: 500_000,
+        }];
+
+        if let Some(tpq_val) = tpq {
+            for (tick, us) in deduped {
+                if tick == 0 {
+                    segments[0].us_per_quarter = us;
+                    continue;
+                }
+                let prev = segments.last().unwrap();
+                let dt = tick.saturating_sub(prev.start_tick) as f64;
+                let sec_per_tick = (prev.us_per_quarter as f64 / 1_000_000.0) / tpq_val;
+                let next_sec = prev.start_sec + dt * sec_per_tick;
+                segments.push(TempoSegment {
+                    start_tick: tick,
+                    start_sec: next_sec,
+                    us_per_quarter: us,
+                });
+            }
+        }
+
+        Self {
+            tpq,
+            smpte_ticks_per_sec: smpte_tps,
+            segments,
+            initial_bpm,
+        }
+    }
+
+    fn tick_to_sec(&self, tick: u64) -> f64 {
+        let Some(tpq_val) = self.tpq else {
+            return (tick as f64) / self.smpte_ticks_per_sec.max(1.0);
+        };
+        let idx = self
+            .segments
+            .partition_point(|s| s.start_tick <= tick)
+            .saturating_sub(1);
+        let seg = &self.segments[idx];
+        let dt = tick.saturating_sub(seg.start_tick) as f64;
+        let sec_per_tick = (seg.us_per_quarter as f64 / 1_000_000.0) / tpq_val;
+        seg.start_sec + dt * sec_per_tick
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawMidiNote {
+    is_drum: bool,
+    program: u8,
+    pitch: u8,
+    velocity: u8,
+    start_sec: f64,
+    end_sec: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawMidiControl {
+    is_drum: bool,
+    program: u8,
+    sec: f64,
+    kind: ControlEventKind,
+}
+
+/// Parses a Standard MIDI File from raw bytes and applies alignment, cleanup, and optional bass splitting.
+pub fn parse_midi_bytes(
+    bytes: &[u8],
+    display_name: &str,
+    options: &MidiPostProcessOptions,
+) -> Result<ParsedMidiFile, String> {
+    let smf = Smf::parse(bytes).map_err(|e| format!("Invalid MIDI file: {e}"))?;
+    let tempo_map = TempoMap::from_smf(&smf);
+    let effective_bpm = options
+        .target_bpm
+        .unwrap_or(tempo_map.initial_bpm)
+        .clamp(40.0, 240.0);
+
+    // Extract notes and expressive control events per track, keeping track of per-channel Program Change.
+    let mut raw_notes: Vec<RawMidiNote> = Vec::new();
+    let mut raw_controls: Vec<RawMidiControl> = Vec::new();
+    let mut track_names_by_key: HashMap<(bool, u8), String> = HashMap::new();
+
+    for track in &smf.tracks {
+        let mut abs_tick: u64 = 0;
+        let mut channel_programs = [0u8; 16];
+        let mut open_notes: HashMap<(u8, u8), (u64, u8, u8)> = HashMap::new(); // (ch, pitch) -> (start_tick, vel, prog)
+        let mut current_track_name: Option<String> = None;
+        let mut track_keys_seen: Vec<(bool, u8)> = Vec::new();
+
+        for ev in track {
+            abs_tick = abs_tick.saturating_add(ev.delta.as_int() as u64);
+            match ev.kind {
+                TrackEventKind::Meta(MetaMessage::TrackName(raw)) => {
+                    if let Ok(s) = std::str::from_utf8(raw) {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            current_track_name = Some(trimmed.to_string());
+                        }
+                    }
+                }
+                TrackEventKind::Midi { channel, message } => {
+                    let ch = channel.as_int();
+                    let is_drum = ch == 9;
+                    match message {
+                        MidiMessage::ProgramChange { program } => {
+                            channel_programs[ch as usize] = program.as_int();
+                        }
+                        MidiMessage::NoteOn { key, vel } => {
+                            let pitch = key.as_int();
+                            let velocity = vel.as_int();
+                            let prog = if is_drum {
+                                0
+                            } else {
+                                channel_programs[ch as usize]
+                            };
+
+                            if velocity == 0 {
+                                // Standard MIDI NoteOn with velocity 0 == NoteOff
+                                if let Some((start_tick, open_vel, open_prog)) =
+                                    open_notes.remove(&(ch, pitch))
+                                {
+                                    let start_sec = tempo_map.tick_to_sec(start_tick);
+                                    let end_sec = tempo_map.tick_to_sec(abs_tick).max(start_sec);
+                                    raw_notes.push(RawMidiNote {
+                                        is_drum,
+                                        program: open_prog,
+                                        pitch,
+                                        velocity: open_vel,
+                                        start_sec,
+                                        end_sec,
+                                    });
+                                }
+                            } else {
+                                // Close any already-open note on the same (ch, pitch) before retriggering
+                                if let Some((prev_start, prev_vel, prev_prog)) =
+                                    open_notes.insert((ch, pitch), (abs_tick, velocity, prog))
+                                {
+                                    let start_sec = tempo_map.tick_to_sec(prev_start);
+                                    let end_sec = tempo_map.tick_to_sec(abs_tick).max(start_sec);
+                                    raw_notes.push(RawMidiNote {
+                                        is_drum,
+                                        program: prev_prog,
+                                        pitch,
+                                        velocity: prev_vel,
+                                        start_sec,
+                                        end_sec,
+                                    });
+                                }
+                                let key_pair = (is_drum, prog);
+                                if !track_keys_seen.contains(&key_pair) {
+                                    track_keys_seen.push(key_pair);
+                                }
+                            }
+                        }
+                        MidiMessage::NoteOff { key, .. } => {
+                            let pitch = key.as_int();
+                            if let Some((start_tick, open_vel, open_prog)) =
+                                open_notes.remove(&(ch, pitch))
+                            {
+                                let start_sec = tempo_map.tick_to_sec(start_tick);
+                                let end_sec = tempo_map.tick_to_sec(abs_tick).max(start_sec);
+                                raw_notes.push(RawMidiNote {
+                                    is_drum,
+                                    program: open_prog,
+                                    pitch,
+                                    velocity: open_vel,
+                                    start_sec,
+                                    end_sec,
+                                });
+                            }
+                        }
+                        MidiMessage::Controller { controller, value } => {
+                            let cc = controller.as_int();
+                            if matches!(cc, 1 | 11 | 64) {
+                                let prog = if is_drum {
+                                    0
+                                } else {
+                                    channel_programs[ch as usize]
+                                };
+                                raw_controls.push(RawMidiControl {
+                                    is_drum,
+                                    program: prog,
+                                    sec: tempo_map.tick_to_sec(abs_tick),
+                                    kind: ControlEventKind::Cc {
+                                        controller: cc,
+                                        value: value.as_int(),
+                                    },
+                                });
+                            }
+                        }
+                        MidiMessage::PitchBend { bend } => {
+                            let prog = if is_drum {
+                                0
+                            } else {
+                                channel_programs[ch as usize]
+                            };
+                            raw_controls.push(RawMidiControl {
+                                is_drum,
+                                program: prog,
+                                sec: tempo_map.tick_to_sec(abs_tick),
+                                kind: ControlEventKind::PitchBend {
+                                    value: bend.0.as_int(),
+                                },
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Close any dangling notes at end of track
+        let track_end_sec = tempo_map.tick_to_sec(abs_tick);
+        for ((ch, pitch), (start_tick, open_vel, open_prog)) in open_notes {
+            let start_sec = tempo_map.tick_to_sec(start_tick);
+            let end_sec = track_end_sec.max(start_sec + 0.12).min(start_sec + 4.0);
+            raw_notes.push(RawMidiNote {
+                is_drum: ch == 9,
+                program: open_prog,
+                pitch,
+                velocity: open_vel,
+                start_sec,
+                end_sec,
+            });
+        }
+
+        // Preserve meaningful track names when a track corresponds to a single instrument
+        if let Some(name) = current_track_name {
+            if track_keys_seen.len() == 1 {
+                let lower = name.to_ascii_lowercase();
+                if !lower.starts_with("track ") && lower != "untitled" {
+                    track_names_by_key.entry(track_keys_seen[0]).or_insert(name);
+                }
+            }
+        }
+    }
+
+    // Group raw notes and control events by (is_drum, program)
+    let mut grouped: BTreeMap<(bool, u8), Vec<RawMidiNote>> = BTreeMap::new();
+    for n in raw_notes {
+        grouped.entry((n.is_drum, n.program)).or_default().push(n);
+    }
+    let mut grouped_controls: BTreeMap<(bool, u8), Vec<RawMidiControl>> = BTreeMap::new();
+    for c in raw_controls {
+        grouped_controls.entry((c.is_drum, c.program)).or_default().push(c);
+    }
+
+    let beats_per_sec = (effective_bpm as f64) / 60.0;
+    let min_dur_sec = (options.min_note_duration_ms.max(0.0)) / 1000.0;
+    let dedup_beats = (options.dedup_window_ms.max(0.0) / 1000.0) * beats_per_sec;
+
+    let mut all_tracks: Vec<ParsedMidiTrack> = Vec::new();
+
+    for ((is_drum, program), notes_raw) in grouped {
+        let mut converted: Vec<TranscribedNote> = Vec::with_capacity(notes_raw.len());
+        for rn in notes_raw {
+            let shifted_start = rn.start_sec - options.first_downbeat_sec;
+            let shifted_end = rn.end_sec - options.first_downbeat_sec;
+            if shifted_end <= 0.0 {
+                continue;
+            }
+            let clamped_start = shifted_start.max(0.0);
+            let dur_sec = (shifted_end - clamped_start).max(0.0);
+            if !is_drum && dur_sec < min_dur_sec {
+                continue;
+            }
+
+            let mut start_beat = clamped_start * beats_per_sec;
+            if let Some(grid) = options.quantize_grid_beats {
+                if grid > 0.0 {
+                    start_beat = (start_beat / grid).round() * grid;
+                }
+            }
+            let duration_beats = if is_drum {
+                0.25
+            } else {
+                (dur_sec * beats_per_sec).clamp(0.0625, 32.0)
+            };
+
+            let label = if is_drum {
+                drum_note_to_label(rn.pitch).to_string()
+            } else {
+                midi_to_label(rn.pitch)
+            };
+
+            converted.push(TranscribedNote {
+                pitch: rn.pitch.min(127),
+                start_beat: (start_beat * 1000.0).round() / 1000.0,
+                duration_beats: (duration_beats * 1000.0).round() / 1000.0,
+                velocity: rn.velocity.clamp(1, 127),
+                label,
+            });
+        }
+
+        let cleaned = deduplicate_track_notes(converted, dedup_beats);
+        if cleaned.is_empty() {
+            continue;
+        }
+
+        let (preset, default_name, bank, fx_preset) = map_gm_program(is_drum, program);
+        let name = track_names_by_key
+            .get(&(is_drum, program))
+            .cloned()
+            .unwrap_or_else(|| default_name.to_string());
+
+        let mut control_events: Vec<TranscribedControlEvent> = Vec::new();
+        if let Some(raw_ctrls) = grouped_controls.remove(&(is_drum, program)) {
+            for rc in raw_ctrls {
+                let shifted_sec = rc.sec - options.first_downbeat_sec;
+                let beat = (shifted_sec.max(0.0) * beats_per_sec * 1000.0).round() / 1000.0;
+                control_events.push(TranscribedControlEvent {
+                    beat,
+                    kind: rc.kind,
+                });
+            }
+            sort_control_events(&mut control_events);
+        }
+
+        all_tracks.push(ParsedMidiTrack {
+            name,
+            preset: preset.to_string(),
+            is_drum,
+            bank,
+            program,
+            suggested_fx_preset: fx_preset.map(str::to_string),
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            notes: cleaned,
+            control_events,
+            default_volume: default_track_volume(),
+            default_pan: 0,
+        });
+    }
+
+    // Prune sparse ghost tracks (unless pruning would drop every track)
+    let mut pruned_tracks = 0usize;
+    let has_substantial_track = all_tracks
+        .iter()
+        .any(|t| t.notes.len() >= options.min_track_notes);
+
+    let mut kept_tracks: Vec<ParsedMidiTrack> = if has_substantial_track && options.min_track_notes > 1 {
+        let mut out = Vec::with_capacity(all_tracks.len());
+        for t in all_tracks {
+            if t.notes.len() >= options.min_track_notes {
+                out.push(t);
+            } else {
+                pruned_tracks += 1;
+            }
+        }
+        out
+    } else {
+        all_tracks
+    };
+
+    // Smart Bass Split: if no GM Bass track exists, extract low bassline foundation (<= G2 / MIDI 43)
+    // from Strings or Piano so users get an independent, mixable Bass track.
+    if options.smart_bass_split {
+        maybe_split_smart_bass(&mut kept_tracks, options.min_track_notes.max(4));
+    }
+
+    // Sort tracks into an intuitive producer layout: Drums -> Bass -> Guitar -> Piano -> Strings -> Brass -> Synth
+    kept_tracks.sort_by_key(|t| {
+        let rank = match t.preset.as_str() {
+            "drums" => 0,
+            "bass" => 1,
+            "guitar" => 2,
+            "piano" => 3,
+            "strings" => 4,
+            "brass" => 5,
+            _ => 6,
+        };
+        (rank, std::cmp::Reverse(t.notes.len()))
+    });
+
+    let total_notes = kept_tracks.iter().map(|t| t.notes.len()).sum();
+
+    Ok(ParsedMidiFile {
+        name: display_name.to_string(),
+        detected_bpm: effective_bpm,
+        tracks: kept_tracks,
+        total_notes,
+        pruned_tracks,
+    })
+}
+
+/// Parses a `.mid` file from disk.
+pub fn parse_midi_file(
+    path: &Path,
+    options: &MidiPostProcessOptions,
+) -> Result<ParsedMidiFile, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Failed to read MIDI file {}: {e}", path.display()))?;
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported MIDI");
+    parse_midi_bytes(&bytes, name, options)
+}
+
+/// Removes near-simultaneous duplicate notes of the same pitch within `dedup_beats`,
+/// keeping the louder/longer note.
+fn deduplicate_track_notes(
+    mut notes: Vec<TranscribedNote>,
+    dedup_beats: f64,
+) -> Vec<TranscribedNote> {
+    notes.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+
+    let mut out: Vec<TranscribedNote> = Vec::with_capacity(notes.len());
+    for note in notes {
+        let mut merged = false;
+        // Scan backward through notes within the dedup window
+        for prev in out.iter_mut().rev() {
+            if note.start_beat - prev.start_beat > dedup_beats {
+                break;
+            }
+            if prev.pitch == note.pitch {
+                prev.velocity = prev.velocity.max(note.velocity);
+                prev.duration_beats = prev.duration_beats.max(note.duration_beats);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            out.push(note);
+        }
+    }
+    out
+}
+
+/// Extracts low bass foundation notes (`<= MIDI 43`, G2) from the largest Strings/Piano track
+/// into a dedicated Bass track when no dedicated Bass track is present.
+fn maybe_split_smart_bass(tracks: &mut Vec<ParsedMidiTrack>, min_bass_notes: usize) {
+    let has_bass = tracks.iter().any(|t| !t.is_drum && t.preset == "bass");
+    if has_bass {
+        return;
+    }
+
+    // Pick the Strings or Piano track with the most low notes (pitch <= 43 = G2)
+    let best_candidate = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.is_drum && matches!(t.preset.as_str(), "strings" | "piano"))
+        .map(|(idx, t)| {
+            let low_count = t.notes.iter().filter(|n| n.pitch <= 43).count();
+            (idx, low_count)
+        })
+        .max_by_key(|&(_, count)| count);
+
+    let Some((src_idx, low_count)) = best_candidate else {
+        return;
+    };
+    if low_count < min_bass_notes {
+        return;
+    }
+
+    // Only split if the source track still retains substantial upper-register notes
+    let total_src = tracks[src_idx].notes.len();
+    if total_src.saturating_sub(low_count) < min_bass_notes {
+        return;
+    }
+
+    let mut bass_notes = Vec::with_capacity(low_count);
+    let mut remaining = Vec::with_capacity(total_src - low_count);
+    for note in tracks[src_idx].notes.drain(..) {
+        if note.pitch <= 43 {
+            bass_notes.push(note);
+        } else {
+            remaining.push(note);
+        }
+    }
+    tracks[src_idx].notes = remaining;
+
+    tracks.push(ParsedMidiTrack {
+        name: "Sub / Cello Bass".to_string(),
+        preset: "bass".to_string(),
+        is_drum: false,
+        bank: 0,
+        program: 33, // Finger Bass (clean, warm, universally playable in SF2 & fallback)
+        suggested_fx_preset: Some("sub-bass-glue".to_string()),
+        sfz_instrument_id: None,
+        default_sidechain_duck: 0,
+        notes: bass_notes,
+        control_events: Vec::new(),
+        default_volume: 80,
+        default_pan: 0,
+    });
+}
+
+fn sort_control_events(events: &mut [TranscribedControlEvent]) {
+    events.sort_by(|a, b| {
+        let prio = |k: ControlEventKind| match k {
+            ControlEventKind::Cc { controller: 64, .. } => 0u8,
+            ControlEventKind::Cc { .. } => 1u8,
+            ControlEventKind::PitchBend { .. } => 2u8,
+        };
+        a.beat
+            .total_cmp(&b.beat)
+            .then_with(|| prio(a.kind).cmp(&prio(b.kind)))
+    });
+}
+
+fn median_note_pitch(notes: &[TranscribedNote]) -> u8 {
+    if notes.is_empty() {
+        return 60;
+    }
+    let mut pitches: Vec<u8> = notes.iter().map(|n| n.pitch).collect();
+    pitches.sort_unstable();
+    pitches[pitches.len() / 2]
+}
+
+fn median_note_duration(notes: &[TranscribedNote]) -> f64 {
+    if notes.is_empty() {
+        return 0.5;
+    }
+    let mut durs: Vec<f64> = notes.iter().map(|n| n.duration_beats).collect();
+    durs.sort_unstable_by(|a, b| a.total_cmp(b));
+    durs[durs.len() / 2]
+}
+
+/// Parses a musical key label like `"C# Minor"` or `"F Major"` into an array of
+/// allowed pitch classes (0..11). Minor keys include both Natural and Harmonic Minor.
+fn parse_allowed_scale_pitch_classes(key_str: &str) -> Option<[bool; 12]> {
+    let trimmed = key_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let root_tok = parts.next()?.to_ascii_uppercase();
+    let mode_tok = parts.next().unwrap_or("major").to_ascii_lowercase();
+    let root_pc: usize = match root_tok.as_str() {
+        "C" => 0,
+        "C#" | "DB" => 1,
+        "D" => 2,
+        "D#" | "EB" => 3,
+        "E" => 4,
+        "F" => 5,
+        "F#" | "GB" => 6,
+        "G" => 7,
+        "G#" | "AB" => 8,
+        "A" => 9,
+        "A#" | "BB" => 10,
+        "B" => 11,
+        _ => return None,
+    };
+    let is_minor = mode_tok.starts_with("min") || mode_tok == "m";
+    let mut allowed = [false; 12];
+    if is_minor {
+        // Natural minor + Harmonic minor raised 7th (iv 11)
+        for iv in [0usize, 2, 3, 5, 7, 8, 10, 11] {
+            allowed[(root_pc + iv) % 12] = true;
+        }
+    } else {
+        for iv in [0usize, 2, 4, 5, 7, 9, 11] {
+            allowed[(root_pc + iv) % 12] = true;
+        }
+    }
+    Some(allowed)
+}
+
+/// De-stutters plucked guitar/oud arpeggios by removing same-pitch micro-duplicates
+/// within 42 ms and dropping short (< 30 ms) low-velocity (< 48) glitch notes.
+fn clean_plucked_guitar_notes(notes: Vec<TranscribedNote>, beats_per_sec: f64) -> Vec<TranscribedNote> {
+    let min_dur_beats = 0.030 * beats_per_sec;
+    let dedup_beats = 0.042 * beats_per_sec;
+    let filtered: Vec<TranscribedNote> = notes
+        .into_iter()
+        .filter(|n| !(n.duration_beats < min_dur_beats && n.velocity < 48))
+        .collect();
+    deduplicate_track_notes(filtered, dedup_beats)
+}
+
+fn _removed_melody_placeholder() {}
+
+fn is_rhythmic_staccato_strings(notes: &[TranscribedNote]) -> bool {
+    if notes.len() < 8 {
+        return false;
+    }
+    let short_count = notes.iter().filter(|n| n.duration_beats <= 0.55).count();
+    let long_count = notes.iter().filter(|n| n.duration_beats >= 1.5).count();
+    let short_ratio = short_count as f32 / notes.len() as f32;
+    short_ratio >= 0.42 || (short_count >= 6 && long_count >= 4)
+}
+
+/// Applies subtle beat-position accenting, deterministic micro-velocity jitter (±5),
+/// and micro-timing humanization (±4 ms) to rapid plucked guitar arpeggios so they
+/// feel alive instead of mechanical.
+pub fn humanize_plucked_guitar_notes(
+    notes: &mut [TranscribedNote],
+    beats_per_sec: f64,
+    secs_per_beat: f64,
+) {
+    if notes.len() < 4 {
+        return;
+    }
+    let span_secs = notes
+        .iter()
+        .map(|n| n.start_beat + n.duration_beats)
+        .fold(0.0f64, f64::max)
+        * secs_per_beat;
+    let density = notes.len() as f64 / span_secs.max(1.0);
+    if density < 3.0 {
+        return;
+    }
+
+    let max_shift_beats = 0.004 * beats_per_sec;
+    for (idx, n) in notes.iter_mut().enumerate() {
+        // Musical 16th-note phrasing accent: strong downbeats, gentle off-beats
+        let frac_beat = n.start_beat.fract();
+        let accent: f32 = if frac_beat < 0.08 || frac_beat > 0.92 {
+            1.08
+        } else if (frac_beat - 0.5).abs() < 0.08 {
+            1.02
+        } else {
+            0.88
+        };
+        let hash = (idx as u32)
+            .wrapping_mul(2_654_435_761)
+            .wrapping_add(n.pitch as u32 * 131);
+        let vel_jitter = ((hash & 0x0F) as f32 / 15.0) * 10.0 - 5.0; // -5..+5
+        let time_jitter = (((hash >> 8) & 0xFF) as f64 / 255.0) * 2.0 - 1.0; // -1..+1
+
+        let new_vel = (n.velocity as f32 * accent + vel_jitter)
+            .round()
+            .clamp(38.0, 122.0) as u8;
+        let new_beat = (n.start_beat + time_jitter * max_shift_beats).max(0.0);
+        n.velocity = new_vel;
+        n.start_beat = (new_beat * 1000.0).round() / 1000.0;
+    }
+    notes.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+}
+
+/// True for sustained bowed/blown/synth/bass voices; false for plucked strings (Pizzicato 45,
+/// Orchestral Harp 46, World Folk plucks 108..=111) so fast repeated plucks stay crisp.
+#[inline]
+fn is_sustained_track(preset: &str, program: u8) -> bool {
+    if preset == "strings" && matches!(program, 45 | 46 | 108..=111) {
+        return false;
+    }
+    matches!(preset, "strings" | "brass" | "synth" | "bass")
+}
+
+/// Applies AI-only expressive & mix polish to transcribed MIDI tracks (without key filtering).
+pub fn enhance_ai_midi_tracks(
+    tracks: Vec<ParsedMidiTrack>,
+    envelope: &AudioDynamicsEnvelope,
+    bpm: f32,
+    first_downbeat_sec: f64,
+) -> Vec<ParsedMidiTrack> {
+    enhance_ai_midi_tracks_with_key(tracks, envelope, bpm, first_downbeat_sec, None)
+}
+
+/// Applies AI-only expressive & mix polish to transcribed MIDI tracks:
+/// 1. Harsh GM patch softening + duplicate `(is_drum, bank, program)` merging + Solo Violin / Spiccato split
+/// 2. Ambient-intro/outro phantom drum pruning + 35 ms same-pitch drum dedup
+/// 3. Sustained-note stitching (140/100/45 ms) + 15–25 ms legato phrase bridging
+/// 4. Plucked guitar de-stutter + (+40 ms) release tail extension + humanization
+/// 5. Audio-guided velocity shaping + intro/outro audibility floor + key-aware ghost cleanup
+/// 6. Audio-guided `CC 11` expression swells & smart `CC 64` harmonic re-pedaling
+/// 7. Balanced `default_volume` & stereo `default_pan` staging
+pub fn enhance_ai_midi_tracks_with_key(
+    tracks: Vec<ParsedMidiTrack>,
+    envelope: &AudioDynamicsEnvelope,
+    bpm: f32,
+    first_downbeat_sec: f64,
+    detected_key: Option<&str>,
+) -> Vec<ParsedMidiTrack> {
+    if tracks.is_empty() {
+        return tracks;
+    }
+
+    let safe_bpm = bpm.clamp(40.0, 240.0) as f64;
+    let beats_per_sec = safe_bpm / 60.0;
+    let secs_per_beat = 60.0 / safe_bpm;
+    let allowed_scale = detected_key.and_then(parse_allowed_scale_pitch_classes);
+
+    // Estimate overall song duration for intro/outro audibility floor
+    let song_end_sec = tracks
+        .iter()
+        .flat_map(|t| t.notes.iter())
+        .map(|n| (n.start_beat + n.duration_beats) * secs_per_beat + first_downbeat_sec)
+        .fold(0.0f64, f64::max);
+
+    // Inspect arrangement context to guide harsh GM patch softening
+    let has_orchestral = tracks.iter().any(|t| {
+        !t.is_drum && matches!(t.preset.as_str(), "strings" | "piano" | "guitar")
+    });
+    let has_drums = tracks.iter().any(|t| t.is_drum);
+    let synth_notes: usize = tracks
+        .iter()
+        .filter(|t| !t.is_drum && t.preset == "synth")
+        .map(|t| t.notes.len())
+        .sum();
+    let non_synth_melodic_notes: usize = tracks
+        .iter()
+        .filter(|t| !t.is_drum && t.preset != "synth")
+        .map(|t| t.notes.len())
+        .sum();
+
+    // 1. Harsh GM patch softening + merge tracks that remap onto the same `(is_drum, bank, program)`
+    // (preserving custom built-in Studio Synth bank `HARP_STUDIO_SYNTH_BANK = 129`!).
+    let mut merged_by_key: BTreeMap<(bool, u16, u8), ParsedMidiTrack> = BTreeMap::new();
+    for mut tr in tracks {
+        if tr.bank == HARP_STUDIO_SYNTH_BANK {
+            if tr.suggested_fx_preset.is_none() {
+                tr.suggested_fx_preset = Some(if tr.is_drum {
+                    "trap-808-drums".to_string()
+                } else if tr.program == STUDIO_SPICCATO_STRINGS_PROGRAM {
+                    "orchestral-staccato".to_string()
+                } else {
+                    "sub-bass-glue".to_string()
+                });
+            }
+        } else if !tr.is_drum {
+            let median_pitch = median_note_pitch(&tr.notes);
+            let median_dur = median_note_duration(&tr.notes);
+            let span_secs = tr
+                .notes
+                .iter()
+                .map(|n| n.start_beat + n.duration_beats)
+                .fold(0.0f64, f64::max)
+                * secs_per_beat;
+            let density = tr.notes.len() as f64 / span_secs.max(1.0);
+
+            let new_program = match tr.program {
+                0..=5 if median_pitch >= 72 && density < 1.8 => {
+                    // Sparse high piano motif (intro/outro bells) -> Celesta
+                    8
+                }
+                6 => {
+                    // Harpsichord -> Nylon Guitar for dense arpeggios, Grand Piano otherwise
+                    if density > 3.5 { 24 } else { 0 }
+                }
+                21..=23 => {
+                    // Accordion / Harmonica -> String Ensemble or Warm Pad
+                    if has_orchestral { 48 } else { 89 }
+                }
+                60 if median_dur < 0.75 => {
+                    // Fast/short French Horn riffs sound nasal -> punchy Brass Section (61)
+                    61
+                }
+                64..=67 if has_orchestral || has_drums => {
+                    // GM Saxophone hallucination in cinematic/orchestral/trap mixes -> Brass Section or Strings
+                    if median_pitch >= 67 { 48 } else { 61 }
+                }
+                68..=71 | 109 if has_orchestral || has_drums => {
+                    // Solo Reeds / Oboe / Bassoon / Bagpipe -> String Ensemble or Brass Section
+                    if matches!(tr.program, 70 | 71) { 61 } else { 48 }
+                }
+                49 if is_rhythmic_staccato_strings(&tr.notes) => {
+                    // Fast rhythmic orchestral strings must use fast-attack String Ensemble (48), never Slow Strings (49)
+                    48
+                }
+                80..=81 if has_orchestral && non_synth_melodic_notes > synth_notes => {
+                    // Harsh Square / Saw Lead in acoustic/orchestral mix -> Warm Pad
+                    89
+                }
+                other => other,
+            };
+
+            let (preset, default_name, bank, fx_preset) = map_gm_program(false, new_program);
+            if new_program != tr.program {
+                tr.program = new_program;
+                tr.preset = preset.to_string();
+                tr.name = default_name.to_string();
+                tr.bank = bank;
+                tr.suggested_fx_preset = if new_program == 8 {
+                    Some("warm-piano-hall".to_string())
+                } else {
+                    fx_preset.map(str::to_string)
+                };
+            } else if tr.suggested_fx_preset.is_none() {
+                tr.suggested_fx_preset = fx_preset.map(str::to_string);
+            }
+            if new_program == 48 && is_rhythmic_staccato_strings(&tr.notes) {
+                tr.suggested_fx_preset = Some("orchestral-staccato".to_string());
+            }
+        } else if tr.suggested_fx_preset.is_none() {
+            tr.suggested_fx_preset = Some("cinematic-drums".to_string());
+        }
+
+        let key = (tr.is_drum, tr.bank, tr.program);
+        if let Some(existing) = merged_by_key.get_mut(&key) {
+            existing.notes.extend(tr.notes);
+            existing.control_events.extend(tr.control_events);
+        } else {
+            merged_by_key.insert(key, tr);
+        }
+    }
+
+    // 1b. Split lush String Ensemble (`bank = 0, program = 48`) into Solo Violin Lead + Spiccato Strings
+    // when the arrangement has both a high melodic line (>= B4 / 71) and a mid/low ostinato (<= 70).
+    if let Some(str_tr) = merged_by_key.get(&(false, 0, 48)) {
+        // Split dense strings into rhythmic Spiccato Strings vs. slower Sustain Strings
+        // (eliminating the thin GM Solo Violin #40 split).
+        if str_tr.notes.len() >= 12 {
+                if let Some(mut base_str) = merged_by_key.remove(&(false, 0, 48)) {
+                    let mut spiccato_notes = Vec::new();
+                    let mut sustain_notes = Vec::new();
+                    let n_len = base_str.notes.len();
+                    for idx in 0..n_len {
+                        let prev_ioi = if idx > 0 {
+                            (base_str.notes[idx].start_beat - base_str.notes[idx - 1].start_beat).abs()
+                        } else {
+                            1.0
+                        };
+                        let next_ioi = if idx + 1 < n_len {
+                            (base_str.notes[idx + 1].start_beat - base_str.notes[idx].start_beat).abs()
+                        } else {
+                            1.0
+                        };
+                        let min_ioi = prev_ioi.min(next_ioi);
+                        let n = base_str.notes[idx].clone();
+                        if n.duration_beats < 0.55 || min_ioi < 0.30 {
+                            spiccato_notes.push(n);
+                        } else {
+                            sustain_notes.push(n);
+                        }
+                    }
+
+                    if !spiccato_notes.is_empty() {
+                        let spic_key = (false, 0, 45);
+                        let spic_tr = ParsedMidiTrack {
+                            name: "Spiccato Strings".to_string(),
+                            preset: "strings".to_string(),
+                            is_drum: false,
+                            bank: 0,
+                            program: 45,
+                            suggested_fx_preset: Some("orchestral-staccato".to_string()),
+                            sfz_instrument_id: None,
+                            default_sidechain_duck: 0,
+                            notes: spiccato_notes,
+                            control_events: Vec::new(),
+                            default_volume: 88,
+                            default_pan: -10,
+                        };
+                        if let Some(existing) = merged_by_key.get_mut(&spic_key) {
+                            existing.notes.extend(spic_tr.notes);
+                        } else {
+                            merged_by_key.insert(spic_key, spic_tr);
+                        }
+                    }
+
+                    if !sustain_notes.is_empty() {
+                        base_str.name = "Sustain Strings".to_string();
+                        base_str.bank = 0;
+                        base_str.program = 48;
+                        base_str.suggested_fx_preset = Some("cinematic-strings".to_string());
+                        base_str.default_volume = 86;
+                        base_str.default_pan = 12;
+                        base_str.default_sidechain_duck = 28;
+                        base_str.notes = sustain_notes;
+                        let rem_key = (false, 0, 48);
+                        if let Some(existing) = merged_by_key.get_mut(&rem_key) {
+                            existing.notes.extend(base_str.notes);
+                            existing.control_events.extend(base_str.control_events);
+                        } else {
+                            merged_by_key.insert(rem_key, base_str);
+                        }
+                    }
+                }
+            }
+    }
+
+    let dedup_25ms_beats = 0.025 * beats_per_sec;
+    let drum_dedup_35ms_beats = 0.035 * beats_per_sec;
+    let neighbor_window_beats = 1.5 * beats_per_sec;
+
+    let mut out: Vec<ParsedMidiTrack> = Vec::with_capacity(merged_by_key.len());
+
+    for (_, mut tr) in merged_by_key {
+        let is_spiccato_studio = !tr.is_drum
+            && tr.bank == HARP_STUDIO_SYNTH_BANK
+            && tr.program == STUDIO_SPICCATO_STRINGS_PROGRAM;
+        let staccato_strings =
+            is_spiccato_studio || (!tr.is_drum && tr.preset == "strings" && is_rhythmic_staccato_strings(&tr.notes));
+        if tr.is_drum {
+            // 2a. Stronger intro/outro phantom drum pruning (<20% of song p95 RMS)
+            tr.notes.retain(|n| {
+                let t_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                !envelope.is_quiet_floor(t_sec, 0.20)
+            });
+            // 2b. Prune isolated stray drum hits (<5 neighbors within ±1.5s when local RMS < 48% p95)
+            let beat_positions: Vec<f64> = tr.notes.iter().map(|n| n.start_beat).collect();
+            tr.notes.retain(|n| {
+                let t_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                if !envelope.is_quiet_floor(t_sec, 0.48) {
+                    return true;
+                }
+                let neighbors = beat_positions
+                    .iter()
+                    .filter(|&&b| (b - n.start_beat).abs() <= neighbor_window_beats)
+                    .count();
+                neighbors >= 6 // self + at least 5 neighbors
+            });
+            // 2c. 35 ms same-pitch drum de-flam
+            tr.notes = deduplicate_track_notes(tr.notes, drum_dedup_35ms_beats);
+        } else if matches!(tr.program, 24..=25 | 104..=107) {
+            // 2d. Guitar / Oud de-stutter (65 ms same-pitch dedup + drop <45 ms low-vel micro-glitches)
+            tr.notes = clean_plucked_guitar_notes(tr.notes, beats_per_sec);
+            // 4. Acoustic / Nylon Guitar & Ethnic Pluck (+40 ms natural ring tail)
+            extend_plucked_guitar_tails(&mut tr.notes, 0.040 * beats_per_sec);
+        } else {
+            if tr.preset == "brass" {
+                tr.notes.retain(|n| {
+                    (40..=72).contains(&n.pitch) && n.duration_beats >= 0.30 && n.velocity >= 78
+                });
+            }
+            tr.notes = deduplicate_track_notes(tr.notes, dedup_25ms_beats);
+
+            // 3. Sustained-note stitching & legato phrase bridging (excludes plucked Harp/Pizzicato & staccato strings)
+            if is_sustained_track(&tr.preset, tr.program) {
+                let stitch_ms = if staccato_strings {
+                    45.0
+                } else if tr.preset == "strings" || matches!(tr.program, 52..=54 | 88..=95) {
+                    140.0
+                } else {
+                    100.0
+                };
+                stitch_sustained_notes(&mut tr.notes, (stitch_ms / 1000.0) * beats_per_sec);
+                if !staccato_strings {
+                    bridge_legato_phrases(&mut tr.notes, beats_per_sec);
+                }
+            }
+        }
+
+        if tr.notes.is_empty() {
+            continue;
+        }
+
+        // 5. Audio-guided velocity shaping across every note
+        let velocity_preset = if !tr.is_drum
+            && tr.preset == "strings"
+            && matches!(tr.program, 45 | 46 | 108..=111)
+        {
+            "pluck"
+        } else {
+            tr.preset.as_str()
+        };
+        for n in &mut tr.notes {
+            let start_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+            let mut vel = shape_note_velocity(
+                envelope,
+                velocity_preset,
+                tr.is_drum,
+                n.pitch,
+                start_sec,
+                n.start_beat,
+            );
+            // Preserve quiet intro/outro bells & cello drones audibly without crushing drop contrast
+            if !tr.is_drum
+                && (start_sec < 16.0 || (song_end_sec > 30.0 && start_sec > song_end_sec - 20.0))
+            {
+                vel = vel.max(42);
+            }
+            n.velocity = vel;
+        }
+
+        // 5b. Detected-key-aware ghost-note cleanup on melodic tracks:
+        // drop short (<0.35 beats), quiet (<72 velocity) out-of-key hallucinations.
+        if !tr.is_drum && matches!(tr.preset.as_str(), "strings" | "piano" | "guitar" | "brass") {
+            if let Some(scale) = allowed_scale {
+                tr.notes.retain(|n| {
+                    let in_key = scale[(n.pitch % 12) as usize];
+                    in_key || !(n.duration_beats < 0.35 && n.velocity < 72)
+                });
+            }
+        }
+
+        if tr.notes.is_empty() {
+            continue;
+        }
+
+        // 5c. Anti-machine-gun humanization for rapid plucked guitar arpeggios (>= 3.0 notes/sec)
+        if !tr.is_drum && matches!(tr.program, 24..=25 | 104..=107) {
+            humanize_plucked_guitar_notes(&mut tr.notes, beats_per_sec, secs_per_beat);
+        }
+
+        // 6. Audio-guided CC 11 expression (sustained) & smart CC 64 re-pedaling (piano/harp/celesta)
+        if !tr.is_drum {
+            let has_native_cc11 = tr
+                .control_events
+                .iter()
+                .any(|c| matches!(c.kind, ControlEventKind::Cc { controller: 11, .. }));
+            let has_native_cc64 = tr
+                .control_events
+                .iter()
+                .any(|c| matches!(c.kind, ControlEventKind::Cc { controller: 64, .. }));
+
+            if !has_native_cc11 && is_sustained_track(&tr.preset, tr.program) {
+                let curve = generate_cc11_expression_curve(
+                    envelope,
+                    &tr.preset,
+                    &tr.notes,
+                    bpm,
+                    first_downbeat_sec,
+                );
+                for (beat, value) in curve {
+                    tr.control_events.push(TranscribedControlEvent {
+                        beat,
+                        kind: ControlEventKind::Cc {
+                            controller: 11,
+                            value,
+                        },
+                    });
+                }
+            }
+
+            let needs_smart_pedal =
+                tr.preset == "piano" || matches!(tr.program, 8..=10 | 46);
+            if !has_native_cc64 && needs_smart_pedal {
+                let pedal_events = generate_smart_sustain_pedal(&tr.notes, beats_per_sec);
+                tr.control_events.extend(pedal_events);
+            }
+
+            sort_control_events(&mut tr.control_events);
+        }
+
+        out.push(tr);
+    }
+
+    // Drop tiny secondary GM bass tracks when a dedicated Studio 808 Sub Bass track is present
+    let has_strong_808 = out.iter().any(|t| {
+        !t.is_drum && t.bank == HARP_STUDIO_SYNTH_BANK && t.preset == "bass" && t.notes.len() >= 20
+    });
+    if has_strong_808 {
+        out.retain(|t| {
+            !(!t.is_drum && t.preset == "bass" && t.bank != HARP_STUDIO_SYNTH_BANK && t.notes.len() < 24)
+        });
+    }
+
+    // Sort in producer layout & assign balanced volume + alternating stereo pan per family
+    out.sort_by_key(|t| {
+        let rank = match t.preset.as_str() {
+            "drums" => 0,
+            "bass" => 1,
+            "guitar" => 2,
+            "piano" => 3,
+            "strings" => 4,
+            "brass" => 5,
+            _ => 6,
+        };
+        (rank, std::cmp::Reverse(t.notes.len()))
+    });
+
+    let mut family_counts: HashMap<String, usize> = HashMap::new();
+    for tr in &mut out {
+        let slot_idx = *family_counts.entry(tr.preset.clone()).or_insert(0);
+        *family_counts.get_mut(&tr.preset).unwrap() += 1;
+        let (vol, pan) = if !tr.is_drum && tr.preset == "strings" && tr.bank == 0 && tr.program == 40 {
+            (90, 8)
+        } else if !tr.is_drum
+            && tr.preset == "strings"
+            && tr.bank == 0
+            && matches!(tr.program, 42 | 48)
+        {
+            (84, -14)
+        } else {
+            default_track_mix(&tr.preset, slot_idx)
+        };
+        tr.default_volume = vol;
+        tr.default_pan = pan;
+    }
+
+    out
+}
+
+/// Merges fragmented adjacent notes of the same pitch separated by `<= max_gap_beats`.
+fn stitch_sustained_notes(notes: &mut Vec<TranscribedNote>, max_gap_beats: f64) {
+    notes.sort_by(|a, b| {
+        a.pitch
+            .cmp(&b.pitch)
+            .then_with(|| a.start_beat.total_cmp(&b.start_beat))
+    });
+
+    let mut stitched: Vec<TranscribedNote> = Vec::with_capacity(notes.len());
+    for n in notes.drain(..) {
+        if let Some(prev) = stitched.last_mut() {
+            let prev_end = prev.start_beat + prev.duration_beats;
+            if prev.pitch == n.pitch && n.start_beat <= prev_end + max_gap_beats {
+                let new_end = prev_end.max(n.start_beat + n.duration_beats);
+                prev.duration_beats = ((new_end - prev.start_beat).clamp(0.0625, 32.0) * 1000.0).round() / 1000.0;
+                prev.velocity = prev.velocity.max(n.velocity);
+                continue;
+            }
+        }
+        stitched.push(n);
+    }
+
+    stitched.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+    *notes = stitched;
+}
+
+/// Extends outgoing melodic notes across tiny `0..=60 ms` phrase gaps by `~20 ms` for smooth legato.
+fn bridge_legato_phrases(notes: &mut [TranscribedNote], beats_per_sec: f64) {
+    if notes.len() < 2 {
+        return;
+    }
+    let max_gap_beats = 0.060 * beats_per_sec;
+    let overlap_beats = 0.020 * beats_per_sec;
+
+    for i in 0..notes.len() - 1 {
+        let cur_end = notes[i].start_beat + notes[i].duration_beats;
+        let next_start = notes[i + 1].start_beat;
+        let next_pitch = notes[i + 1].pitch;
+        if next_pitch == notes[i].pitch || next_start <= notes[i].start_beat + 0.01 {
+            continue;
+        }
+        let gap = next_start - cur_end;
+        if gap > 0.0 && gap <= max_gap_beats {
+            let extended = (next_start + overlap_beats) - notes[i].start_beat;
+            notes[i].duration_beats = (extended.clamp(0.0625, 32.0) * 1000.0).round() / 1000.0;
+        }
+    }
+}
+
+/// Adds a gentle `+tail_beats` ring tail to plucked acoustic/nylon guitar notes without overlapping
+/// an immediate same-pitch re-pluck.
+fn extend_plucked_guitar_tails(notes: &mut [TranscribedNote], tail_beats: f64) {
+    for i in 0..notes.len() {
+        let pitch = notes[i].pitch;
+        let cur_end = notes[i].start_beat + notes[i].duration_beats;
+        let mut limit_end = cur_end + tail_beats;
+        for next in &notes[i + 1..] {
+            if next.start_beat >= limit_end {
+                break;
+            }
+            if next.pitch == pitch {
+                limit_end = limit_end.min((next.start_beat - 0.01).max(cur_end));
+                break;
+            }
+        }
+        let new_dur = (limit_end - notes[i].start_beat).clamp(notes[i].duration_beats, 32.0);
+        notes[i].duration_beats = (new_dur * 1000.0).round() / 1000.0;
+    }
+}
+
+/// Generates clean harmonic re-pedaling (`CC 64`) for Piano, Harp, and Celesta tracks:
+/// holds sustain through chord voicings, lifts and re-depresses on bass/root note changes or
+/// every 4 beats, and lifts cleanly at phrase endings.
+fn generate_smart_sustain_pedal(
+    notes: &[TranscribedNote],
+    beats_per_sec: f64,
+) -> Vec<TranscribedControlEvent> {
+    if notes.is_empty() {
+        return Vec::new();
+    }
+
+    let cluster_window = 0.045 * beats_per_sec;
+    let rest_lift_gap = 0.250 * beats_per_sec;
+    let repedal_lead = (0.015 * beats_per_sec).max(0.005);
+
+    // Group near-simultaneous notes into onset clusters: (beat, min_pitch, max_end_beat)
+    let mut clusters: Vec<(f64, u8, f64)> = Vec::new();
+    for n in notes {
+        let end = n.start_beat + n.duration_beats;
+        if let Some(last) = clusters.last_mut() {
+            if (n.start_beat - last.0).abs() <= cluster_window {
+                last.1 = last.1.min(n.pitch);
+                last.2 = last.2.max(end);
+                continue;
+            }
+        }
+        clusters.push((n.start_beat, n.pitch, end));
+    }
+
+    let mut events: Vec<TranscribedControlEvent> = Vec::new();
+    let round_b = |b: f64| (b.max(0.0) * 1000.0).round() / 1000.0;
+
+    let mut pedal_down = false;
+    let mut held_root: u8 = 0;
+    let mut pedal_down_beat: f64 = 0.0;
+    let mut active_end_beat: f64 = 0.0;
+
+    for &(beat, root_pitch, end_beat) in &clusters {
+        if pedal_down && beat > active_end_beat + rest_lift_gap {
+            // Phrase ended into silence -> lift pedal cleanly
+            events.push(TranscribedControlEvent {
+                beat: round_b(active_end_beat + 0.02),
+                kind: ControlEventKind::Cc {
+                    controller: 64,
+                    value: 0,
+                },
+            });
+            pedal_down = false;
+        }
+
+        if !pedal_down {
+            events.push(TranscribedControlEvent {
+                beat: round_b(beat),
+                kind: ControlEventKind::Cc {
+                    controller: 64,
+                    value: 127,
+                },
+            });
+            pedal_down = true;
+            held_root = root_pitch;
+            pedal_down_beat = beat;
+            active_end_beat = end_beat;
+        } else {
+            let root_changed = root_pitch != held_root && (root_pitch <= 64 || held_root <= 64);
+            let bar_elapsed = (beat - pedal_down_beat) >= 4.0;
+            if root_changed || bar_elapsed {
+                let lift_beat = round_b((beat - repedal_lead).max(pedal_down_beat + 0.005));
+                events.push(TranscribedControlEvent {
+                    beat: lift_beat,
+                    kind: ControlEventKind::Cc {
+                        controller: 64,
+                        value: 0,
+                    },
+                });
+                events.push(TranscribedControlEvent {
+                    beat: round_b(beat),
+                    kind: ControlEventKind::Cc {
+                        controller: 64,
+                        value: 127,
+                    },
+                });
+                held_root = root_pitch;
+                pedal_down_beat = beat;
+            }
+            active_end_beat = active_end_beat.max(end_beat);
+        }
+    }
+
+    if pedal_down {
+        events.push(TranscribedControlEvent {
+            beat: round_b(active_end_beat + 0.02),
+            kind: ControlEventKind::Cc {
+                controller: 64,
+                value: 0,
+            },
+        });
+    }
+
+    events
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrumClass {
+    Kick,
+    Snare,
+    Hat,
+    Tom,
+    Cymbal,
+    Other,
+}
+
+fn classify_drum_pitch(pitch: u8) -> DrumClass {
+    match pitch {
+        35 | 36 => DrumClass::Kick,
+        37..=40 => DrumClass::Snare,
+        42 | 44 | 46 => DrumClass::Hat,
+        41 | 43 | 45 | 47 | 48 | 50 => DrumClass::Tom,
+        49 | 51..=53 | 55 | 57 | 59 => DrumClass::Cymbal,
+        _ => DrumClass::Other,
+    }
+}
+
+/// Fuses neural `ADTOF` drum hits (high-precision Kick/Snare/Tom/Hat/Cymbal backbone)
+/// with `YourMT3+` drum hits (retaining auxiliary percussion & hits outside a 25ms window).
+pub fn merge_drum_tracks(
+    yourmt3_drums: &[TranscribedNote],
+    adtof_drums: &[TranscribedNote],
+    bpm: f32,
+) -> Vec<TranscribedNote> {
+    if adtof_drums.is_empty() {
+        return yourmt3_drums.to_vec();
+    }
+    if yourmt3_drums.is_empty() {
+        return adtof_drums.to_vec();
+    }
+
+    let dedup_beats = 0.045 * ((bpm.clamp(40.0, 240.0) as f64) / 60.0);
+    let mut merged: Vec<TranscribedNote> = adtof_drums.to_vec();
+
+    for hit in yourmt3_drums {
+        let hit_class = classify_drum_pitch(hit.pitch);
+        let duplicate_in_adtof = adtof_drums.iter().any(|a| {
+            classify_drum_pitch(a.pitch) == hit_class
+                && (a.start_beat - hit.start_beat).abs() <= dedup_beats
+        });
+        if !duplicate_in_adtof {
+            merged.push(hit.clone());
+        }
+    }
+
+    merged.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+    merged
+}
+
+/// Fuses neural `ADTOF`, pure-Rust multi-band `drums.wav` hits, and optional `YourMT3+` hits
+/// into one clean groove, ensuring quiet verse drums are never dropped and stray acoustic
+/// toms are cleaned up when electronic/trap kit character is detected.
+pub fn fuse_hybrid_drums(
+    adtof_drums: &[TranscribedNote],
+    rust_hybrid_drums: &[TranscribedNote],
+    yourmt3_drums: &[TranscribedNote],
+    bpm: f32,
+    is_electronic_trap: bool,
+) -> Vec<TranscribedNote> {
+    let bps = (bpm.clamp(40.0, 240.0) as f64) / 60.0;
+    let dedup_beats = 0.065 * bps;
+    // When ADTOF already extracted a strong backbone, only pull Kick/Snare/Clap from the
+    // Rust hybrid detector inside genuine ADTOF gaps (>= 0.75s) to prevent doubling/clutter.
+    let adtof_gap_beats = if adtof_drums.len() >= 40 {
+        0.75 * bps
+    } else {
+        dedup_beats
+    };
+    let mut merged: Vec<TranscribedNote> = adtof_drums.to_vec();
+
+    // Add missing hits from Rust multi-band stem detector (recovers masked verse kicks/claps/hats)
+    let hat_coverage_beats = if adtof_drums.len() >= 40 {
+        0.35 * bps
+    } else {
+        dedup_beats
+    };
+    for hit in rust_hybrid_drums {
+        let hit_class = classify_drum_pitch(hit.pitch);
+        let window = match hit_class {
+            DrumClass::Hat => hat_coverage_beats,
+            _ => adtof_gap_beats,
+        };
+        let covered_by_adtof = adtof_drums.iter().any(|existing| {
+            classify_drum_pitch(existing.pitch) == hit_class
+                && (existing.start_beat - hit.start_beat).abs() <= window
+        });
+        if !covered_by_adtof {
+            let duplicate = merged.iter().any(|existing| {
+                classify_drum_pitch(existing.pitch) == hit_class
+                    && (existing.start_beat - hit.start_beat).abs() <= dedup_beats
+            });
+            if !duplicate {
+                merged.push(hit.clone());
+            }
+        }
+    }
+
+    // Add missing auxiliary hits from YourMT3+
+    for hit in yourmt3_drums {
+        let hit_class = classify_drum_pitch(hit.pitch);
+        if is_electronic_trap && hit_class == DrumClass::Tom && hit.velocity < 78 {
+            continue;
+        }
+        let duplicate = merged.iter().any(|existing| {
+            classify_drum_pitch(existing.pitch) == hit_class
+                && (existing.start_beat - hit.start_beat).abs() <= dedup_beats
+        });
+        if !duplicate {
+            merged.push(hit.clone());
+        }
+    }
+
+    // When electronic/trap is detected, normalize stray low-confidence acoustic toms to Kick/Snare
+    if is_electronic_trap {
+        merged.retain(|hit| {
+            !(classify_drum_pitch(hit.pitch) == DrumClass::Tom && hit.velocity < 62)
+        });
+    }
+
+    // Gentle 16th-note pocket quantization (pull 70% toward nearest 0.25-beat grid within 0.11 beats)
+    for hit in &mut merged {
+        let nearest_16th = (hit.start_beat / 0.25).round() * 0.25;
+        let err = hit.start_beat - nearest_16th;
+        if err.abs() <= 0.11 {
+            hit.start_beat = ((hit.start_beat - err * 0.70).max(0.0) * 1000.0).round() / 1000.0;
+        }
+    }
+
+    let hat_dedup_beats = 0.035 * bps;
+    // Final same-DrumClass deduplication (35 ms for fast hi-hat rolls, 65 ms for Kick/Snare/Clap)
+    merged.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+    let mut final_hits: Vec<TranscribedNote> = Vec::with_capacity(merged.len());
+    for hit in merged {
+        let hit_class = classify_drum_pitch(hit.pitch);
+        let class_window = match hit_class {
+            DrumClass::Hat => hat_dedup_beats,
+            _ => dedup_beats,
+        };
+        let mut replaced = false;
+        for prev in final_hits.iter_mut().rev() {
+            if hit.start_beat - prev.start_beat > dedup_beats {
+                break;
+            }
+            if hit.start_beat - prev.start_beat <= class_window
+                && classify_drum_pitch(prev.pitch) == hit_class
+            {
+                if hit.velocity > prev.velocity {
+                    *prev = hit.clone();
+                }
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            final_hits.push(hit);
+        }
+    }
+    final_hits
+}
+
+/// Automatically binds installed SFZ Studio Pack instruments to imported MIDI tracks,
+/// keeping `.sf2` / Studio Synth fallback intact whenever a pack is not installed.
+pub fn apply_installed_sfz_routing(
+    tracks: &mut [ParsedMidiTrack],
+    installed_sfz_ids: &std::collections::HashSet<String>,
+    is_electronic_trap: bool,
+) {
+    for tr in tracks.iter_mut() {
+        let candidate: Option<&str> = match tr.preset.as_str() {
+            "drums" => {
+                if is_electronic_trap && installed_sfz_ids.contains("studio-drums:trap-808") {
+                    Some("studio-drums:trap-808")
+                } else if installed_sfz_ids.contains("studio-drums:acoustic-kit") {
+                    Some("studio-drums:acoustic-kit")
+                } else if installed_sfz_ids.contains("studio-drums:trap-808") {
+                    Some("studio-drums:trap-808")
+                } else {
+                    None
+                }
+            }
+            "strings" => {
+                let is_spiccato = tr.program == 45
+                    || tr.name.to_ascii_lowercase().contains("spiccato")
+                    || tr.suggested_fx_preset.as_deref() == Some("orchestral-staccato");
+                if is_spiccato && installed_sfz_ids.contains("vsco2-orchestra:strings-spiccato") {
+                    tr.default_volume = tr.default_volume.min(78);
+                    Some("vsco2-orchestra:strings-spiccato")
+                } else if installed_sfz_ids.contains("vsco2-orchestra:strings-sustain") {
+                    tr.default_volume = tr.default_volume.min(80);
+                    tr.default_sidechain_duck = tr.default_sidechain_duck.max(28);
+                    Some("vsco2-orchestra:strings-sustain")
+                } else {
+                    None
+                }
+            }
+            "brass" => {
+                if installed_sfz_ids.contains("vsco2-orchestra:brass-section") {
+                    tr.default_volume = tr.default_volume.min(76);
+                    Some("vsco2-orchestra:brass-section")
+                } else {
+                    None
+                }
+            }
+            "guitar" => {
+                if tr.program == 25
+                    && installed_sfz_ids.contains("meta-guitars-piano:steel-guitar")
+                {
+                    tr.default_volume = tr.default_volume.min(80);
+                    Some("meta-guitars-piano:steel-guitar")
+                } else if installed_sfz_ids.contains("meta-guitars-piano:nylon-guitar") {
+                    tr.default_volume = tr.default_volume.min(80);
+                    Some("meta-guitars-piano:nylon-guitar")
+                } else if installed_sfz_ids.contains("meta-guitars-piano:steel-guitar") {
+                    tr.default_volume = tr.default_volume.min(80);
+                    Some("meta-guitars-piano:steel-guitar")
+                } else {
+                    None
+                }
+            }
+            "piano" => {
+                if installed_sfz_ids.contains("salamander-grand:grand-piano") {
+                    Some("salamander-grand:grand-piano")
+                } else if installed_sfz_ids.contains("meta-guitars-piano:upright-piano") {
+                    Some("meta-guitars-piano:upright-piano")
+                } else {
+                    None
+                }
+            }
+            "synth" => {
+                let lower = tr.name.to_ascii_lowercase();
+                if lower.contains("pad") || lower.contains("choir") || lower.contains("strings") {
+                    tr.default_sidechain_duck = tr.default_sidechain_duck.max(28);
+                }
+                None
+            }
+            _ => None,
+        };
+
+        if let Some(sfz_id) = candidate {
+            tr.sfz_instrument_id = Some(sfz_id.to_string());
+            tr.bank = crate::audio::soundfont::HARP_SFZ_BANK;
+        }
+    }
+}
+
+/// Exports Project Harp MIDI tracks to a Standard MIDI File (Format 1, 480 TPQ).
+pub fn export_midi_file(
+    dest_path: &Path,
+    request: &MidiExportRequest,
+) -> Result<MidiExportResult, String> {
+    let bpm = request.bpm.clamp(40.0, 240.0);
+    let us_per_quarter = (60_000_000.0 / (bpm as f64)).round() as u32;
+
+    let mut smf = Smf::new(Header::new(
+        Format::Parallel,
+        Timing::Metrical(EXPORT_TPQ.into()),
+    ));
+
+    // Track 0: Tempo & time-signature meta track
+    let meta_track: MidlyTrack<'_> = vec![
+        TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::Tempo(us_per_quarter.into())),
+        },
+        TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::TimeSignature(4, 2, 24, 8)),
+        },
+        TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        },
+    ];
+    smf.tracks.push(meta_track);
+
+    let mut next_melodic_ch: u8 = 0;
+    let mut exported_tracks = 0usize;
+    let mut exported_notes = 0usize;
+
+    // Own track name bytes so `TrackEvent<'_>` slices stay valid until `smf.save()`
+    let track_name_bufs: Vec<Vec<u8>> = request
+        .tracks
+        .iter()
+        .map(|t| t.name.as_bytes().to_vec())
+        .collect();
+
+    for (idx, tr) in request.tracks.iter().enumerate() {
+        if tr.notes.is_empty() {
+            continue;
+        }
+        let ch: u8 = if tr.is_drum {
+            9
+        } else {
+            let assigned = next_melodic_ch;
+            next_melodic_ch = (next_melodic_ch + 1) % 16;
+            if next_melodic_ch == 9 {
+                next_melodic_ch = 10;
+            }
+            assigned
+        };
+
+        // Collect (abs_tick, sort_priority, TrackEventKind) so NoteOff precedes NoteOn at same tick
+        let mut events: Vec<(u64, u8, TrackEventKind<'_>)> = Vec::with_capacity(tr.notes.len() * 2 + 3);
+        events.push((
+            0,
+            0,
+            TrackEventKind::Meta(MetaMessage::TrackName(&track_name_bufs[idx])),
+        ));
+        events.push((
+            0,
+            1,
+            TrackEventKind::Midi {
+                channel: ch.into(),
+                message: MidiMessage::ProgramChange {
+                    program: (tr.program & 0x7F).into(),
+                },
+            },
+        ));
+
+        for n in &tr.notes {
+            let start_tick = (n.start_beat.max(0.0) * (EXPORT_TPQ as f64)).round() as u64;
+            let dur_ticks = ((n.duration_beats.max(0.0625)) * (EXPORT_TPQ as f64))
+                .round()
+                .max(1.0) as u64;
+            let end_tick = start_tick.saturating_add(dur_ticks);
+            let pitch = n.pitch.min(127);
+            let vel = n.velocity.clamp(1, 127);
+
+            events.push((
+                start_tick,
+                3,
+                TrackEventKind::Midi {
+                    channel: ch.into(),
+                    message: MidiMessage::NoteOn {
+                        key: pitch.into(),
+                        vel: vel.into(),
+                    },
+                },
+            ));
+            events.push((
+                end_tick,
+                2,
+                TrackEventKind::Midi {
+                    channel: ch.into(),
+                    message: MidiMessage::NoteOff {
+                        key: pitch.into(),
+                        vel: 0.into(),
+                    },
+                },
+            ));
+            exported_notes += 1;
+        }
+
+        events.sort_by_key(|&(tick, prio, _)| (tick, prio));
+
+        let mut midly_track: MidlyTrack<'_> = Vec::with_capacity(events.len() + 1);
+        let mut prev_tick = 0u64;
+        for (tick, _, kind) in events {
+            let delta = tick.saturating_sub(prev_tick).min(u32::MAX as u64) as u32;
+            prev_tick = tick;
+            midly_track.push(TrackEvent {
+                delta: delta.into(),
+                kind,
+            });
+        }
+        midly_track.push(TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+
+        smf.tracks.push(midly_track);
+        exported_tracks += 1;
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+
+    smf.save(dest_path)
+        .map_err(|e| format!("Failed to write MIDI file {}: {e}", dest_path.display()))?;
+
+    let size_bytes = std::fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
+
+    Ok(MidiExportResult {
+        output_path: dest_path.display().to_string(),
+        track_count: exported_tracks,
+        note_count: exported_notes,
+        size_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_test_smf_bytes() -> Vec<u8> {
+        let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(480.into())));
+
+        // Tempo track: 120 BPM (500_000 us/quarter)
+        smf.tracks.push(vec![
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::Tempo(500_000.into())),
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+
+        // Track 1: Strings (GM #48) with 10 low cello/bass notes (MIDI 36) + 10 upper string notes (MIDI 64)
+        // Plus 1 tiny 10ms glitch note that should be pruned.
+        let mut strings_tr = vec![TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Midi {
+                channel: 0.into(),
+                message: MidiMessage::ProgramChange { program: 48.into() },
+            },
+        }];
+        for i in 0..10u32 {
+            // NoteOn bass (36) + upper (64) simultaneously every beat
+            let delta = if i == 0 { 0 } else { 240 };
+            strings_tr.push(TrackEvent {
+                delta: delta.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::NoteOn {
+                        key: 36.into(),
+                        vel: 95.into(),
+                    },
+                },
+            });
+            strings_tr.push(TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::NoteOn {
+                        key: 64.into(),
+                        vel: 100.into(),
+                    },
+                },
+            });
+            // NoteOff after half beat (240 ticks = 250 ms at 120 BPM)
+            strings_tr.push(TrackEvent {
+                delta: 240.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::NoteOff {
+                        key: 36.into(),
+                        vel: 0.into(),
+                    },
+                },
+            });
+            strings_tr.push(TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::NoteOff {
+                        key: 64.into(),
+                        vel: 0.into(),
+                    },
+                },
+            });
+        }
+        // Tiny 5-tick (~5ms) glitch note -> must be dropped
+        strings_tr.push(TrackEvent {
+            delta: 10.into(),
+            kind: TrackEventKind::Midi {
+                channel: 0.into(),
+                message: MidiMessage::NoteOn {
+                    key: 72.into(),
+                    vel: 80.into(),
+                },
+            },
+        });
+        strings_tr.push(TrackEvent {
+            delta: 5.into(),
+            kind: TrackEventKind::Midi {
+                channel: 0.into(),
+                message: MidiMessage::NoteOff {
+                    key: 72.into(),
+                    vel: 0.into(),
+                },
+            },
+        });
+        strings_tr.push(TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+        smf.tracks.push(strings_tr);
+
+        // Track 2: Sparse ghost Organ track (only 2 notes -> pruned when min_track_notes = 8)
+        let ghost_tr = vec![
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 1.into(),
+                    message: MidiMessage::ProgramChange { program: 16.into() },
+                },
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 1.into(),
+                    message: MidiMessage::NoteOn {
+                        key: 60.into(),
+                        vel: 80.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 240.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 1.into(),
+                    message: MidiMessage::NoteOff {
+                        key: 60.into(),
+                        vel: 0.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 240.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 1.into(),
+                    message: MidiMessage::NoteOn {
+                        key: 62.into(),
+                        vel: 80.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 240.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 1.into(),
+                    message: MidiMessage::NoteOff {
+                        key: 62.into(),
+                        vel: 0.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ];
+        smf.tracks.push(ghost_tr);
+
+        let mut buf = Vec::new();
+        smf.write_std(&mut buf).expect("write test SMF");
+        buf
+    }
+
+    #[test]
+    fn parses_prunes_ghosts_drops_micro_glitches_and_splits_bass() {
+        let bytes = build_test_smf_bytes();
+        let opts = MidiPostProcessOptions::for_ai_transcription(120.0, 0.0, true);
+        let parsed = parse_midi_bytes(&bytes, "Test Song", &opts).expect("parse should succeed");
+
+        assert_eq!(parsed.pruned_tracks, 1, "ghost organ track should be pruned");
+        assert_eq!(parsed.tracks.len(), 2, "expected Strings + split Bass track");
+
+        let bass = parsed
+            .tracks
+            .iter()
+            .find(|t| t.preset == "bass")
+            .expect("expected split Bass track");
+        let strings = parsed
+            .tracks
+            .iter()
+            .find(|t| t.preset == "strings")
+            .expect("expected Strings track");
+
+        assert_eq!(bass.notes.len(), 10);
+        assert!(bass.notes.iter().all(|n| n.pitch == 36));
+        assert_eq!(strings.notes.len(), 10, "micro-glitch note should be dropped");
+        assert!(strings.notes.iter().all(|n| n.pitch == 64));
+    }
+
+    #[test]
+    fn merge_drum_tracks_deduplicates_same_class_and_keeps_auxiliary_percussion() {
+        let adtof = vec![
+            TranscribedNote {
+                pitch: 36,
+                start_beat: 0.0,
+                duration_beats: 0.25,
+                velocity: 110,
+                label: "Kick".into(),
+            },
+            TranscribedNote {
+                pitch: 38,
+                start_beat: 1.0,
+                duration_beats: 0.25,
+                velocity: 105,
+                label: "Snare".into(),
+            },
+        ];
+        let yourmt3 = vec![
+            // Near-duplicate Kick (within 10ms at 120 BPM = 0.02 beats) -> deduplicated
+            TranscribedNote {
+                pitch: 35,
+                start_beat: 0.02,
+                duration_beats: 0.25,
+                velocity: 90,
+                label: "Kick 2".into(),
+            },
+            // Distinct Shaker at beat 0.5 -> preserved!
+            TranscribedNote {
+                pitch: 70,
+                start_beat: 0.5,
+                duration_beats: 0.25,
+                velocity: 80,
+                label: "Shaker".into(),
+            },
+        ];
+
+        let merged = merge_drum_tracks(&yourmt3, &adtof, 120.0);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].pitch, 36);
+        assert_eq!(merged[1].pitch, 70);
+        assert_eq!(merged[2].pitch, 38);
+    }
+
+    #[test]
+    fn export_and_reimport_midi_round_trips_cleanly() {
+        let tmp = std::env::temp_dir().join("harp_midi_roundtrip_test.mid");
+        let req = MidiExportRequest {
+            bpm: 128.0,
+            tracks: vec![
+                MidiExportTrack {
+                    name: "Drums".into(),
+                    is_drum: true,
+                    program: 0,
+                    notes: vec![
+                        MidiExportNote {
+                            pitch: 36,
+                            start_beat: 0.0,
+                            duration_beats: 0.25,
+                            velocity: 112,
+                        },
+                        MidiExportNote {
+                            pitch: 38,
+                            start_beat: 1.0,
+                            duration_beats: 0.25,
+                            velocity: 104,
+                        },
+                    ],
+                },
+                MidiExportTrack {
+                    name: "Nylon Guitar".into(),
+                    is_drum: false,
+                    program: 24,
+                    notes: vec![MidiExportNote {
+                        pitch: 64,
+                        start_beat: 0.5,
+                        duration_beats: 1.0,
+                        velocity: 96,
+                    }],
+                },
+            ],
+        };
+
+        let res = export_midi_file(&tmp, &req).expect("export should succeed");
+        assert_eq!(res.track_count, 2);
+        assert_eq!(res.note_count, 3);
+        assert!(res.size_bytes > 40);
+
+        let reimported = parse_midi_file(
+            &tmp,
+            &MidiPostProcessOptions {
+                min_track_notes: 1,
+                ..MidiPostProcessOptions::default()
+            },
+        )
+        .expect("reimport should succeed");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!((reimported.detected_bpm - 128.0).abs() < 0.2);
+        assert_eq!(reimported.tracks.len(), 2);
+        assert_eq!(reimported.total_notes, 3);
+    }
+
+    #[test]
+    fn first_downbeat_shifts_notes_so_bar_1_starts_at_beat_zero() {
+        let bytes = build_test_smf_bytes();
+        // Original test SMF has beats at 0.0, 1.0, 2.0 ... (0.0s, 0.5s, 1.0s ... at 120 BPM).
+        // Shifting by first_downbeat_sec = 0.5s aligns original beat 1.0 onto beat 0.0.
+        let opts = MidiPostProcessOptions::for_ai_transcription(120.0, 0.5, false);
+        let parsed = parse_midi_bytes(&bytes, "Shifted", &opts).expect("parse should succeed");
+
+        let strings = parsed
+            .tracks
+            .iter()
+            .find(|t| t.preset == "strings")
+            .expect("expected strings track");
+        // Original beat 0.0 (ends at 0.25s < 0.5s) is dropped; remaining 9 pairs -> 18 notes starting at beat 0.0
+        assert_eq!(strings.notes.len(), 18);
+        assert!((strings.notes[0].start_beat - 0.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn direct_midi_preserves_native_cc_and_staccato_rolls() {
+        use crate::audio::sequencer::ControlEventKind;
+
+        let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(480.into())));
+        smf.tracks.push(vec![
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::Tempo(500_000.into())), // 120 BPM (1 beat = 500ms = 480 ticks)
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+
+        // Track 1: Strings (48) with native CC 64, CC 11, PitchBend, and 2 staccato C4 notes 80ms apart
+        // 80ms at 120 BPM = 0.16 beats = ~77 ticks
+        let strings_tr = vec![
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::ProgramChange { program: 48.into() },
+                },
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::Controller {
+                        controller: 64.into(),
+                        value: 127.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::Controller {
+                        controller: 11.into(),
+                        value: 82.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::PitchBend {
+                        bend: midly::PitchBend(midly::num::u14::new(9000)),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::NoteOn {
+                        key: 60.into(),
+                        vel: 100.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 120.into(), // 125ms
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::NoteOff {
+                        key: 60.into(),
+                        vel: 0.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 77.into(), // 80ms gap (must NOT be stitched on direct .mid import!)
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::NoteOn {
+                        key: 60.into(),
+                        vel: 100.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 120.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::NoteOff {
+                        key: 60.into(),
+                        vel: 0.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ];
+        smf.tracks.push(strings_tr);
+
+        // Track 2: Drums (ch 9) with two rapid 32nd-note snare hits 30ms apart (~29 ticks at 120 BPM)
+        let drums_tr = vec![
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 9.into(),
+                    message: MidiMessage::NoteOn {
+                        key: 38.into(),
+                        vel: 100.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 10.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 9.into(),
+                    message: MidiMessage::NoteOff {
+                        key: 38.into(),
+                        vel: 0.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 19.into(), // total 29 ticks = ~30ms after first hit (outside 25ms default dedup)
+                kind: TrackEventKind::Midi {
+                    channel: 9.into(),
+                    message: MidiMessage::NoteOn {
+                        key: 38.into(),
+                        vel: 95.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 10.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 9.into(),
+                    message: MidiMessage::NoteOff {
+                        key: 38.into(),
+                        vel: 0.into(),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ];
+        smf.tracks.push(drums_tr);
+
+        let mut buf = Vec::new();
+        smf.write_std(&mut buf).unwrap();
+
+        let opts = MidiPostProcessOptions {
+            min_track_notes: 1,
+            ..MidiPostProcessOptions::default()
+        };
+        let parsed = parse_midi_bytes(&buf, "Authored", &opts).unwrap();
+
+        let strings = parsed.tracks.iter().find(|t| t.preset == "strings").unwrap();
+        assert_eq!(strings.notes.len(), 2, "staccato string notes must NOT be stitched");
+        assert!(strings.control_events.iter().any(|c| c.kind == ControlEventKind::Cc { controller: 64, value: 127 }));
+        assert!(strings.control_events.iter().any(|c| c.kind == ControlEventKind::Cc { controller: 11, value: 82 }));
+        assert!(strings.control_events.iter().any(|c| c.kind == ControlEventKind::PitchBend { value: 9000 }));
+
+        let drums = parsed.tracks.iter().find(|t| t.is_drum).unwrap();
+        assert_eq!(drums.notes.len(), 2, "30ms 32nd-note drum roll must remain intact");
+    }
+
+    #[test]
+    fn ai_enhance_stitches_sustained_notes_repairs_harsh_gm_and_prunes_silent_intro_drums() {
+        use crate::audio::dynamics::AudioDynamicsEnvelope;
+        use crate::audio::sequencer::ControlEventKind;
+
+        let sr = 48_000u32;
+        let mut samples = vec![0.0f32; sr as usize * 4];
+        // 0..1.5s: silent intro; 1.5..4.0s: loud musical body (440 Hz)
+        for (i, s) in samples.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            if t >= 1.5 {
+                *s = (std::f32::consts::TAU * 440.0 * t).sin() * 0.65;
+            }
+        }
+        let env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+        let bpm = 120.0f32; // 1 beat = 0.5s
+
+        let raw_tracks = vec![
+            ParsedMidiTrack {
+                name: "Drum Kit".into(),
+                preset: "drums".into(),
+                is_drum: true,
+                bank: 128,
+                program: 0,
+                suggested_fx_preset: Some("cinematic-drums".into()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: vec![
+                    // Stray hit at 0.2s (beat 0.4) during silent intro -> must be pruned
+                    TranscribedNote { pitch: 36, start_beat: 0.4, duration_beats: 0.25, velocity: 100, label: "Kick".into() },
+                    // Two hits at 2.0s (beat 4.0) and 2.03s (beat 4.06, 30ms apart) -> dedup to 1 hit
+                    TranscribedNote { pitch: 36, start_beat: 4.0, duration_beats: 0.25, velocity: 100, label: "Kick".into() },
+                    TranscribedNote { pitch: 36, start_beat: 4.06, duration_beats: 0.25, velocity: 95, label: "Kick".into() },
+                ],
+                control_events: vec![],
+                default_volume: 80,
+                default_pan: 0,
+            },
+            ParsedMidiTrack {
+                name: "String Ensemble".into(),
+                preset: "strings".into(),
+                is_drum: false,
+                bank: 0,
+                program: 48,
+                suggested_fx_preset: Some("cinematic-strings".into()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: vec![
+                    // Two C4 notes separated by 90ms (0.18 beats) -> must stitch into 1 held note!
+                    TranscribedNote { pitch: 60, start_beat: 4.0, duration_beats: 0.5, velocity: 100, label: "C4".into() },
+                    TranscribedNote { pitch: 60, start_beat: 4.68, duration_beats: 0.5, velocity: 100, label: "C4".into() },
+                ],
+                control_events: vec![],
+                default_volume: 80,
+                default_pan: 0,
+            },
+            ParsedMidiTrack {
+                name: "Woodwinds".into(),
+                preset: "brass".into(),
+                is_drum: false,
+                bank: 0,
+                program: 68, // Harsh Oboe -> remaps to String Ensemble (48) and merges into existing 48 track!
+                suggested_fx_preset: Some("cinematic-strings".into()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: vec![
+                    TranscribedNote { pitch: 67, start_beat: 5.0, duration_beats: 1.0, velocity: 100, label: "G4".into() },
+                ],
+                control_events: vec![],
+                default_volume: 80,
+                default_pan: 0,
+            },
+            ParsedMidiTrack {
+                name: "Grand Piano".into(),
+                preset: "piano".into(),
+                is_drum: false,
+                bank: 0,
+                program: 0,
+                suggested_fx_preset: None,
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: vec![
+                    TranscribedNote { pitch: 48, start_beat: 4.0, duration_beats: 1.0, velocity: 100, label: "C3".into() },
+                    TranscribedNote { pitch: 64, start_beat: 4.0, duration_beats: 1.0, velocity: 100, label: "E4".into() },
+                    TranscribedNote { pitch: 53, start_beat: 6.0, duration_beats: 1.0, velocity: 100, label: "F3".into() },
+                ],
+                control_events: vec![],
+                default_volume: 80,
+                default_pan: 0,
+            },
+            ParsedMidiTrack {
+                name: "Synth Lead".into(),
+                preset: "synth".into(),
+                is_drum: false,
+                bank: 0,
+                program: 80,
+                suggested_fx_preset: None,
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: vec![
+                    TranscribedNote { pitch: 72, start_beat: 4.0, duration_beats: 2.0, velocity: 100, label: "C5".into() },
+                ],
+                control_events: vec![],
+                default_volume: 80,
+                default_pan: 0,
+            },
+        ];
+
+        let enhanced = enhance_ai_midi_tracks(raw_tracks, &env, bpm, 0.0);
+
+        let drums = enhanced.iter().find(|t| t.is_drum).unwrap();
+        assert_eq!(drums.notes.len(), 1, "silent intro hit pruned & 30ms double-trigger deduped");
+        assert!((drums.notes[0].start_beat - 4.0).abs() < 1e-3);
+
+        // Oboe (68) remapped to String Ensemble (48) and merged into existing String Ensemble track
+        assert!(!enhanced.iter().any(|t| !t.is_drum && t.program == 68));
+        let strings_tracks: Vec<_> = enhanced.iter().filter(|t| !t.is_drum && t.program == 48).collect();
+        assert_eq!(strings_tracks.len(), 1, "merged duplicate program 48 tracks into 1");
+        let strings = strings_tracks[0];
+        let c4_notes: Vec<_> = strings.notes.iter().filter(|n| n.pitch == 60).collect();
+        assert_eq!(c4_notes.len(), 1, "90ms-separated C4 string notes should stitch into 1 held note");
+        assert!(c4_notes[0].duration_beats > 1.1, "stitched note should cover full combined span");
+        assert!(strings.notes.iter().any(|n| n.pitch == 67), "merged Oboe G4 note should be present");
+        assert!(
+            strings.control_events.iter().any(|c| matches!(c.kind, ControlEventKind::Cc { controller: 11, .. })),
+            "strings should receive CC 11 expression curve"
+        );
+
+        let piano = enhanced.iter().find(|t| t.preset == "piano").unwrap();
+        assert_eq!(piano.suggested_fx_preset.as_deref(), Some("warm-piano-hall"));
+        let cc64_events: Vec<_> = piano
+            .control_events
+            .iter()
+            .filter(|c| matches!(c.kind, ControlEventKind::Cc { controller: 64, .. }))
+            .collect();
+        assert!(
+            cc64_events.iter().any(|c| c.kind == ControlEventKind::Cc { controller: 64, value: 127 })
+                && cc64_events.iter().any(|c| c.kind == ControlEventKind::Cc { controller: 64, value: 0 }),
+            "piano should receive smart CC 64 sustain + re-pedal lifts"
+        );
+
+        let synth = enhanced.iter().find(|t| t.preset == "synth").unwrap();
+        assert_eq!(synth.suggested_fx_preset.as_deref(), Some("lush-synth-space"));
+    }
+
+    #[test]
+    fn ai_enhance_does_not_stitch_or_cc11_bloom_plucked_harp_and_pizzicato() {
+        use crate::audio::dynamics::AudioDynamicsEnvelope;
+        use crate::audio::sequencer::ControlEventKind;
+
+        let sr = 48_000u32;
+        let samples: Vec<f32> = (0..sr as usize * 3)
+            .map(|i| (std::f32::consts::TAU * 440.0 * (i as f32 / sr as f32)).sin() * 0.5)
+            .collect();
+        let env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+
+        let raw_tracks = vec![
+            ParsedMidiTrack {
+                name: "Orchestral Harp".into(),
+                preset: "strings".into(),
+                is_drum: false,
+                bank: 0,
+                program: 46, // Harp (plucked)
+                suggested_fx_preset: Some("nylon-oud-pluck".into()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: vec![
+                    TranscribedNote { pitch: 60, start_beat: 0.0, duration_beats: 0.25, velocity: 100, label: "C4".into() },
+                    TranscribedNote { pitch: 60, start_beat: 0.40, duration_beats: 0.25, velocity: 100, label: "C4".into() },
+                ],
+                control_events: vec![],
+                default_volume: 80,
+                default_pan: 0,
+            },
+            ParsedMidiTrack {
+                name: "Pizzicato Strings".into(),
+                preset: "strings".into(),
+                is_drum: false,
+                bank: 0,
+                program: 45, // Pizzicato (plucked)
+                suggested_fx_preset: Some("nylon-oud-pluck".into()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: vec![
+                    TranscribedNote { pitch: 64, start_beat: 0.0, duration_beats: 0.25, velocity: 100, label: "E4".into() },
+                    TranscribedNote { pitch: 64, start_beat: 0.40, duration_beats: 0.25, velocity: 100, label: "E4".into() },
+                ],
+                control_events: vec![],
+                default_volume: 80,
+                default_pan: 0,
+            },
+        ];
+
+        let enhanced = enhance_ai_midi_tracks(raw_tracks, &env, 120.0, 0.0);
+        let harp = enhanced.iter().find(|t| t.program == 46).unwrap();
+        let pizz = enhanced.iter().find(|t| t.program == 45).unwrap();
+
+        assert_eq!(harp.notes.len(), 2, "Harp repeated plucks must NOT be stitched");
+        assert_eq!(pizz.notes.len(), 2, "Pizzicato repeated plucks must NOT be stitched");
+        assert!(
+            !harp.control_events.iter().any(|c| matches!(c.kind, ControlEventKind::Cc { controller: 11, .. })),
+            "Harp must not get bowed-string CC 11 attack bloom"
+        );
+        assert!(
+            !pizz.control_events.iter().any(|c| matches!(c.kind, ControlEventKind::Cc { controller: 11, .. })),
+            "Pizzicato must not get bowed-string CC 11 attack bloom"
+        );
+    }
+
+    #[test]
+    fn ai_enhance_remaps_saxophone_preserves_studio_808_bank_and_humanizes_guitar() {
+        use crate::audio::dynamics::AudioDynamicsEnvelope;
+
+        let sr = 48_000u32;
+        let samples: Vec<f32> = (0..sr as usize * 4)
+            .map(|i| (std::f32::consts::TAU * 220.0 * (i as f32 / sr as f32)).sin() * 0.5)
+            .collect();
+        let env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+
+        let guitar_notes: Vec<TranscribedNote> = (0..16)
+            .map(|i| TranscribedNote {
+                pitch: 64 + (i % 4) as u8,
+                start_beat: i as f64 * 0.25,
+                duration_beats: 0.2,
+                velocity: 92,
+                label: "E4".into(),
+            })
+            .collect();
+
+        let raw_tracks = vec![
+            ParsedMidiTrack {
+                name: "Trap / 808 Drums".into(),
+                preset: "drums".into(),
+                is_drum: true,
+                bank: HARP_STUDIO_SYNTH_BANK,
+                program: 25,
+                suggested_fx_preset: Some("trap-808-drums".into()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: vec![TranscribedNote {
+                    pitch: 36,
+                    start_beat: 0.0,
+                    duration_beats: 0.25,
+                    velocity: 110,
+                    label: "Kick".into(),
+                }],
+                control_events: vec![],
+                default_volume: 86,
+                default_pan: 0,
+            },
+            ParsedMidiTrack {
+                name: "Saxophone".into(),
+                preset: "brass".into(),
+                is_drum: false,
+                bank: 0,
+                program: 66, // Tenor Sax
+                suggested_fx_preset: None,
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: vec![TranscribedNote {
+                    pitch: 72, // High lead line -> String Ensemble 48
+                    start_beat: 0.0,
+                    duration_beats: 1.0,
+                    velocity: 95,
+                    label: "C5".into(),
+                }],
+                control_events: vec![],
+                default_volume: 80,
+                default_pan: 0,
+            },
+            ParsedMidiTrack {
+                name: "Nylon Guitar".into(),
+                preset: "guitar".into(),
+                is_drum: false,
+                bank: 0,
+                program: 24,
+                suggested_fx_preset: Some("nylon-oud-pluck".into()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: guitar_notes,
+                control_events: vec![],
+                default_volume: 78,
+                default_pan: -12,
+            },
+        ];
+
+        let enhanced = enhance_ai_midi_tracks(raw_tracks, &env, 120.0, 0.0);
+        let drums = enhanced.iter().find(|t| t.is_drum).unwrap();
+        assert_eq!(drums.bank, HARP_STUDIO_SYNTH_BANK, "Studio 808 bank 129 must be preserved");
+        assert!(
+            !enhanced.iter().any(|t| !t.is_drum && matches!(t.program, 64..=67)),
+            "Saxophone hallucination should be remapped in orchestral/drum mixes"
+        );
+        let guitar = enhanced.iter().find(|t| t.program == 24).unwrap();
+        let vel_set: std::collections::HashSet<u8> = guitar.notes.iter().map(|n| n.velocity).collect();
+        assert!(vel_set.len() >= 3, "expected humanized velocity variation on rapid guitar arpeggio");
+    }
+
+    #[test]
+    fn fuse_hybrid_drums_recovers_missing_hits_and_cleans_trap_toms() {
+        let adtof = vec![TranscribedNote {
+            pitch: 36,
+            start_beat: 4.0,
+            duration_beats: 0.25,
+            velocity: 112,
+            label: "Kick".into(),
+        }];
+        let rust_hybrid = vec![
+            TranscribedNote {
+                pitch: 36,
+                start_beat: 0.0,
+                duration_beats: 0.25,
+                velocity: 100,
+                label: "Kick".into(),
+            },
+            TranscribedNote {
+                pitch: 39,
+                start_beat: 1.0,
+                duration_beats: 0.25,
+                velocity: 95,
+                label: "Clap".into(),
+            },
+        ];
+        let yourmt3 = vec![TranscribedNote {
+            pitch: 45,
+            start_beat: 2.0,
+            duration_beats: 0.25,
+            velocity: 50,
+            label: "Low Tom".into(),
+        }];
+
+        let fused = fuse_hybrid_drums(&adtof, &rust_hybrid, &yourmt3, 120.0, true);
+        assert_eq!(fused.len(), 3, "expected ADTOF + Rust missing hits without low-vel trap tom");
+        assert!(fused.iter().any(|n| n.pitch == 36 && n.start_beat == 0.0));
+        assert!(fused.iter().any(|n| n.pitch == 39 && n.start_beat == 1.0));
+        assert!(!fused.iter().any(|n| n.pitch == 45));
+    }
+
+    #[test]
+    fn dense_strings_split_into_spiccato_and_sustain_and_route_to_installed_sfz() {
+        let mut strings_notes = Vec::new();
+        for i in 0..16 {
+            strings_notes.push(TranscribedNote {
+                pitch: 64 + (i % 4),
+                start_beat: i as f64 * 0.25,
+                duration_beats: 0.20,
+                velocity: 92,
+                label: "E4".into(),
+            });
+        }
+        for i in 0..4 {
+            strings_notes.push(TranscribedNote {
+                pitch: 52,
+                start_beat: 4.0 + i as f64 * 2.0,
+                duration_beats: 1.8,
+                velocity: 84,
+                label: "E3".into(),
+            });
+        }
+        let tracks = vec![
+            ParsedMidiTrack {
+                name: "Strings".into(),
+                preset: "strings".into(),
+                is_drum: false,
+                bank: 0,
+                program: 48,
+                suggested_fx_preset: Some("cinematic-strings".into()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: strings_notes,
+                control_events: vec![],
+                default_volume: 85,
+                default_pan: 0,
+            },
+            ParsedMidiTrack {
+                name: "Brass".into(),
+                preset: "brass".into(),
+                is_drum: false,
+                bank: 0,
+                program: 61,
+                suggested_fx_preset: None,
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: vec![
+                    TranscribedNote {
+                        pitch: 86,
+                        start_beat: 1.0,
+                        duration_beats: 0.15,
+                        velocity: 60,
+                        label: "D6".into(),
+                    },
+                    TranscribedNote {
+                        pitch: 55,
+                        start_beat: 2.0,
+                        duration_beats: 1.0,
+                        velocity: 95,
+                        label: "G3".into(),
+                    },
+                ],
+                control_events: vec![],
+                default_volume: 80,
+                default_pan: 0,
+            },
+        ];
+
+        let mut tracks = enhance_ai_midi_tracks_with_key(
+            tracks,
+            &crate::audio::dynamics::AudioDynamicsEnvelope::from_samples(&[], 48_000),
+            120.0,
+            0.0,
+            Some("C# Minor"),
+        );
+        let installed: std::collections::HashSet<String> = [
+            "vsco2-orchestra:strings-spiccato",
+            "vsco2-orchestra:strings-sustain",
+            "vsco2-orchestra:brass-section",
+            "meta-guitars-piano:nylon-guitar",
+            "studio-drums:trap-808",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        apply_installed_sfz_routing(&mut tracks, &installed, true);
+
+        assert!(tracks.iter().any(|t| {
+            t.sfz_instrument_id.as_deref() == Some("vsco2-orchestra:strings-spiccato")
+                && t.bank == crate::audio::soundfont::HARP_SFZ_BANK
+        }));
+        assert!(tracks.iter().any(|t| {
+            t.sfz_instrument_id.as_deref() == Some("vsco2-orchestra:strings-sustain")
+                && t.default_sidechain_duck >= 20
+        }));
+        assert!(!tracks.iter().any(|t| t.program == 40));
+        let brass = tracks.iter().find(|t| t.preset == "brass").unwrap();
+        assert_eq!(brass.notes.len(), 1);
+        assert_eq!(brass.notes[0].pitch, 55);
+    }
+}

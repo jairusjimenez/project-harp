@@ -1,0 +1,640 @@
+//! End-to-end pure-MIDI Full MIDI (AI Studio) benchmark & offline renderer.
+//!
+//! Usage:
+//!   cargo run --release --example midi_studio_bench -- <stems_dir> <mix_wav> <sf2_path> <out_dir>
+//!
+//! Reads Demucs-isolated WAV stems (`drums.wav`, `bass.wav`), optional pre-transcribed
+//! stem MIDIs (`adtof_isolated_drums.mid`, `yourmt3_guitar.mid`, `yourmt3_piano.mid`,
+//! `yourmt3_other.mid`, `yourmt3_vocals.mid`), runs Project Harp's exact Rust hybrid drum,
+//! 808 sub-bass, enhancement, FDN reverb, Studio 808 synth, and Master Bus mastering
+//! pipeline with `MuseScore_General.sf2`, and writes:
+//!   - `<out_dir>/rendered_pure_midi.wav`
+//!   - `<out_dir>/tracks_summary.json`
+
+use project_harp_lib::audio::analysis::{analyze_audio_file, TranscribedNote};
+use project_harp_lib::audio::clips::load_wav_mono;
+use project_harp_lib::audio::dynamics::AudioDynamicsEnvelope;
+use project_harp_lib::audio::export::{
+    render_mixdown_to_wav_with_sfz, MixdownRequest, MixdownTrack,
+};
+use project_harp_lib::audio::fx::{FxEffectType, FxParams, FxSlot};
+use project_harp_lib::audio::sequencer::{ScheduledControlEvent, ScheduledNote};
+use project_harp_lib::audio::sfz::SfzRegistry;
+use project_harp_lib::audio::stem_midi::{
+    detect_drum_active_window, transcribe_bass_stem_808, transcribe_drum_stem_hybrid,
+};
+use project_harp_lib::audio::studio_synth::{
+    HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, STUDIO_TRAP_DRUMS_PROGRAM,
+};
+use project_harp_lib::midi_import::{
+    apply_installed_sfz_routing, enhance_ai_midi_tracks_with_key, fuse_hybrid_drums,
+    parse_midi_file, MidiPostProcessOptions, ParsedMidiTrack,
+};
+use project_harp_lib::sfz_packs::{
+    install_sfz_pack_to_dir, list_installed_sfz_instrument_ids, list_sfz_packs_in_dir,
+    resolve_sfz_instrument, SfzPackQuality, SfzPackStatus,
+};
+use rustysynth::SoundFont;
+use serde::Serialize;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::AtomicBool, Arc};
+
+#[derive(Serialize)]
+struct TrackSummary {
+    name: String,
+    preset: String,
+    is_drum: bool,
+    bank: u16,
+    program: u8,
+    fx_preset: Option<String>,
+    volume: u8,
+    pan: i8,
+    note_count: usize,
+    control_event_count: usize,
+    verse_1_notes: usize,
+    drop_1_notes: usize,
+}
+
+#[derive(Serialize)]
+struct BenchSummary {
+    bpm: f32,
+    key: Option<String>,
+    first_downbeat_sec: f64,
+    rendered_duration_secs: f64,
+    is_electronic_trap_drums: bool,
+    is_808_sub_bass: bool,
+    total_notes: usize,
+    pitch_bend_events: usize,
+    drum_hits_0_15s: usize,
+    drum_hits_16_33s: usize,
+    drum_hits_34_47s: usize,
+    drum_hits_48_78s: usize,
+    intro_melodic_notes_0_15s: usize,
+    outro_melodic_notes_last_20s: usize,
+    saxophone_tracks: usize,
+    tracks: Vec<TrackSummary>,
+}
+
+fn slot(id: &str, effect: FxEffectType, mix: u8, p1: u8, p2: u8, p3: u8) -> FxSlot {
+    FxSlot {
+        id: id.to_string(),
+        effect,
+        enabled: true,
+        mix,
+        param1: p1,
+        param2: p2,
+        param3: p3,
+    }
+}
+
+fn fx_from_preset_id(preset_id: Option<&str>) -> FxParams {
+    let slots = match preset_id {
+        Some("trap-808-drums") => vec![
+            slot("s1", FxEffectType::Saturator, 70, 32, 48, 54),
+            slot("s2", FxEffectType::Compressor, 100, 58, 50, 50),
+            slot("s3", FxEffectType::Reverb, 12, 28, 46, 50),
+        ],
+        Some("cinematic-drums") => vec![
+            slot("s1", FxEffectType::Saturator, 85, 40, 54, 56),
+            slot("s2", FxEffectType::Compressor, 100, 64, 50, 50),
+            slot("s3", FxEffectType::Reverb, 22, 46, 50, 50),
+        ],
+        Some("sub-bass-glue") => vec![
+            slot("s1", FxEffectType::Saturator, 100, 44, 62, 36),
+            slot("s2", FxEffectType::Filter, 100, 44, 18, 15),
+            slot("s3", FxEffectType::Compressor, 100, 58, 50, 50),
+        ],
+        Some("nylon-oud-pluck") => vec![
+            slot("s1", FxEffectType::Eq3, 100, 44, 54, 60),
+            slot("s2", FxEffectType::PingPongDelay, 8, 38, 24, 50),
+            slot("s3", FxEffectType::Reverb, 20, 40, 62, 50),
+        ],
+        Some("orchestral-staccato") => vec![
+            slot("s1", FxEffectType::Eq3, 100, 48, 58, 60),
+            slot("s2", FxEffectType::Compressor, 100, 42, 50, 50),
+            slot("s3", FxEffectType::Reverb, 38, 68, 56, 50),
+            slot("s4", FxEffectType::StereoWidener, 100, 74, 50, 50),
+        ],
+        Some("cinematic-strings") => vec![
+            slot("s1", FxEffectType::Chorus, 28, 42, 24, 50),
+            slot("s2", FxEffectType::Reverb, 44, 74, 58, 50),
+            slot("s3", FxEffectType::StereoWidener, 100, 72, 50, 50),
+        ],
+        Some("epic-brass") => vec![
+            slot("s1", FxEffectType::Saturator, 80, 35, 32, 58),
+            slot("s2", FxEffectType::Compressor, 100, 50, 50, 50),
+            slot("s3", FxEffectType::Reverb, 36, 68, 52, 50),
+        ],
+        Some("warm-piano-hall") => vec![
+            slot("s1", FxEffectType::Eq3, 100, 54, 50, 46),
+            slot("s2", FxEffectType::Reverb, 32, 48, 38, 50),
+        ],
+        Some("lush-synth-space") => vec![
+            slot("s1", FxEffectType::Filter, 100, 78, 12, 15),
+            slot("s2", FxEffectType::Chorus, 30, 45, 28, 50),
+            slot("s3", FxEffectType::Reverb, 36, 58, 44, 50),
+        ],
+        _ => Vec::new(),
+    };
+    FxParams {
+        bypassed: false,
+        slots: Some(slots),
+        ..FxParams::default()
+    }
+}
+
+fn load_sf2(path: &Path) -> Arc<SoundFont> {
+    let mut f = File::open(path).expect("failed to open SoundFont");
+    Arc::new(SoundFont::new(&mut f).expect("invalid SoundFont"))
+}
+
+fn print_audio_gates(wav_path: &Path, drum_hits_0_15s: usize) {
+    let mut reader = hound::WavReader::open(wav_path).expect("open rendered wav");
+    let sr = reader.spec().sample_rate as f64;
+    let ch = reader.spec().channels.max(1) as usize;
+    let samples: Vec<f32> = reader
+        .samples::<i16>()
+        .map(|s| s.unwrap_or(0) as f32 / i16::MAX as f32)
+        .collect();
+    let mut nans = 0usize;
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    let mut mono = Vec::with_capacity(samples.len() / ch);
+    for frame in samples.chunks_exact(ch) {
+        let mut m = 0.0f32;
+        for &s in frame {
+            if !s.is_finite() {
+                nans += 1;
+            } else {
+                peak = peak.max(s.abs());
+                sum_sq += (s as f64) * (s as f64);
+                m += s;
+            }
+        }
+        mono.push(m / ch as f32);
+    }
+    let rms = (sum_sq / samples.len().max(1) as f64).sqrt();
+    let rms_db = 20.0 * rms.max(1e-9).log10();
+    let peak_db = 20.0 * (peak as f64).max(1e-9).log10();
+
+    // Band energy breakdown using 1-pole crossovers at 80 Hz, 200 Hz, 800 Hz, 4000 Hz
+    let alpha = |fc: f64| -> f64 { 1.0 - (-2.0 * std::f64::consts::PI * fc / sr).exp() };
+    let (a80, a200, a800, a4k) = (alpha(80.0), alpha(200.0), alpha(800.0), alpha(4000.0));
+    let (mut l80, mut l200, mut l800, mut l4k) = (0.0, 0.0, 0.0, 0.0);
+    let (mut e_sub, mut e_low, mut e_lowmid, mut e_mid, mut e_high) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for &x in &mono {
+        let v = x as f64;
+        l80 += a80 * (v - l80);
+        l200 += a200 * (v - l200);
+        l800 += a800 * (v - l800);
+        l4k += a4k * (v - l4k);
+        let b_sub = l80;
+        let b_low = l200 - l80;
+        let b_lowmid = l800 - l200;
+        let b_mid = l4k - l800;
+        let b_high = v - l4k;
+        e_sub += b_sub * b_sub;
+        e_low += b_low * b_low;
+        e_lowmid += b_lowmid * b_lowmid;
+        e_mid += b_mid * b_mid;
+        e_high += b_high * b_high;
+    }
+    let e_tot = (e_sub + e_low + e_lowmid + e_mid + e_high).max(1e-12);
+    println!(
+        "[GATES] drum_hits_0_15s={drum_hits_0_15s} | RMS={rms_db:.2} dBFS | Peak={peak_db:.2} dBFS | NaNs={nans}"
+    );
+    println!(
+        "[BANDS] Sub(0-80Hz)={:.2}% | Low(80-200Hz)={:.2}% | LowMid(200-800Hz)={:.2}% | Mid(0.8-4kHz)={:.2}% | High(>4kHz)={:.2}%",
+        100.0 * e_sub / e_tot,
+        100.0 * e_low / e_tot,
+        100.0 * e_lowmid / e_tot,
+        100.0 * e_mid / e_tot,
+        100.0 * e_high / e_tot,
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 5 {
+        eprintln!(
+            "Usage: midi_studio_bench <stems_dir> <mix_wav> <sf2_path> <out_dir> [--sfz-dir <dir>] [--install-lean-packs]"
+        );
+        std::process::exit(1);
+    }
+    let stems_dir = PathBuf::from(&args[1]);
+    let mix_wav = PathBuf::from(&args[2]);
+    let sf2_path = PathBuf::from(&args[3]);
+    let out_dir = PathBuf::from(&args[4]);
+    let mut sfz_dir: Option<PathBuf> = None;
+    let mut install_lean_packs = false;
+    let mut i = 5usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sfz-dir" if i + 1 < args.len() => {
+                sfz_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--install-lean-packs" => {
+                install_lean_packs = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    std::fs::create_dir_all(&out_dir).expect("create out_dir");
+
+    if install_lean_packs {
+        let target_dir = sfz_dir.clone().unwrap_or_else(|| out_dir.join("sfz_packs"));
+        sfz_dir = Some(target_dir.clone());
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let existing = list_sfz_packs_in_dir(&target_dir);
+            for pack_id in [
+                "vsco2-orchestra",
+                "meta-guitars-piano",
+                "studio-drums",
+                "salamander-grand",
+            ] {
+                let already = existing
+                    .iter()
+                    .any(|p| p.id == pack_id && p.status == SfzPackStatus::Installed);
+                if already {
+                    println!("[bench] SFZ pack '{pack_id}' already installed.");
+                    continue;
+                }
+                println!("[bench] Installing Lean SFZ pack '{pack_id}'...");
+                let cancel = Arc::new(AtomicBool::new(false));
+                match install_sfz_pack_to_dir(
+                    &target_dir,
+                    pack_id,
+                    SfzPackQuality::Lean,
+                    cancel,
+                    |ev| {
+                        if let Some(line) = ev.log_line {
+                            println!("[bench][sfz:{pack_id}] {line}");
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok(item) => println!(
+                        "[bench] Installed '{pack_id}' -> {} instruments",
+                        item.instruments.len()
+                    ),
+                    Err(e) => eprintln!("[bench] Failed installing '{pack_id}': {e}"),
+                }
+            }
+        });
+    }
+
+    let analysis = analyze_audio_file(&mix_wav).expect("analyze mix_wav");
+    let bpm = if analysis.bpm > 0.0 {
+        analysis.bpm
+    } else {
+        120.0
+    };
+    let db_sec = analysis.first_downbeat_sec;
+    println!(
+        "[bench] BPM={bpm:.2} Key={:?} FirstDownbeat={db_sec:.3}s",
+        analysis.key
+    );
+
+    let mut collected_tracks: Vec<ParsedMidiTrack> = Vec::new();
+    let mut is_electronic_trap = false;
+    let mut is_808_sub = false;
+    let drums_wav = stems_dir.join("drums.wav");
+    if drums_wav.is_file() {
+        let (samples, sr) = load_wav_mono(&drums_wav).expect("load drums.wav");
+        let win = detect_drum_active_window(&samples, sr);
+        println!("[bench] drum_active_window={win:?}");
+        let rust_drums = transcribe_drum_stem_hybrid(&samples, sr, bpm, db_sec);
+        is_electronic_trap = rust_drums.is_electronic_trap;
+        println!(
+            "[bench] Rust hybrid drums: {} hits (kick={}, snare/clap={}, hat={}, trap={is_electronic_trap})",
+            rust_drums.notes.len(),
+            rust_drums.kick_count,
+            rust_drums.snare_clap_count,
+            rust_drums.hat_count
+        );
+
+        let adtof_mid = stems_dir.join("adtof_isolated_drums.mid");
+        let mut adtof_hits: Vec<TranscribedNote> = Vec::new();
+        if adtof_mid.is_file() {
+            let adtof_opts = MidiPostProcessOptions {
+                target_bpm: Some(bpm.clamp(40.0, 240.0)),
+                first_downbeat_sec: db_sec.max(0.0),
+                min_note_duration_ms: 20.0,
+                dedup_window_ms: 20.0,
+                min_track_notes: 1,
+                smart_bass_split: false,
+                quantize_grid_beats: None,
+            };
+            if let Ok(ap) = parse_midi_file(&adtof_mid, &adtof_opts) {
+                adtof_hits = ap.tracks.into_iter().flat_map(|t| t.notes).collect();
+                println!("[bench] ADTOF isolated drums: {} hits", adtof_hits.len());
+            }
+        }
+
+        let mut fused = fuse_hybrid_drums(&adtof_hits, &rust_drums.notes, &[], bpm, is_electronic_trap);
+        if let Some((w0, w1)) = win {
+            let secs_per_beat = 60.0 / bpm.clamp(40.0, 240.0) as f64;
+            fused.retain(|n| {
+                let t_sec = n.start_beat * secs_per_beat + db_sec;
+                t_sec >= (w0 - 0.15) && t_sec <= (w1 + 0.25)
+            });
+        }
+        if !fused.is_empty() {
+            let (bank, program, name, fx) = if is_electronic_trap {
+                (
+                    HARP_STUDIO_SYNTH_BANK,
+                    STUDIO_TRAP_DRUMS_PROGRAM,
+                    "Trap / 808 Drums",
+                    "trap-808-drums",
+                )
+            } else {
+                (128, 0, "Drum Kit", "cinematic-drums")
+            };
+            collected_tracks.push(ParsedMidiTrack {
+                name: name.to_string(),
+                preset: "drums".to_string(),
+                is_drum: true,
+                bank,
+                program,
+                suggested_fx_preset: Some(fx.to_string()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: fused,
+                control_events: Vec::new(),
+                default_volume: 86,
+                default_pan: 0,
+            });
+        }
+    }
+
+    // 2. Bass stem
+    let bass_wav = stems_dir.join("bass.wav");
+    if bass_wav.is_file() {
+        let (samples, sr) = load_wav_mono(&bass_wav).expect("load bass.wav");
+        let bass_res = transcribe_bass_stem_808(&samples, sr, bpm, db_sec);
+        is_808_sub = bass_res.is_808_sub;
+        println!(
+            "[bench] Rust 808 bass: {} notes, {} bends, is_808_sub={is_808_sub}",
+            bass_res.notes.len(),
+            bass_res.control_events.len()
+        );
+        if !bass_res.notes.is_empty() {
+            let (bank, program, name) = if is_808_sub {
+                (
+                    HARP_STUDIO_SYNTH_BANK,
+                    STUDIO_808_BASS_PROGRAM,
+                    "808 Sub Bass",
+                )
+            } else {
+                (0, 33, "Finger Bass")
+            };
+            collected_tracks.push(ParsedMidiTrack {
+                name: name.to_string(),
+                preset: "bass".to_string(),
+                is_drum: false,
+                bank,
+                program,
+                suggested_fx_preset: Some("sub-bass-glue".to_string()),
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                notes: bass_res.notes,
+                control_events: bass_res.control_events,
+                default_volume: 82,
+                default_pan: 0,
+            });
+        }
+    }
+
+    // 3. Melodic stem MIDIs from YourMT3+
+    for (stem_kind, mid_name, min_notes) in [
+        ("guitar", "yourmt3_guitar.mid", 6usize),
+        ("piano", "yourmt3_piano.mid", 6usize),
+        ("other", "yourmt3_other.mid", 6usize),
+        ("vocals", "yourmt3_vocals.mid", 12usize),
+    ] {
+        let mid_path = stems_dir.join(mid_name);
+        if !mid_path.is_file() {
+            continue;
+        }
+        let parse_opts = MidiPostProcessOptions {
+            target_bpm: Some(bpm.clamp(40.0, 240.0)),
+            first_downbeat_sec: db_sec.max(0.0),
+            min_note_duration_ms: 35.0,
+            dedup_window_ms: 25.0,
+            min_track_notes: min_notes,
+            smart_bass_split: false,
+            quantize_grid_beats: None,
+        };
+        if let Ok(parsed) = parse_midi_file(&mid_path, &parse_opts) {
+            for mut tr in parsed.tracks {
+                if tr.is_drum {
+                    continue;
+                }
+                if stem_kind == "guitar" && matches!(tr.program, 0..=7 | 24..=25) {
+                    tr.program = 24;
+                    tr.preset = "guitar".to_string();
+                    tr.name = "Nylon Guitar".to_string();
+                    tr.suggested_fx_preset = Some("nylon-oud-pluck".to_string());
+                } else if stem_kind == "piano" && !tr.name.to_ascii_lowercase().contains("bell") {
+                    tr.name = format!("Piano / {}", tr.name);
+                } else if stem_kind == "vocals" {
+                    tr.name = format!("Lead / {}", tr.name);
+                }
+                collected_tracks.push(tr);
+            }
+        }
+    }
+
+    // Enhance with audio-guided dynamics, sustain, key-aware cleanup, Solo Violin / Spiccato split
+    let env = AudioDynamicsEnvelope::from_wav_path(&mix_wav).expect("envelope");
+    let mut enhanced = enhance_ai_midi_tracks_with_key(
+        collected_tracks,
+        &env,
+        bpm,
+        db_sec,
+        analysis.key.as_deref(),
+    );
+
+    let sfz_registry = Arc::new(SfzRegistry::new());
+    if let Some(ref sdir) = sfz_dir {
+        let installed = list_installed_sfz_instrument_ids(sdir);
+        println!("[bench] Installed SFZ voices: {}", installed.len());
+        apply_installed_sfz_routing(&mut enhanced, &installed, is_electronic_trap);
+        for tr in &enhanced {
+            if let Some(ref sfz_id) = tr.sfz_instrument_id {
+                if let Some(entry) = resolve_sfz_instrument(sdir, sfz_id) {
+                    match sfz_registry.get_or_load(
+                        &entry.id,
+                        &entry.name,
+                        &entry.sfz_path,
+                        &entry.pack_root,
+                    ) {
+                        Ok(inst) => println!(
+                            "[bench] Loaded SFZ '{}' ({} regions, {:.1} MB RAM) -> track '{}'",
+                            inst.id,
+                            inst.regions.len(),
+                            inst.approx_ram_bytes as f64 / 1_048_576.0,
+                            tr.name
+                        ),
+                        Err(e) => eprintln!("[bench] SFZ load error for '{sfz_id}': {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    let beats_per_sec = bpm as f64 / 60.0;
+    let count_in_secs = |tr: &ParsedMidiTrack, s0: f64, s1: f64| -> usize {
+        tr.notes
+            .iter()
+            .filter(|n| {
+                let t = n.start_beat / beats_per_sec + db_sec;
+                t >= s0 && t <= s1
+            })
+            .count()
+    };
+
+    let song_end_sec = enhanced
+        .iter()
+        .flat_map(|t| t.notes.iter())
+        .map(|n| (n.start_beat + n.duration_beats) / beats_per_sec + db_sec)
+        .fold(0.0f64, f64::max);
+
+    let mut drum_hits_0_15s = 0usize;
+    let mut drum_hits_16_33s = 0usize;
+    let mut drum_hits_34_47s = 0usize;
+    let mut drum_hits_48_78s = 0usize;
+    let mut intro_melodic_notes_0_15s = 0usize;
+    let mut outro_melodic_notes_last_20s = 0usize;
+    let mut pitch_bend_events = 0usize;
+    let mut sax_tracks = 0usize;
+    let mut total_notes = 0usize;
+    let mut track_summaries = Vec::new();
+    let mut mix_tracks = Vec::new();
+
+    for (idx, tr) in enhanced.iter().enumerate() {
+        let bus = (idx % 32) as u8;
+        total_notes += tr.notes.len();
+        pitch_bend_events += tr
+            .control_events
+            .iter()
+            .filter(|c| matches!(c.kind, project_harp_lib::audio::sequencer::ControlEventKind::PitchBend { .. }))
+            .count();
+        if tr.is_drum {
+            drum_hits_0_15s += count_in_secs(tr, 0.0, 15.0);
+            drum_hits_16_33s += count_in_secs(tr, 16.0, 33.0);
+            drum_hits_34_47s += count_in_secs(tr, 34.0, 47.0);
+            drum_hits_48_78s += count_in_secs(tr, 48.0, 78.0);
+        } else {
+            intro_melodic_notes_0_15s += count_in_secs(tr, 0.0, 15.0);
+            outro_melodic_notes_last_20s += count_in_secs(tr, (song_end_sec - 20.0).max(0.0), song_end_sec + 1.0);
+            if matches!(tr.program, 64..=67) {
+                sax_tracks += 1;
+            }
+        }
+        track_summaries.push(TrackSummary {
+            name: tr.name.clone(),
+            preset: tr.preset.clone(),
+            is_drum: tr.is_drum,
+            bank: tr.bank,
+            program: tr.program,
+            fx_preset: tr.suggested_fx_preset.clone(),
+            volume: tr.default_volume,
+            pan: tr.default_pan,
+            note_count: tr.notes.len(),
+            control_event_count: tr.control_events.len(),
+            verse_1_notes: count_in_secs(tr, 16.0, 33.0),
+            drop_1_notes: count_in_secs(tr, 48.0, 78.0),
+        });
+
+        let notes = tr
+            .notes
+            .iter()
+            .map(|n| ScheduledNote {
+                channel: bus,
+                bank: tr.bank,
+                program: tr.program,
+                is_drum: tr.is_drum,
+                note: n.pitch,
+                velocity: n.velocity,
+                start_beat: n.start_beat,
+                duration_beats: n.duration_beats,
+            })
+            .collect();
+        let control_events = tr
+            .control_events
+            .iter()
+            .map(|c| ScheduledControlEvent {
+                channel: bus,
+                beat: c.beat,
+                kind: c.kind,
+            })
+            .collect();
+
+        mix_tracks.push(MixdownTrack {
+            bus,
+            volume: tr.default_volume as f32,
+            pan: tr.default_pan as f32,
+            muted: false,
+            solo: false,
+            fx: fx_from_preset_id(tr.suggested_fx_preset.as_deref()),
+            sfz_instrument_id: tr.sfz_instrument_id.clone(),
+            sidechain_duck: tr.default_sidechain_duck as f32 / 100.0,
+            notes,
+            control_events,
+            audio_clips: Vec::new(),
+        });
+    }
+
+    let sf = load_sf2(&sf2_path);
+    let out_wav = out_dir.join("rendered_pure_midi.wav");
+    let req = MixdownRequest {
+        bpm,
+        master_volume: 88.0,
+        bitrate_kbps: Some(256),
+        tracks: mix_tracks,
+    };
+    let rendered_duration_secs = render_mixdown_to_wav_with_sfz(
+        &req,
+        Some(sf),
+        Some(sfz_registry),
+        None,
+        &out_wav,
+        48_000,
+        |pct| {
+            if pct % 20 == 0 {
+                println!("[bench] rendering {pct}%");
+            }
+        },
+    )
+    .expect("render_mixdown_to_wav_with_sfz");
+
+    print_audio_gates(&out_wav, drum_hits_0_15s);
+
+    let summary = BenchSummary {
+        bpm,
+        key: analysis.key,
+        first_downbeat_sec: db_sec,
+        rendered_duration_secs,
+        is_electronic_trap_drums: is_electronic_trap,
+        is_808_sub_bass: is_808_sub,
+        total_notes,
+        pitch_bend_events,
+        drum_hits_0_15s,
+        drum_hits_16_33s,
+        drum_hits_34_47s,
+        drum_hits_48_78s,
+        intro_melodic_notes_0_15s,
+        outro_melodic_notes_last_20s,
+        saxophone_tracks: sax_tracks,
+        tracks: track_summaries,
+    };
+    let json = serde_json::to_string_pretty(&summary).expect("serialize summary");
+    std::fs::write(out_dir.join("tracks_summary.json"), json).expect("write summary");
+    println!("[bench] Done! Wrote {}", out_wav.display());
+}

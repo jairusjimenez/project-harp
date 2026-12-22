@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  formatFilterMode,
   FX_CATEGORY_ORDER,
   FX_EFFECT_CATALOG,
   FX_PRESETS,
@@ -157,19 +158,59 @@ function FxSlotCard({
       >
         {isDense ? (
           <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5">
-            {meta.params.map((spec) => (
-              <SliderRow
-                key={spec.key}
-                label={spec.label}
-                min={spec.min}
-                max={spec.max}
-                value={slot[spec.key]}
-                displayValue={spec.format(slot[spec.key])}
-                disabled={!active}
-                accentColor={meta.accent}
-                onChange={(v) => onChange({ [spec.key]: v })}
-              />
-            ))}
+            {meta.params.map((spec) =>
+              slot.effect === "filter" && spec.key === "param3" ? (
+                <div key={spec.key} className="flex flex-col gap-0.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-[#9BA5B8]">{spec.label}</span>
+                    <span
+                      className="font-semibold tabular-nums"
+                      style={{ color: !active ? "#647086" : meta.accent }}
+                    >
+                      {formatFilterMode(slot.param3)}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-0.5 bg-[#121418] p-0.5 rounded-md border border-[#2A303E]">
+                    {(
+                      [
+                        { label: "LPF", value: 15 },
+                        { label: "HPF", value: 50 },
+                        { label: "BPF", value: 85 },
+                      ] as const
+                    ).map((opt) => {
+                      const isCurrent = formatFilterMode(slot.param3) === opt.label;
+                      return (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          disabled={!active}
+                          onClick={() => onChange({ param3: opt.value })}
+                          className={`h-5 rounded text-[9px] font-semibold transition-colors cursor-pointer disabled:cursor-default ${
+                            isCurrent
+                              ? "bg-[#06B6D4]/25 text-[#67E8F9]"
+                              : "text-[#8F99AB] hover:text-[#E2E8F0]"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <SliderRow
+                  key={spec.key}
+                  label={spec.label}
+                  min={spec.min}
+                  max={spec.max}
+                  value={slot[spec.key]}
+                  displayValue={spec.format(slot[spec.key])}
+                  disabled={!active}
+                  accentColor={meta.accent}
+                  onChange={(v) => onChange({ [spec.key]: v })}
+                />
+              )
+            )}
             <SliderRow
               label="Wet / Dry"
               value={slot.mix}
@@ -260,6 +301,7 @@ export function FxRackDock({ track }: FxRackDockProps) {
   const moveTrackFxSlot = useDawStore((s) => s.moveTrackFxSlot);
   const applyTrackFxPreset = useDawStore((s) => s.applyTrackFxPreset);
   const clearTrackFx = useDawStore((s) => s.clearTrackFx);
+  const setTrackSidechainDuck = useDawStore((s) => s.setTrackSidechainDuck);
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [presetMenuOpen, setPresetMenuOpen] = useState(false);
@@ -361,8 +403,28 @@ export function FxRackDock({ track }: FxRackDockProps) {
           </span>
         </div>
 
-        {/* Action Controls (Presets, + Add Effect, Clear, Bypass) */}
+        {/* Action Controls (Pump with Kick, Presets, + Add Effect, Clear, Bypass) */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {track.preset !== "drums" && (
+            <label
+              className="h-8 px-2 rounded-lg bg-[#1C202B] border border-[#343C4F] flex items-center gap-1.5 text-[10px] text-[#9BA5B8]"
+              title="Automatically duck this track slightly when the Kick/Drums hit"
+            >
+              <span className="hidden sm:inline">Pump w/ Kick</span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(track.sidechainDuck ?? 0)}
+                aria-label="Pump with Kick"
+                onChange={(e) => setTrackSidechainDuck(track.id, Number(e.target.value))}
+                className="studio-slider w-14"
+              />
+              <span className="tabular-nums text-[#38BDF8] font-semibold w-7 text-right">
+                {Math.round(track.sidechainDuck ?? 0)}%
+              </span>
+            </label>
+          )}
           {/* FX Presets Dropdown */}
           <button
             ref={presetButtonRef}

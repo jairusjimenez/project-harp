@@ -540,7 +540,7 @@ export interface SongImportToolsStatus {
 }
 
 export type SfzPackQuality = "lean" | "full";
-export type SfzPackStatus = "notInstalled" | "installed" | "corrupt" | "missing";
+export type SfzPackStatus = "notInstalled" | "installed" | "updateAvailable" | "corrupt" | "missing";
 
 export interface SfzInstrumentEntry {
   id: string;

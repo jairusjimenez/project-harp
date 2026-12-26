@@ -759,6 +759,26 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
                   {tools.yourmt3Ready ? "AI MIDI Ready" : "AI MIDI Not Installed"}
                 </span>
 
+                {usesAiMidi && tools.basicPitchReady && (
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border bg-[#34D399]/10 border-[#34D399]/30 text-[#6EE7B7]"
+                    title="Spotify Basic Pitch ONNX guitar riff boost is installed and ready."
+                  >
+                    <CheckCircle2 className="w-3 h-3" />
+                    Basic Pitch Ready
+                  </span>
+                )}
+
+                {usesAiMidi && !tools.basicPitchReady && tools.yourmt3Ready && (
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border bg-[#F59E0B]/10 border-[#F59E0B]/30 text-[#FCD34D]"
+                    title="Guitar riff boost is optional — install via Plugins -> Update Engine."
+                  >
+                    <AlertCircle className="w-3 h-3" />
+                    Basic Pitch Missing (Optional)
+                  </span>
+                )}
+
                 {tools.cudaGpuName && (
                   <span
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border bg-[#38BDF8]/10 border-[#38BDF8]/30 text-[#7DD3FC]"

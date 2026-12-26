@@ -149,7 +149,9 @@ export function PluginsDock() {
                   className={`rounded-xl border p-3 flex flex-col gap-2 transition-colors ${
                     pack.status === "installed"
                       ? "bg-[#22C55E]/[0.07] border-[#22C55E]/40"
-                      : pack.status === "corrupt" || pack.status === "missing"
+                      : pack.status === "updateAvailable" ||
+                          pack.status === "corrupt" ||
+                          pack.status === "missing"
                         ? "bg-[#F59E0B]/[0.07] border-[#F59E0B]/40"
                         : "bg-[#232732] border-[#2E3442]"
                   }`}
@@ -167,6 +169,12 @@ export function PluginsDock() {
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#22C55E]/20 text-[#86EFAC] font-semibold flex items-center gap-1">
                             <CheckCircle2 className="w-3 h-3" />
                             Installed ({pack.installedQuality === "full" ? "Full" : "Lean"})
+                          </span>
+                        )}
+                        {pack.status === "updateAvailable" && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F59E0B]/15 text-[#FCD34D] font-semibold flex items-center gap-1">
+                            <AlertTriangle className="w-3 h-3" />
+                            Update Available ({pack.installedQuality === "full" ? "Full" : "Lean"})
                           </span>
                         )}
                         {pack.status === "notInstalled" && (
@@ -256,6 +264,29 @@ export function PluginsDock() {
                             className="h-8 px-2 rounded-lg bg-[#2A1B1E] border border-[#FF5A4E]/35 text-[#FCA5A5] text-[10px] cursor-pointer"
                           >
                             Unlink
+                          </button>
+                        </>
+                      ) : pack.status === "updateAvailable" ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={anyBusy}
+                            onClick={() =>
+                              void handleInstallSfz(pack, pack.installedQuality ?? "lean")
+                            }
+                            className="h-8 px-3 rounded-lg bg-[#F59E0B] hover:bg-[#FBBF24] disabled:opacity-45 text-[#121418] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Update</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={anyBusy}
+                            onClick={() => void handleUninstallSfz(pack)}
+                            title="Uninstall pack"
+                            className="h-8 px-2 rounded-lg bg-[#1A1E29] hover:bg-[#FF5A4E]/15 border border-[#2E3442] hover:border-[#FF5A4E]/40 text-[#9BA5B8] hover:text-[#FCA5A5] flex items-center gap-1 text-[10px] cursor-pointer disabled:opacity-45"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </>
                       ) : pack.status === "installed" ? (
@@ -499,7 +530,7 @@ export function PluginsDock() {
                       AI MIDI Engine
                     </span>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#121418] border border-[#2E3442] text-[#9BA5B8]">
-                      YourMT3+ &amp; ADTOF
+                      YourMT3+, ADTOF &amp; Basic Pitch
                     </span>
                     {importTools?.cudaGpuName ? (
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#38BDF8]/15 text-[#7DD3FC] font-medium">
@@ -510,7 +541,9 @@ export function PluginsDock() {
                         CPU Mode
                       </span>
                     )}
-                    {importTools?.yourmt3Ready && importTools?.adtofReady ? (
+                    {importTools?.yourmt3Ready &&
+                    importTools?.adtofReady &&
+                    importTools?.basicPitchReady ? (
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#22C55E]/20 text-[#86EFAC] font-semibold flex items-center gap-1">
                         <CheckCircle2 className="w-3 h-3" />
                         Installed &amp; Ready
@@ -520,6 +553,17 @@ export function PluginsDock() {
                         <AlertCircle className="w-3 h-3" />
                         uv Missing
                       </span>
+                    ) : importTools?.yourmt3Ready && importTools?.adtofReady ? (
+                      <>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#22C55E]/20 text-[#86EFAC] font-semibold flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3" />
+                          YourMT3+ &amp; ADTOF Ready
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F59E0B]/15 text-[#FCD34D] font-semibold flex items-center gap-1">
+                          <AlertCircle className="w-3 h-3" />
+                          Basic Pitch Missing (Optional)
+                        </span>
+                      </>
                     ) : (
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F59E0B]/15 text-[#FCD34D] font-semibold flex items-center gap-1">
                         <AlertCircle className="w-3 h-3" />
@@ -553,7 +597,9 @@ export function PluginsDock() {
                       <XCircle className="w-3.5 h-3.5" />
                       <span>Cancel</span>
                     </button>
-                  ) : importTools?.yourmt3Ready && importTools?.adtofReady ? (
+                  ) : importTools?.yourmt3Ready &&
+                    importTools?.adtofReady &&
+                    importTools?.basicPitchReady ? (
                     <button
                       type="button"
                       onClick={() => void handleInstallAiEngine()}
@@ -562,6 +608,17 @@ export function PluginsDock() {
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>Verify</span>
+                    </button>
+                  ) : importTools?.yourmt3Ready && importTools?.adtofReady ? (
+                    <button
+                      type="button"
+                      disabled={Boolean(installingPackId)}
+                      onClick={() => void handleInstallAiEngine()}
+                      title="Install optional Basic Pitch ONNX guitar booster"
+                      className="h-8 px-3 rounded-lg bg-[#F59E0B] hover:bg-[#FBBF24] disabled:opacity-45 text-[#121418] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Update Engine</span>
                     </button>
                   ) : (
                     <button

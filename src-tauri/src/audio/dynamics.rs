@@ -434,19 +434,19 @@ fn select_band(preset: &str, is_drum: bool, pitch: u8) -> DynamicsBand {
 
 fn velocity_bounds(preset: &str, is_drum: bool) -> (f32, f32) {
     if is_drum {
-        return (40.0, 124.0);
+        return (26.0, 126.0);
     }
     match preset {
-        "strings" | "brass" | "synth" | "choir" => (38.0, 114.0),
-        "bass" => (52.0, 120.0),
-        "piano" | "guitar" | "pluck" => (42.0, 118.0),
-        _ => (42.0, 116.0),
+        "strings" | "brass" | "synth" | "choir" => (24.0, 118.0),
+        "bass" => (32.0, 122.0),
+        "piano" | "guitar" | "pluck" => (28.0, 120.0),
+        _ => (28.0, 118.0),
     }
 }
 
 #[inline]
 fn is_sustained_preset(preset: &str) -> bool {
-    matches!(preset, "strings" | "brass" | "synth" | "bass" | "choir")
+    matches!(preset, "strings" | "brass" | "synth" | "bass" | "choir" | "guitar")
 }
 
 /// Deterministic micro-variation in `[-3, +3]` so rapid 16ths feel human instead of robotic.
@@ -497,7 +497,7 @@ pub fn shape_note_velocity(
     let band_rms = envelope.normalized_rms(band, win_start, win_end);
     let full_rms = envelope.normalized_rms(DynamicsBand::Full, win_start, win_end);
     let blended = (0.65 * band_rms + 0.35 * full_rms).clamp(0.0, 1.0);
-    let curved = blended.powf(0.55);
+    let curved = blended.powf(0.85);
 
     let (min_v, max_v) = velocity_bounds(preset, is_drum);
     let base = min_v + curved * (max_v - min_v);
@@ -563,7 +563,7 @@ pub fn generate_cc11_expression_curve(
         let b_rms = envelope.normalized_rms(band, (t_sec - 0.06).max(0.0), t_sec + 0.08);
         let f_rms = envelope.normalized_rms(DynamicsBand::Full, (t_sec - 0.06).max(0.0), t_sec + 0.08);
         let blended = (0.65 * b_rms + 0.35 * f_rms).clamp(0.0, 1.0);
-        let val = 46.0 + blended.powf(0.55) * 81.0;
+        let val = 40.0 + blended.powf(0.85) * 87.0;
         (val.round() as i32).clamp(CC11_FLOOR as i32, 127) as u8
     };
 

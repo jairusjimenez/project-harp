@@ -1170,7 +1170,7 @@ impl SlotDsp {
                 let stage2_gain = 1.0 + drive_norm * 1.85;
                 let asym_bias = 0.04 + drive_norm * 0.08;
                 let bias_offset = asym_bias.tanh();
-                let amp_level = 0.68 / (1.0 + drive_norm * 0.28);
+                let amp_level = 0.34 / (1.0 + drive_norm * 0.35);
                 let atk_c = (-1.0 / (0.012 * sr)).exp();
                 let rel_c = (-1.0 / (0.180 * sr)).exp();
                 let lp_c = (1.0 - (-std::f32::consts::TAU * 4800.0 / sr).exp()).clamp(0.05, 0.95);
@@ -1186,7 +1186,7 @@ impl SlotDsp {
                     if self.amp_env < 1e-12 {
                         self.amp_env = 0.0;
                     }
-                    let sustain = 1.0 + drive_norm * 1.2 * (0.12 / (self.amp_env + 0.08)).clamp(0.35, 1.5);
+                    let sustain = 1.0 + drive_norm * 0.45 * (0.12 / (self.amp_env + 0.08)).clamp(0.35, 1.35);
 
                     let hp_l = self.bq_l[0].process(dl * sustain);
                     let pre_l = self.bq_l[1].process(hp_l);

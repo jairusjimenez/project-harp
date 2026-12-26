@@ -1637,12 +1637,20 @@ pub fn enhance_ai_midi_tracks_with_stems(
 
             let new_program = match tr.program {
                 0..=5 if median_pitch >= 72 && density < 1.8 => {
-                    // Sparse high piano motif (intro/outro bells) -> Celesta
-                    8
+                    // Sparse high ethereal motif in orchestral mix -> Atmospheric Pad (89), or Celesta (8)
+                    if has_orchestral { 89 } else { 8 }
                 }
                 6 => {
                     // Harpsichord -> Nylon Guitar for dense arpeggios, Grand Piano otherwise
                     if density > 3.5 { 24 } else { 0 }
+                }
+                8..=15 if has_orchestral && tr.source_stem.as_deref() == Some("other") => {
+                    // Vibraphone/mallets/bells hallucinated on atmospheric orchestral pads -> Warm Pad (89)
+                    89
+                }
+                16..=20 if has_orchestral && tr.source_stem.as_deref() == Some("other") => {
+                    // Organ hallucinated on atmospheric intro/orchestral pad -> Warm Pad (89)
+                    89
                 }
                 21..=23 => {
                     // Accordion / Harmonica -> String Ensemble or Warm Pad
@@ -1812,20 +1820,21 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 }
             }
             if !celesta_notes.is_empty() {
+                stitch_sustained_notes(&mut celesta_notes, 0.140 * beats_per_sec);
                 extra_tracks.push(ParsedMidiTrack {
-                    name: "Celesta".to_string(),
-                    preset: "piano".to_string(),
+                    name: "Atmospheric Pad".to_string(),
+                    preset: "synth".to_string(),
                     is_drum: false,
                     bank: 0,
-                    program: 8,
-                    suggested_fx_preset: Some("warm-piano-hall".to_string()),
+                    program: 89,
+                    suggested_fx_preset: Some("lush-synth-space".to_string()),
                     suggested_fx_params: None,
                     sfz_instrument_id: None,
-                    default_sidechain_duck: 0,
+                    default_sidechain_duck: 20,
                     source_stem: Some("other".to_string()),
                     notes: celesta_notes,
                     control_events: Vec::new(),
-                    default_volume: 74,
+                    default_volume: 78,
                     default_pan: -12,
                 });
             }
@@ -1937,6 +1946,51 @@ pub fn enhance_ai_midi_tracks_with_stems(
 
     let mut stage_tracks: Vec<ParsedMidiTrack> =
         merged_by_key.into_values().map(|(tr, _)| tr).collect();
+
+    // 1d2. Split long sustained bass drones (>= 2.5 beats) off unlooped electric bass tracks
+    // into a dedicated looped Bowed Contrabass / Sub Drone (GM prog 43, bank 0) so multi-bar
+    // intro/bridge/chorus bass drones never decay into dead silence after 2.5 seconds.
+    let mut bass_drone_tracks: Vec<ParsedMidiTrack> = Vec::new();
+    for tr in &mut stage_tracks {
+        if tr.is_drum
+            || tr.preset != "bass"
+            || tr.bank == HARP_STUDIO_SYNTH_BANK
+            || !matches!(tr.program, 32..=37)
+        {
+            continue;
+        }
+        let drone_count = tr.notes.iter().filter(|n| n.duration_beats >= 2.5).count();
+        if drone_count >= 2 {
+            let mut drone_notes = Vec::with_capacity(drone_count);
+            let mut rhythmic_notes = Vec::with_capacity(tr.notes.len());
+            for n in tr.notes.drain(..) {
+                if n.duration_beats >= 2.5 {
+                    drone_notes.push(n);
+                } else {
+                    rhythmic_notes.push(n);
+                }
+            }
+            tr.notes = rhythmic_notes;
+            bass_drone_tracks.push(ParsedMidiTrack {
+                name: "Sub / Bowed Bass Drone".to_string(),
+                preset: "bass".to_string(),
+                is_drum: false,
+                bank: 0,
+                program: 43,
+                suggested_fx_preset: Some("sub-bass-glue".to_string()),
+                suggested_fx_params: None,
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                source_stem: tr.source_stem.clone(),
+                notes: drone_notes,
+                control_events: Vec::new(),
+                default_volume: 82,
+                default_pan: 0,
+            });
+        }
+    }
+    stage_tracks.retain(|t| !t.notes.is_empty());
+    stage_tracks.extend(bass_drone_tracks);
 
     // 2b. Cross-stem Guitar vs. Other arbitration & Intro Plucked Riff Rescue (un-humanized timestamps)
     if let (Some(gtr_profile), Some(other_profile)) = (
@@ -2273,15 +2327,16 @@ pub fn enhance_ai_midi_tracks_with_stems(
             continue;
         }
 
-        // 5c. Musical humanization per instrument family
+        // 5c. Subtle musical polish per instrument family (keep low amount on audio-transcribed
+        // drums/spiccato so we preserve the original recording's true onset timing and stem-RMS velocities)
         if tr.is_drum {
-            humanize_drum_notes(&mut tr.notes, beats_per_sec, 0.75);
+            humanize_drum_notes(&mut tr.notes, beats_per_sec, 0.12);
         } else if matches!(tr.program, 24..=25 | 104..=107) {
             humanize_plucked_guitar_notes(&mut tr.notes, beats_per_sec, secs_per_beat);
         } else if staccato_strings {
-            humanize_spiccato_strings_notes(&mut tr.notes, beats_per_sec, 0.80);
+            humanize_spiccato_strings_notes(&mut tr.notes, beats_per_sec, 0.12);
         } else if tr.preset == "piano" {
-            humanize_piano_notes(&mut tr.notes, beats_per_sec, 0.65);
+            humanize_piano_notes(&mut tr.notes, beats_per_sec, 0.35);
         }
 
         // 6. Audio-guided CC 11 expression (sustained + spiccato) & smart CC 64 re-pedaling (piano/harp/celesta)
@@ -2418,6 +2473,10 @@ pub fn enhance_ai_midi_tracks_with_stems(
         tr.default_pan = pan;
         let is_808 = !tr.is_drum && tr.preset == "bass" && tr.bank == HARP_STUDIO_SYNTH_BANK;
         compute_reference_auto_mix(tr, stem_map, is_808);
+        if !tr.is_drum && tr.preset == "bass" && tr.bank == 0 && tr.program == 43 {
+            // Looped SF2 Contrabass/Sub Drone sits quieter than Picked Bass SFZ — boost to match bass stem RMS
+            tr.default_volume = tr.default_volume.clamp(88, 94);
+        }
         if !has_808_sub
             && active_mid_families >= 3
             && matches!(tr.preset.as_str(), "guitar" | "piano" | "strings")
@@ -5496,10 +5555,44 @@ mod tests {
             !out.iter().any(|t| !t.is_drum && t.preset == "piano" && t.program <= 5),
             "silent piano.wav must prevent other-stem prog=0 Grand Piano from clattering over orchestra"
         );
+        let pad = out
+            .iter()
+            .find(|t| !t.is_drum && t.program == 89)
+            .expect("quiet high intro shimmer must be preserved as Atmospheric Pad (prog 89)");
         assert!(
-            out.iter().any(|t| !t.is_drum && t.program == 8 && t.notes.len() >= 4),
-            "quiet high intro shimmer must be preserved as Celesta (prog 8)"
+            !pad.notes.is_empty(),
+            "Atmospheric Pad must preserve the stitched intro shimmer notes"
         );
+    }
+
+    #[test]
+    fn long_sustained_bass_drones_split_to_looped_contrabass() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let wav: Vec<f32> = (0..(sr as usize * 12))
+            .map(|i| (std::f32::consts::TAU * 49.0 * i as f32 / sr as f32).sin() * 0.35)
+            .collect();
+        let mut map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&wav, sr));
+        map.stems.insert("bass".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&wav, sr)));
+
+        let mut bass = make_test_track("Picked Bass", "bass", false, 0, 34, Some("bass"), Some("electric-bass-punch"));
+        bass.notes = vec![
+            TranscribedNote { pitch: 31, start_beat: 0.0, duration_beats: 8.0, velocity: 100, label: "G1".into() },
+            TranscribedNote { pitch: 27, start_beat: 8.0, duration_beats: 4.0, velocity: 98, label: "D#1".into() },
+            TranscribedNote { pitch: 31, start_beat: 12.0, duration_beats: 0.4, velocity: 105, label: "G1".into() },
+            TranscribedNote { pitch: 31, start_beat: 13.0, duration_beats: 0.4, velocity: 105, label: "G1".into() },
+        ];
+        let out = enhance_ai_midi_tracks_with_stems(vec![bass], &map, 120.0, 0.0, None);
+        let drone = out
+            .iter()
+            .find(|t| !t.is_drum && t.preset == "bass" && t.program == 43)
+            .expect("long sustained bass drones (>= 2.5 beats) should split to looped Contrabass/Sub Drone");
+        assert_eq!(drone.notes.len(), 2);
+        let picked = out
+            .iter()
+            .find(|t| !t.is_drum && t.preset == "bass" && t.program == 34)
+            .expect("rhythmic bass notes (< 2.5 beats) should stay on Picked Bass");
+        assert_eq!(picked.notes.len(), 2);
     }
 
     #[test]

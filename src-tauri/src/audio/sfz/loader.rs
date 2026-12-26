@@ -421,6 +421,56 @@ pub fn load_sfz_instrument(
 
     let profile = infer_voice_profile(id, name, sfz_path, &regions);
 
+    // Tight rhythmic attack alignment: trim leading near-silent sample padding via `spec.offset`
+    // (backed off by 3 ms so natural bow/pick/drum transients remain intact and never click).
+    let (trim_thresh, max_trim_ms): (f32, f32) = match profile {
+        SfzVoiceProfile::StringsSpiccato => (0.14, 48.0),
+        SfzVoiceProfile::StringsSustain | SfzVoiceProfile::Brass => (0.08, 35.0),
+        SfzVoiceProfile::GuitarLead => (0.06, 18.0),
+        SfzVoiceProfile::Drums => (0.04, 12.0),
+        _ => (0.0, 0.0),
+    };
+    if trim_thresh > 0.0 {
+        for r in &mut regions {
+            if r.spec.offset > 0 {
+                continue;
+            }
+            let total = r.sample.left.len().min(r.sample.right.len());
+            let sr = r.sample.sample_rate.max(8_000) as f32;
+            let scan_limit = ((sr * 0.25) as usize).min(total);
+            if scan_limit < 64 {
+                continue;
+            }
+            let mut peak = 0.0f32;
+            for i in 0..scan_limit {
+                let a = r.sample.left[i].abs().max(r.sample.right[i].abs());
+                if a > peak {
+                    peak = a;
+                }
+            }
+            if peak <= 1e-4 {
+                continue;
+            }
+            let thresh = peak * trim_thresh;
+            if let Some(hit_idx) = (0..scan_limit).find(|&i| {
+                r.sample.left[i].abs().max(r.sample.right[i].abs()) >= thresh
+            }) {
+                let backoff = ((sr * 0.003).round() as usize).min(hit_idx);
+                let max_frames = (sr * (max_trim_ms / 1000.0)).round() as usize;
+                let safe_cap = r
+                    .spec
+                    .loop_start
+                    .unwrap_or(total)
+                    .min(r.spec.end.unwrap_or(total))
+                    .saturating_sub(64);
+                let offset = (hit_idx - backoff).min(max_frames).min(safe_cap);
+                if offset > 0 {
+                    r.spec.offset = offset;
+                }
+            }
+        }
+    }
+
     Ok(Arc::new(SfzInstrument {
         id: id.to_string(),
         name: name.to_string(),

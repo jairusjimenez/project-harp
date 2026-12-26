@@ -4926,12 +4926,12 @@ mod tests {
 
         // 1. Stuck trailing bend on Note A must reset to 8192 strictly before Note B (1.0)
         assert!(
-            bends.iter().any(|&(b, v)| b < 1.0 && b >= 0.995 && v == 8192),
+            bends.iter().any(|&(b, v)| (0.995..1.0).contains(&b) && v == 8192),
             "expected center reset strictly before Note B at 1.0, got {bends:?}"
         );
         // No non-center bend active during Note B (1.0..2.0)
         assert!(
-            !bends.iter().any(|&(b, v)| b >= 1.0 && b < 2.0 && v != 8192),
+            !bends.iter().any(|&(b, v)| (1.0..2.0).contains(&b) && v != 8192),
             "Note B must not inherit a non-center bend: {bends:?}"
         );
 
@@ -4953,7 +4953,7 @@ mod tests {
             "wide intentional rock bend must survive smoothing: {bends:?}"
         );
         assert!(
-            bends.iter().any(|&(b, v)| b >= 7.6 && b <= 8.5 && v == 8192),
+            bends.iter().any(|&(b, v)| (7.6..=8.5).contains(&b) && v == 8192),
             "wide bend must reset to 8192 before Note F ends: {bends:?}"
         );
     }

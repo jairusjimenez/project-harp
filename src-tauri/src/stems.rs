@@ -19,6 +19,7 @@ use crate::audio::{
     dynamics::AudioDynamicsEnvelope,
     stem_midi::{
         detect_drum_active_window, transcribe_bass_stem_808, transcribe_drum_stem_hybrid,
+        classify_guitar_stem_timbre, BassStemTranscription, GuitarTimbre,
     },
     studio_synth::{HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, STUDIO_TRAP_DRUMS_PROGRAM},
 };
@@ -3014,27 +3015,7 @@ async fn run_stem_guided_full_midi_pipeline(
         .await
         {
             if !bass_res.notes.is_empty() {
-                let (bank, program, name) = if bass_res.is_808_sub {
-                    (HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, "808 Sub Bass")
-                } else {
-                    (0, 33, "Finger Bass")
-                };
-                collected_tracks.push(ParsedMidiTrack {
-                    name: name.to_string(),
-                    preset: "bass".to_string(),
-                    is_drum: false,
-                    bank,
-                    program,
-                    suggested_fx_preset: Some("sub-bass-glue".to_string()),
-                    suggested_fx_params: None,
-                    sfz_instrument_id: None,
-                    default_sidechain_duck: 0,
-                    source_stem: Some("bass".to_string()),
-                    notes: bass_res.notes,
-                    control_events: bass_res.control_events,
-                    default_volume: 82,
-                    default_pan: 0,
-                });
+                collected_tracks.push(build_bass_track_from_stem(bass_res));
             }
         }
     }
@@ -3091,6 +3072,19 @@ async fn run_stem_guided_full_midi_pipeline(
     });
 
     let guitar_stem_active = stem_kinds.iter().any(|(k, _)| *k == "guitar");
+    let guitar_wav = stem_folder.join("guitar.wav");
+    let guitar_timbre = if guitar_stem_active && guitar_wav.is_file() {
+        let g_path = guitar_wav.clone();
+        tokio::task::spawn_blocking(move || {
+            load_wav_mono(&g_path)
+                .map(|(s, sr)| classify_guitar_stem_timbre(&s, sr))
+                .unwrap_or(GuitarTimbre::AcousticNylon)
+        })
+        .await
+        .unwrap_or(GuitarTimbre::AcousticNylon)
+    } else {
+        GuitarTimbre::AcousticNylon
+    };
 
     for (stem_kind, mid_path) in stem_kinds {
         if !mid_path.is_file() {
@@ -3115,11 +3109,22 @@ async fn run_stem_guided_full_midi_pipeline(
                 if tr.is_drum || (stem_kind == "guitar" && tr.preset == "bass") {
                     continue;
                 }
-                if stem_kind == "guitar" && matches!(tr.program, 0..=7 | 24..=25) {
+                if stem_kind == "guitar"
+                    && guitar_timbre == GuitarTimbre::AcousticNylon
+                    && matches!(tr.program, 0..=7 | 24..=25)
+                {
                     tr.program = 24;
                     tr.preset = "guitar".to_string();
                     tr.name = "Nylon Guitar".to_string();
                     tr.suggested_fx_preset = Some("nylon-oud-pluck".to_string());
+                } else if stem_kind == "guitar"
+                    && guitar_timbre == GuitarTimbre::DistortedElectric
+                    && matches!(tr.program, 0..=7 | 24..=31)
+                {
+                    tr.program = 30;
+                    tr.preset = "guitar".to_string();
+                    tr.name = "Rock Electric Guitar".to_string();
+                    tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
                 } else if stem_kind == "piano" && !tr.name.to_ascii_lowercase().contains("bell") {
                     tr.name = format!("Piano / {}", tr.name);
                 } else if stem_kind == "vocals" {
@@ -3133,7 +3138,6 @@ async fn run_stem_guided_full_midi_pipeline(
     }
 
     // 3b. Optional Basic Pitch (ONNX) guitar onset & pitch-bend fusion on isolated guitar.wav
-    let guitar_wav = stem_folder.join("guitar.wav");
     if guitar_stem_active && guitar_wav.is_file() && has_basic_pitch_marker(&models_dir) {
         let bp_mid = opts.work_dir.join("basic_pitch_guitar.mid");
         let bp_pct = (opts.progress.base + opts.progress.span - 3.0).min(95.0);
@@ -3176,7 +3180,7 @@ async fn run_stem_guided_full_midi_pipeline(
                         ym_guitar,
                         &bp_parsed.tracks,
                         opts.analysis_bpm,
-                        crate::audio::stem_midi::GuitarTimbre::AcousticNylon,
+                        guitar_timbre,
                     );
                     collected_tracks = others;
                     collected_tracks.extend(fused_guitar);
@@ -4277,6 +4281,38 @@ async fn run_song_import_inner(
     })
 }
 
+fn build_bass_track_from_stem(bass_res: BassStemTranscription) -> ParsedMidiTrack {
+    let (bank, program, name, fx_preset, default_volume) = if bass_res.is_808_sub {
+        (
+            HARP_STUDIO_SYNTH_BANK,
+            STUDIO_808_BASS_PROGRAM,
+            "808 Sub Bass",
+            "sub-bass-glue",
+            82,
+        )
+    } else if bass_res.is_picked {
+        (0, 34, "Picked Bass", "electric-bass-punch", 78)
+    } else {
+        (0, 33, "Finger Bass", "electric-bass-punch", 78)
+    };
+    ParsedMidiTrack {
+        name: name.to_string(),
+        preset: "bass".to_string(),
+        is_drum: false,
+        bank,
+        program,
+        suggested_fx_preset: Some(fx_preset.to_string()),
+        suggested_fx_params: None,
+        sfz_instrument_id: None,
+        default_sidechain_duck: 0,
+        source_stem: Some("bass".to_string()),
+        notes: bass_res.notes,
+        control_events: bass_res.control_events,
+        default_volume,
+        default_pan: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4547,5 +4583,40 @@ mod tests {
             assert!(res.is_err(), "expected timeout error");
             assert!(t0.elapsed() < Duration::from_secs(2), "timeout deadlocked: {:?}", t0.elapsed());
         });
+    }
+
+    #[test]
+    fn bass_and_guitar_stem_routing_helpers_preserve_rock_presets() {
+        let sub_tr = build_bass_track_from_stem(crate::audio::stem_midi::BassStemTranscription {
+            notes: vec![],
+            control_events: vec![],
+            is_808_sub: true,
+            is_picked: false,
+        });
+        assert_eq!(sub_tr.bank, HARP_STUDIO_SYNTH_BANK);
+        assert_eq!(sub_tr.program, STUDIO_808_BASS_PROGRAM);
+        assert_eq!(sub_tr.suggested_fx_preset.as_deref(), Some("sub-bass-glue"));
+
+        let picked_tr = build_bass_track_from_stem(crate::audio::stem_midi::BassStemTranscription {
+            notes: vec![],
+            control_events: vec![],
+            is_808_sub: false,
+            is_picked: true,
+        });
+        assert_eq!(picked_tr.bank, 0);
+        assert_eq!(picked_tr.program, 34);
+        assert_eq!(picked_tr.name, "Picked Bass");
+        assert_eq!(picked_tr.suggested_fx_preset.as_deref(), Some("electric-bass-punch"));
+
+        let finger_tr = build_bass_track_from_stem(crate::audio::stem_midi::BassStemTranscription {
+            notes: vec![],
+            control_events: vec![],
+            is_808_sub: false,
+            is_picked: false,
+        });
+        assert_eq!(finger_tr.bank, 0);
+        assert_eq!(finger_tr.program, 33);
+        assert_eq!(finger_tr.name, "Finger Bass");
+        assert_eq!(finger_tr.suggested_fx_preset.as_deref(), Some("electric-bass-punch"));
     }
 }

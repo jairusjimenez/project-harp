@@ -562,10 +562,10 @@ export const FX_PRESETS: FxPresetDefinition[] = [
     name: "Rock Lead Amp",
     tagline: "Cascaded tube sustain + 4x12 cabinet + stereo delay & hall",
     slots: [
-      { effect: "guitarAmp", mix: 100, param1: 32, param2: 64, param3: 58 },
-      { effect: "eq3", mix: 100, param1: 44, param2: 58, param3: 54 },
-      { effect: "pingPongDelay", mix: 16, param1: 42, param2: 28 },
-      { effect: "reverb", mix: 24, param1: 56, param2: 52 },
+      { effect: "guitarAmp", mix: 100, param1: 52, param2: 52, param3: 42 },
+      { effect: "eq3", mix: 100, param1: 48, param2: 48, param3: 44 },
+      { effect: "pingPongDelay", mix: 18, param1: 42, param2: 30 },
+      { effect: "reverb", mix: 30, param1: 66, param2: 58 },
     ],
   },
   {
@@ -573,9 +573,9 @@ export const FX_PRESETS: FxPresetDefinition[] = [
     name: "Electric Bass Punch",
     tagline: "Tight low-end body + harmonic grit + studio compressor",
     slots: [
-      { effect: "eq3", mix: 100, param1: 58, param2: 54, param3: 42 },
-      { effect: "saturator", mix: 65, param1: 28, param2: 52, param3: 44 },
-      { effect: "compressor", mix: 100, param1: 56, param2: 50 },
+      { effect: "eq3", mix: 100, param1: 72, param2: 42, param3: 32 },
+      { effect: "saturator", mix: 100, param1: 32, param2: 82, param3: 32 },
+      { effect: "compressor", mix: 100, param1: 62, param2: 50 },
     ],
   },
   {
@@ -614,9 +614,9 @@ export const FX_PRESETS: FxPresetDefinition[] = [
     name: "Cinematic Drums",
     tagline: "Warm tape punch + drum bus glue + room depth",
     slots: [
-      { effect: "saturator", mix: 85, param1: 40, param2: 54, param3: 56 },
-      { effect: "compressor", mix: 100, param1: 64, param2: 50 },
-      { effect: "reverb", mix: 22, param1: 46, param2: 50 },
+      { effect: "saturator", mix: 90, param1: 42, param2: 74, param3: 52 },
+      { effect: "compressor", mix: 100, param1: 68, param2: 50 },
+      { effect: "reverb", mix: 24, param1: 50, param2: 52 },
     ],
   },
   {

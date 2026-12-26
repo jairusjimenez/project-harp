@@ -82,11 +82,13 @@ pub fn infer_voice_profile(
         || combined.contains("tuba")
     {
         SfzVoiceProfile::Brass
+    } else if combined.contains("bass") {
+        SfzVoiceProfile::Generic
     } else if combined.contains("distorted")
         || combined.contains("overdrive")
-        || combined.contains("rock-band")
         || combined.contains("electric-guitar")
         || combined.contains("eguitar")
+        || combined.contains("clean-guitar")
     {
         SfzVoiceProfile::GuitarLead
     } else if combined.contains("guitar")
@@ -574,6 +576,25 @@ mod tests {
                 &[],
             ),
             SfzVoiceProfile::Choir
+        );
+        // Electric bass in rock-band must NEVER inherit GuitarLead vibrato
+        assert_eq!(
+            infer_voice_profile(
+                "rock-band:picked-bass",
+                "Picked Electric Bass",
+                Path::new("PickedBassYR 20190930.sfz"),
+                &[],
+            ),
+            SfzVoiceProfile::Generic
+        );
+        assert_eq!(
+            infer_voice_profile(
+                "rock-band:finger-bass",
+                "Finger Electric Bass",
+                Path::new("FingerBassYR 20190930.sfz"),
+                &[],
+            ),
+            SfzVoiceProfile::Generic
         );
     }
 }

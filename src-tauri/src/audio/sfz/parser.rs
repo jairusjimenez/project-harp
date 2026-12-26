@@ -810,11 +810,15 @@ fn finalize_region(
         .collect();
     cc_gates.sort_by_key(|g| g.0);
 
-    let pitch_keycenter = draft.pitch_keycenter.unwrap_or(draft.lokey);
+    let lo = draft.lokey.min(draft.hikey);
+    let hi = draft.hikey.max(draft.lokey);
+    let pitch_keycenter = draft
+        .pitch_keycenter
+        .unwrap_or(if lo == hi { lo } else { 60 });
     Ok(Some(SfzRegionSpec {
         sample: sample_path,
-        lokey: draft.lokey.min(draft.hikey),
-        hikey: draft.hikey.max(draft.lokey),
+        lokey: lo,
+        hikey: hi,
         pitch_keycenter,
         lovel: draft.lovel.min(draft.hivel),
         hivel: draft.hivel.max(draft.lovel),
@@ -1140,6 +1144,25 @@ mod tests {
         assert_eq!(r.cutoff_oncc, vec![(11, 2400.0)]);
         assert_eq!(r.ampeg_release_oncc, vec![(64, 0.45)]);
         assert_eq!(parsed.ignored_opcodes, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn omitted_pitch_keycenter_defaults_to_c4_for_multikey_regions() {
+        let tmp = tempfile_dir("sfz_pkc");
+        let main = tmp.join("viola.sfz");
+        std::fs::write(
+            &main,
+            "<region> lokey=b3 hikey=c#4 sample=Violas_c4.flac\n\
+             <region> lokey=38 hikey=38 sample=snare.flac\n",
+        )
+        .unwrap();
+        let parsed = parse_sfz_file(&main, &tmp).expect("parse ok");
+        assert_eq!(parsed.regions.len(), 2);
+        // SFZ spec default pitch_keycenter=60 (C4) for multi-key regions (fixes VPO3 Violas_c4)
+        assert_eq!(parsed.regions[0].pitch_keycenter, 60);
+        // Single-key drum/percussion mapping without key= keeps its single key
+        assert_eq!(parsed.regions[1].pitch_keycenter, 38);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

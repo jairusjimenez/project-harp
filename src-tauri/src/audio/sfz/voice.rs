@@ -453,7 +453,7 @@ impl SfzEngine {
             };
             let vol_gain = 10.0f32.powf(spec.volume_db / 20.0);
             let amp_gain = (spec.amplitude_pct / 100.0).max(0.0);
-            let base_gain = (vel_gain * vol_gain * amp_gain).clamp(0.0, 4.0);
+            let base_gain = (vel_gain * vol_gain * amp_gain).clamp(0.0, 16.0);
 
             let semi_offset =
                 (note as f32 - spec.pitch_keycenter as f32) + spec.transpose as f32 + spec.tune_cents / 100.0;
@@ -1287,5 +1287,46 @@ mod tests {
         engine.render_bus_stereo(0, &mut l, &mut r, sr);
         let rms = (l.iter().map(|&x| x * x).sum::<f32>() / l.len() as f32).sqrt();
         assert!(rms > 0.01 && l.iter().all(|x| x.is_finite()), "Choir with CC 1 = 0 must render audible finite audio, rms={rms}");
+    }
+
+    #[test]
+    fn high_volume_db_compensation_is_not_clamped_below_18db() {
+        // Virtuosity Drums snare samples peak at -19 dBFS and require +18 dB (`~7.94x`) SFZ volume boost.
+        let mut engine = SfzEngine::new();
+        let mut quiet = (*make_sample(2048, 440.0, 48_000)).clone();
+        for s in &mut quiet.left {
+            *s *= 0.10;
+        }
+        for s in &mut quiet.right {
+            *s *= 0.10;
+        }
+        let mut spec = base_spec();
+        spec.volume_db = 18.0;
+        spec.ampeg_attack = 0.001;
+        let inst = Arc::new(SfzInstrument {
+            id: "studio-drums:rock-kit".into(),
+            name: "Rock Kit".into(),
+            sfz_path: std::path::PathBuf::from("harp_rock_kit.sfz"),
+            profile: SfzVoiceProfile::Drums,
+            initial_cc: HashMap::new(),
+            curves: HashMap::new(),
+            regions: vec![SfzRegion {
+                spec,
+                sample: Arc::new(quiet),
+            }],
+            approx_ram_bytes: 0,
+        });
+        engine.set_bus_instrument(0, Some(inst));
+        engine.control_change(0, 7, 127);
+        engine.note_on(0, 60, 127, 48_000.0);
+
+        let mut l = vec![0.0f32; 1024];
+        let mut r = vec![0.0f32; 1024];
+        engine.render_bus_stereo(0, &mut l, &mut r, 48_000.0);
+        let peak = l.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert!(
+            peak > 0.24,
+            "expected +18 dB SFZ volume compensation to reach > 0.24 peak (clamped 4.0 caps at 0.141), got {peak}"
+        );
     }
 }

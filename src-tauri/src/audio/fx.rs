@@ -1056,20 +1056,23 @@ impl SlotDsp {
                 let drive_norm = (slot.param1.min(100) as f32) / 100.0;
                 let tone_norm = (slot.param2.min(100) as f32) / 100.0;
                 let cab_norm = (slot.param3.min(100) as f32) / 100.0;
-                let mid_hump_db = 2.0 + drive_norm * 2.8;
-                let presence_db = -3.0 + tone_norm * 7.5;
-                let cab_hz = (3600.0 + cab_norm * 2000.0).min(sr * 0.44);
+                // Wide singing mid-focus pre-EQ + true 24 dB/oct 4x12 speaker cabinet rolloff
+                let mid_hz = 680.0 + tone_norm * 280.0;
+                let mid_hump_db = 2.0 + drive_norm * 2.2;
+                let cab_hz = (2100.0 + cab_norm * 1900.0 + (tone_norm - 0.5) * 650.0)
+                    .clamp(1700.0, (sr * 0.40).min(4500.0));
+                let cab_hz2 = (cab_hz * 1.15).min(sr * 0.44);
 
-                self.bq_l[0].set_highpass(sr, 110.0, 0.707);
-                self.bq_r[0].set_highpass(sr, 110.0, 0.707);
-                self.bq_l[1].set_peaking(sr, 780.0, 1.1, mid_hump_db);
-                self.bq_r[1].set_peaking(sr, 780.0, 1.1, mid_hump_db);
-                self.bq_l[2].set_peaking(sr, 135.0, 1.2, 2.5);
-                self.bq_r[2].set_peaking(sr, 135.0, 1.2, 2.5);
-                self.bq_l[3].set_peaking(sr, 2400.0, 0.9, presence_db);
-                self.bq_r[3].set_peaking(sr, 2400.0, 0.9, presence_db);
-                self.bq_l[4].set_lowpass(sr, cab_hz, 0.85);
-                self.bq_r[4].set_lowpass(sr, cab_hz, 0.85);
+                self.bq_l[0].set_highpass(sr, 120.0, 0.707);
+                self.bq_r[0].set_highpass(sr, 120.0, 0.707);
+                self.bq_l[1].set_peaking(sr, mid_hz, 0.85, mid_hump_db);
+                self.bq_r[1].set_peaking(sr, mid_hz, 0.85, mid_hump_db);
+                self.bq_l[2].set_peaking(sr, 155.0, 0.95, 2.2);
+                self.bq_r[2].set_peaking(sr, 155.0, 0.95, 2.2);
+                self.bq_l[3].set_lowpass(sr, cab_hz, 0.82);
+                self.bq_r[3].set_lowpass(sr, cab_hz, 0.82);
+                self.bq_l[4].set_lowpass(sr, cab_hz2, 0.707);
+                self.bq_r[4].set_lowpass(sr, cab_hz2, 0.707);
             }
             FxEffectType::TapeWobble => {
                 // Warmth rolls off highs from 16 kHz down to 2.2 kHz and adds subtle low-mid bump
@@ -1163,14 +1166,14 @@ impl SlotDsp {
 
             FxEffectType::GuitarAmp => {
                 let drive_norm = (slot.param1.min(100) as f32) / 100.0;
-                let stage1_gain = 1.1 + drive_norm * drive_norm * 9.5;
-                let stage2_gain = 0.95 + drive_norm * 1.65;
-                let asym_bias = 0.06 + drive_norm * 0.14;
+                let stage1_gain = 1.25 + drive_norm * drive_norm * 11.5;
+                let stage2_gain = 1.0 + drive_norm * 1.85;
+                let asym_bias = 0.04 + drive_norm * 0.08;
                 let bias_offset = asym_bias.tanh();
-                let amp_level = 0.82 / (1.0 + drive_norm * 0.35);
-                let atk_c = (-1.0 / (0.008 * sr)).exp();
-                let rel_c = (-1.0 / (0.140 * sr)).exp();
-                let lp_c = (1.0 - (-std::f32::consts::TAU * 6500.0 / sr).exp()).clamp(0.05, 0.95);
+                let amp_level = 0.68 / (1.0 + drive_norm * 0.28);
+                let atk_c = (-1.0 / (0.012 * sr)).exp();
+                let rel_c = (-1.0 / (0.180 * sr)).exp();
+                let lp_c = (1.0 - (-std::f32::consts::TAU * 4800.0 / sr).exp()).clamp(0.05, 0.95);
 
                 for i in 0..frames {
                     let mix = self.next_mix(target_mix, mix_coeff);
@@ -2384,6 +2387,21 @@ mod tests {
         let (rms_hg, peak_hg) = run_sine(440.0, 85, 60, 55);
         assert!(rms_hg > 0.10, "high-gain amp must sustain cleanly, rms={rms_hg}");
         assert!(peak_hg <= 1.2, "high-gain peak must stay <= 1.2, peak={peak_hg}");
+
+        // Steep 24 dB/oct 4x12 speaker cabinet must crush harsh 6-8 kHz mosquito fizz on singing lead preset
+        let (rms_lead_440, _) = run_sine(440.0, 58, 56, 46);
+        let (rms_lead_6k, _) = run_sine(6000.0, 58, 56, 46);
+        let (rms_lead_8k, _) = run_sine(8000.0, 58, 56, 46);
+        let rolloff_6k = 20.0 * (rms_lead_440 / rms_lead_6k.max(1e-6)).log10();
+        let rolloff_8k = 20.0 * (rms_lead_440 / rms_lead_8k.max(1e-6)).log10();
+        assert!(
+            rolloff_6k >= 14.0,
+            "4x12 cabinet must attenuate 6 kHz buzz by >= 14 dB vs 440 Hz, got {rolloff_6k:.2} dB"
+        );
+        assert!(
+            rolloff_8k >= 22.0,
+            "4x12 cabinet must attenuate 8 kHz mosquito fizz by >= 22 dB vs 440 Hz, got {rolloff_8k:.2} dB"
+        );
     }
 
     #[test]

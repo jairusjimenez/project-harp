@@ -3110,13 +3110,29 @@ async fn run_stem_guided_full_midi_pipeline(
         if let Ok(Ok(parsed)) =
             tokio::task::spawn_blocking(move || parse_midi_file(&mid_path, &parse_opts)).await
         {
+            let has_distorted_guitar_lead = stem_kind == "guitar"
+                && guitar_timbre == GuitarTimbre::DistortedElectric
+                && parsed.tracks.iter().any(|t| {
+                    !t.is_drum && matches!(t.program, 24..=31 | 64..=67 | 80..=81)
+                });
             let mut stem_tracks: Vec<ParsedMidiTrack> = Vec::new();
             for mut tr in parsed.tracks {
                 // Drop stray drum bleed from melodic stems, and bass bleed from guitar stem
                 if tr.is_drum || (stem_kind == "guitar" && tr.preset == "bass") {
                     continue;
                 }
-                if stem_kind == "guitar"
+                // On distorted electric guitar stems, YourMT3+ often labels singing legato lead solos
+                // as Alto/Soprano Sax (64..=67) and leaks orchestral strings/organ/piano bleed.
+                if has_distorted_guitar_lead {
+                    if matches!(tr.program, 24..=31 | 64..=67 | 80..=81) {
+                        tr.program = 30;
+                        tr.preset = "guitar".to_string();
+                        tr.name = "Rock Electric Guitar".to_string();
+                        tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
+                    } else {
+                        continue;
+                    }
+                } else if stem_kind == "guitar"
                     && guitar_timbre == GuitarTimbre::AcousticNylon
                     && matches!(tr.program, 0..=7 | 24..=25)
                 {
@@ -3134,7 +3150,7 @@ async fn run_stem_guided_full_midi_pipeline(
                     tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
                 } else if stem_kind == "guitar"
                     && guitar_timbre == GuitarTimbre::DistortedElectric
-                    && matches!(tr.program, 0..=7 | 24..=31)
+                    && matches!(tr.program, 0..=7 | 24..=31 | 64..=67 | 80..=81)
                 {
                     tr.program = 30;
                     tr.preset = "guitar".to_string();

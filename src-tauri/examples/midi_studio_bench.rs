@@ -101,9 +101,9 @@ fn fx_from_preset_id(preset_id: Option<&str>) -> FxParams {
             slot("s3", FxEffectType::Reverb, 12, 28, 46, 50),
         ],
         Some("cinematic-drums") => vec![
-            slot("s1", FxEffectType::Saturator, 85, 40, 54, 56),
-            slot("s2", FxEffectType::Compressor, 100, 64, 50, 50),
-            slot("s3", FxEffectType::Reverb, 22, 46, 50, 50),
+            slot("s1", FxEffectType::Saturator, 90, 42, 74, 52),
+            slot("s2", FxEffectType::Compressor, 100, 68, 50, 50),
+            slot("s3", FxEffectType::Reverb, 24, 50, 52, 50),
         ],
         Some("sub-bass-glue") => vec![
             slot("s1", FxEffectType::Saturator, 100, 44, 62, 36),
@@ -116,15 +116,15 @@ fn fx_from_preset_id(preset_id: Option<&str>) -> FxParams {
             slot("s3", FxEffectType::Reverb, 20, 40, 62, 50),
         ],
         Some("rock-lead-amp") => vec![
-            slot("s1", FxEffectType::GuitarAmp, 100, 32, 64, 58),
-            slot("s2", FxEffectType::Eq3, 100, 44, 58, 54),
-            slot("s3", FxEffectType::PingPongDelay, 16, 42, 28, 50),
-            slot("s4", FxEffectType::Reverb, 24, 56, 52, 50),
+            slot("s1", FxEffectType::GuitarAmp, 100, 52, 52, 42),
+            slot("s2", FxEffectType::Eq3, 100, 48, 48, 44),
+            slot("s3", FxEffectType::PingPongDelay, 18, 42, 30, 50),
+            slot("s4", FxEffectType::Reverb, 30, 66, 58, 50),
         ],
         Some("electric-bass-punch") => vec![
-            slot("s1", FxEffectType::Eq3, 100, 58, 54, 42),
-            slot("s2", FxEffectType::Saturator, 65, 28, 52, 44),
-            slot("s3", FxEffectType::Compressor, 100, 56, 50, 50),
+            slot("s1", FxEffectType::Eq3, 100, 72, 42, 32),
+            slot("s2", FxEffectType::Saturator, 100, 32, 82, 32),
+            slot("s3", FxEffectType::Compressor, 100, 62, 50, 50),
         ],
         Some("orchestral-staccato") => vec![
             slot("s1", FxEffectType::Eq3, 100, 48, 58, 60),
@@ -524,11 +524,25 @@ fn main() {
             quantize_grid_beats: None,
         };
         if let Ok(parsed) = parse_midi_file(&mid_path, &parse_opts) {
+            let has_distorted_guitar_lead = stem_kind == "guitar"
+                && guitar_timbre == GuitarTimbre::DistortedElectric
+                && parsed.tracks.iter().any(|t| {
+                    !t.is_drum && matches!(t.program, 24..=31 | 64..=67 | 80..=81)
+                });
             for mut tr in parsed.tracks {
                 if tr.is_drum || (stem_kind == "guitar" && tr.preset == "bass") {
                     continue;
                 }
-                if stem_kind == "guitar"
+                if has_distorted_guitar_lead {
+                    if matches!(tr.program, 24..=31 | 64..=67 | 80..=81) {
+                        tr.program = 30;
+                        tr.preset = "guitar".to_string();
+                        tr.name = "Rock Electric Guitar".to_string();
+                        tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
+                    } else {
+                        continue;
+                    }
+                } else if stem_kind == "guitar"
                     && guitar_timbre == GuitarTimbre::AcousticNylon
                     && matches!(tr.program, 0..=7 | 24..=25)
                 {
@@ -546,7 +560,7 @@ fn main() {
                     tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
                 } else if stem_kind == "guitar"
                     && guitar_timbre == GuitarTimbre::DistortedElectric
-                    && matches!(tr.program, 0..=7 | 24..=31)
+                    && matches!(tr.program, 0..=7 | 24..=31 | 64..=67 | 80..=81)
                 {
                     tr.program = 30;
                     tr.preset = "guitar".to_string();

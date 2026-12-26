@@ -1506,9 +1506,9 @@ pub fn build_lean_distorted_guitar_sfz(upstream_sfz: &str) -> String {
     };
 
     let mut out = String::new();
-    let has_release = upstream_sfz.contains("ampeg_release=");
-    if !has_release {
-        out.push_str("<global>\nampeg_release=0.45\n");
+    let has_global = upstream_sfz.contains("<global>");
+    if !has_global {
+        out.push_str("<global>\nampeg_release=0.45\ncutoff=3400\nvolume=-6\n");
     }
 
     let mut i = 0;
@@ -1520,7 +1520,9 @@ pub fn build_lean_distorted_guitar_sfz(upstream_sfz: &str) -> String {
                     if cleaned.is_empty() {
                         continue;
                     }
-                    if cleaned.starts_with("ampeg_release=") {
+                    if cleaned == "<global>" {
+                        out.push_str("<global>\ncutoff=3400\nvolume=-6\n");
+                    } else if cleaned.starts_with("ampeg_release=") {
                         out.push_str("ampeg_release=0.45\n");
                     } else {
                         out.push_str(&cleaned);
@@ -1592,8 +1594,38 @@ pub fn build_lean_distorted_guitar_sfz(upstream_sfz: &str) -> String {
     out
 }
 
-/// Builds a Lean 21-sample Acoustic Rock Kit SFZ referencing cherry-picked
-/// `virtuosity_drums` close-mic & overhead FLACs under `virtuosity/Samples/...`.
+/// Extends the upper key limit (`hikey=45`/`46` -> `hikey=64`) on Freepats Electric Bass SFZ
+/// files so bass fills above Bb2 remain audible instead of dropping to silence.
+pub fn extend_bass_sfz_upper_range(raw: &str) -> String {
+    let mut max_hi = 0u8;
+    for line in raw.lines() {
+        for tok in line.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("hikey=") {
+                if let Ok(n) = v.parse::<u8>() {
+                    max_hi = max_hi.max(n);
+                }
+            }
+        }
+    }
+    if max_hi == 0 || max_hi >= 64 {
+        return raw.to_string();
+    }
+    let needle = format!("hikey={max_hi}");
+    let mut out = String::with_capacity(raw.len() + 8);
+    for line in raw.lines() {
+        if line.contains(&needle) {
+            out.push_str(&line.replacen(&needle, "hikey=64", 1));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Builds a Lean 20-sample Acoustic Rock Kit SFZ referencing cherry-picked
+/// `virtuosity_drums` close-mic & overhead FLACs under `virtuosity/Samples/...`,
+/// with measured peak-normalization `volume=` gains so snares, toms, and crashes punch cleanly.
 pub fn build_lean_rock_kit_sfz() -> String {
     let mut s = String::from(
         "<control>\ndefault_path=virtuosity/\n\n<global>\nloop_mode=one_shot\nampeg_attack=0.001\nampeg_release=0.45\n\n",
@@ -1604,48 +1636,48 @@ pub fn build_lean_rock_kit_sfz() -> String {
         ));
     };
 
-    // Kick (35, 36)
-    add(35, 35, 1, 85, "", "Samples/kickmic/kick/kickmic_kick_snon_vl2_rr1.flac");
-    add(35, 35, 86, 127, "", "Samples/kickmic/kick/kickmic_kick_snon_vl4_rr1.flac");
-    add(36, 36, 1, 85, "", "Samples/kickmic/kick/kickmic_kick_snon_vl2_rr1.flac");
-    add(36, 36, 86, 127, "", "Samples/kickmic/kick/kickmic_kick_snon_vl4_rr1.flac");
-    // Sidestick / Rimshot (37)
-    add(37, 37, 1, 100, "", "Samples/snaremic/snare/snaremic_snare_crossstick_vl10.flac");
-    add(37, 37, 101, 127, "", "Samples/snaremic/snare/snaremic_snare_rimshot_vl12.flac");
-    // Snare (38, 40)
-    add(38, 38, 1, 85, "", "Samples/snaremic/snare/snaremic_snare_center_vl6.flac");
-    add(38, 38, 86, 127, "", "Samples/snaremic/snare/snaremic_snare_center_vl12.flac");
-    add(40, 40, 1, 85, "", "Samples/snaremic/snare/snaremic_snare_center_vl6.flac");
-    add(40, 40, 86, 127, "", "Samples/snaremic/snare/snaremic_snare_center_vl12.flac");
+    // Kick (35, 36): vl2 peaks -20.3 dBFS, vl4 peaks -1.7 dBFS
+    add(35, 35, 1, 85, "volume=13.0\n", "Samples/kickmic/kick/kickmic_kick_snon_vl2_rr1.flac");
+    add(35, 35, 86, 127, "volume=0.5\n", "Samples/kickmic/kick/kickmic_kick_snon_vl4_rr1.flac");
+    add(36, 36, 1, 85, "volume=13.0\n", "Samples/kickmic/kick/kickmic_kick_snon_vl2_rr1.flac");
+    add(36, 36, 86, 127, "volume=0.5\n", "Samples/kickmic/kick/kickmic_kick_snon_vl4_rr1.flac");
+    // Sidestick / Rimshot (37): crossstick -16.3 dBFS, rimshot -0.1 dBFS
+    add(37, 37, 1, 100, "volume=12.0\n", "Samples/snaremic/snare/snaremic_snare_crossstick_vl10.flac");
+    add(37, 37, 101, 127, "volume=0.0\n", "Samples/snaremic/snare/snaremic_snare_rimshot_vl12.flac");
+    // Snare (38, 40): vl6 peaks -24.6 dBFS, vl12 peaks -19.2 dBFS
+    add(38, 38, 1, 85, "volume=17.5\n", "Samples/snaremic/snare/snaremic_snare_center_vl6.flac");
+    add(38, 38, 86, 127, "volume=18.0\n", "Samples/snaremic/snare/snaremic_snare_center_vl12.flac");
+    add(40, 40, 1, 85, "volume=17.5\n", "Samples/snaremic/snare/snaremic_snare_center_vl6.flac");
+    add(40, 40, 86, 127, "volume=18.0\n", "Samples/snaremic/snare/snaremic_snare_center_vl12.flac");
     // Closed / Pedal / Open Hi-Hat (42, 44, 46) with choke group=1 off_by=1
-    add(42, 42, 1, 80, "group=1\noff_by=1\n", "Samples/oh/hh/oh_hh_closed_vl2_rr1.flac");
-    add(42, 42, 81, 127, "group=1\noff_by=1\n", "Samples/oh/hh/oh_hh_closed_vl4_rr1.flac");
-    add(44, 44, 1, 127, "group=1\noff_by=1\n", "Samples/oh/hh/oh_hh_pedal_vl2_rr1.flac");
-    add(46, 46, 1, 80, "group=1\noff_by=1\nampeg_release=0.65\n", "Samples/oh/hh/oh_hh_open_vl2_rr1.flac");
-    add(46, 46, 81, 127, "group=1\noff_by=1\nampeg_release=0.65\n", "Samples/oh/hh/oh_hh_open_vl4_rr1.flac");
-    // Toms: Low (41, 43), Mid (45, 47), High (48, 50)
-    add(41, 41, 1, 85, "", "Samples/oh/ltom/oh_ltom_center_vl6.flac");
-    add(41, 41, 86, 127, "", "Samples/oh/ltom/oh_ltom_center_vl12.flac");
-    add(43, 43, 1, 85, "", "Samples/oh/ltom/oh_ltom_center_vl6.flac");
-    add(43, 43, 86, 127, "", "Samples/oh/ltom/oh_ltom_center_vl12.flac");
-    add(45, 45, 1, 85, "tune=-300\n", "Samples/oh/htom/oh_htom_center_vl6.flac");
-    add(45, 45, 86, 127, "tune=-300\n", "Samples/oh/htom/oh_htom_center_vl12.flac");
-    add(47, 47, 1, 85, "tune=-300\n", "Samples/oh/htom/oh_htom_center_vl6.flac");
-    add(47, 47, 86, 127, "tune=-300\n", "Samples/oh/htom/oh_htom_center_vl12.flac");
-    add(48, 48, 1, 85, "", "Samples/oh/htom/oh_htom_center_vl6.flac");
-    add(48, 48, 86, 127, "", "Samples/oh/htom/oh_htom_center_vl12.flac");
-    add(50, 50, 1, 85, "", "Samples/oh/htom/oh_htom_center_vl6.flac");
-    add(50, 50, 86, 127, "", "Samples/oh/htom/oh_htom_center_vl12.flac");
-    // Crash (49, 55, 57)
-    add(49, 49, 1, 80, "ampeg_release=1.20\n", "Samples/oh/crash/oh_crash_crash_vl1_rr1.flac");
-    add(49, 49, 81, 127, "ampeg_release=1.20\n", "Samples/oh/crash/oh_crash_crash_vl3_rr1.flac");
-    add(55, 55, 1, 127, "ampeg_release=1.20\n", "Samples/oh/crash/oh_crash_crash_vl1_rr1.flac");
-    add(57, 57, 1, 127, "ampeg_release=1.20\n", "Samples/oh/crash/oh_crash_crash_vl3_rr1.flac");
-    // Ride (51, 59) & Ride Bell (53)
-    add(51, 51, 1, 80, "ampeg_release=1.10\n", "Samples/oh/ride/oh_ride_ride_vl1_rr1.flac");
-    add(51, 51, 81, 127, "ampeg_release=1.10\n", "Samples/oh/ride/oh_ride_ride_vl3_rr1.flac");
-    add(53, 53, 1, 127, "ampeg_release=1.00\n", "Samples/oh/ride/oh_ride_bell_vl2_rr1.flac");
-    add(59, 59, 1, 127, "ampeg_release=1.10\n", "Samples/oh/ride/oh_ride_ride_vl3_rr1.flac");
+    add(42, 42, 1, 80, "group=1\noff_by=1\nvolume=12.0\n", "Samples/oh/hh/oh_hh_closed_vl2_rr1.flac");
+    add(42, 42, 81, 127, "group=1\noff_by=1\nvolume=4.5\n", "Samples/oh/hh/oh_hh_closed_vl4_rr1.flac");
+    add(44, 44, 1, 127, "group=1\noff_by=1\nvolume=14.0\n", "Samples/oh/hh/oh_hh_pedal_vl2_rr1.flac");
+    add(46, 46, 1, 80, "group=1\noff_by=1\nampeg_release=0.65\nvolume=10.0\n", "Samples/oh/hh/oh_hh_open_vl2_rr1.flac");
+    add(46, 46, 81, 127, "group=1\noff_by=1\nampeg_release=0.65\nvolume=-3.0\n", "Samples/oh/hh/oh_hh_open_vl4_rr1.flac");
+    // Toms: Low (41, 43) -24.2/-12.3 dBFS, Mid (45, 47) & High (48, 50) -15.6/-8.7 dBFS
+    add(41, 41, 1, 85, "volume=16.0\n", "Samples/oh/ltom/oh_ltom_center_vl6.flac");
+    add(41, 41, 86, 127, "volume=11.0\n", "Samples/oh/ltom/oh_ltom_center_vl12.flac");
+    add(43, 43, 1, 85, "volume=16.0\n", "Samples/oh/ltom/oh_ltom_center_vl6.flac");
+    add(43, 43, 86, 127, "volume=11.0\n", "Samples/oh/ltom/oh_ltom_center_vl12.flac");
+    add(45, 45, 1, 85, "tune=-300\nvolume=11.0\n", "Samples/oh/htom/oh_htom_center_vl6.flac");
+    add(45, 45, 86, 127, "tune=-300\nvolume=8.5\n", "Samples/oh/htom/oh_htom_center_vl12.flac");
+    add(47, 47, 1, 85, "tune=-300\nvolume=11.0\n", "Samples/oh/htom/oh_htom_center_vl6.flac");
+    add(47, 47, 86, 127, "tune=-300\nvolume=8.5\n", "Samples/oh/htom/oh_htom_center_vl12.flac");
+    add(48, 48, 1, 85, "volume=11.0\n", "Samples/oh/htom/oh_htom_center_vl6.flac");
+    add(48, 48, 86, 127, "volume=8.5\n", "Samples/oh/htom/oh_htom_center_vl12.flac");
+    add(50, 50, 1, 85, "volume=11.0\n", "Samples/oh/htom/oh_htom_center_vl6.flac");
+    add(50, 50, 86, 127, "volume=8.5\n", "Samples/oh/htom/oh_htom_center_vl12.flac");
+    // Crash (49, 55, 57): vl1 -28.2 dBFS, vl3 -14.7 dBFS
+    add(49, 49, 1, 80, "ampeg_release=1.20\nvolume=18.0\n", "Samples/oh/crash/oh_crash_crash_vl1_rr1.flac");
+    add(49, 49, 81, 127, "ampeg_release=1.20\nvolume=12.5\n", "Samples/oh/crash/oh_crash_crash_vl3_rr1.flac");
+    add(55, 55, 1, 127, "ampeg_release=1.20\nvolume=18.0\n", "Samples/oh/crash/oh_crash_crash_vl1_rr1.flac");
+    add(57, 57, 1, 127, "ampeg_release=1.20\nvolume=12.5\n", "Samples/oh/crash/oh_crash_crash_vl3_rr1.flac");
+    // Ride (51, 59) & Ride Bell (53): vl1 -29.3, vl3 -10.9, bell -18.7 dBFS
+    add(51, 51, 1, 80, "ampeg_release=1.10\nvolume=16.0\n", "Samples/oh/ride/oh_ride_ride_vl1_rr1.flac");
+    add(51, 51, 81, 127, "ampeg_release=1.10\nvolume=6.5\n", "Samples/oh/ride/oh_ride_ride_vl3_rr1.flac");
+    add(53, 53, 1, 127, "ampeg_release=1.00\nvolume=12.5\n", "Samples/oh/ride/oh_ride_bell_vl2_rr1.flac");
+    add(59, 59, 1, 127, "ampeg_release=1.10\nvolume=6.5\n", "Samples/oh/ride/oh_ride_ride_vl3_rr1.flac");
     s
 }
 
@@ -1966,7 +1998,8 @@ pub async fn install_sfz_pack_to_dir(
                 )
                 .await?;
                 let p = bass_dir.join(sfz_name);
-                std::fs::write(&p, &bytes).map_err(|e| e.to_string())?;
+                let extended = extend_bass_sfz_upper_range(&String::from_utf8_lossy(&bytes));
+                std::fs::write(&p, extended).map_err(|e| e.to_string())?;
                 let parsed = parse_sfz_file(&p, &bass_dir)?;
                 for r in parsed.regions {
                     if let Some(norm) = normalize_lexical_rel(&bass_dir, &r.sample) {
@@ -2621,6 +2654,46 @@ mod tests {
         assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 46 && r.hikey >= 46 && r.off_by == Some(1)), "Open Hat 46 choke");
         assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 49 && r.hikey >= 49), "Crash 49");
         assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 51 && r.hikey >= 51), "Ride 51");
+        // Virtuosity Drums close-mic FLACs peak at -19..-28 dBFS and must carry peak-normalized volume compensation
+        let snare_loud = parsed_rk
+            .regions
+            .iter()
+            .find(|r| r.lokey == 38 && r.hivel == 127)
+            .expect("Snare 38 loud");
+        assert!(
+            snare_loud.volume_db >= 14.0,
+            "Virtuosity snare must carry >= +14 dB normalization, got {}",
+            snare_loud.volume_db
+        );
+        let crash_loud = parsed_rk
+            .regions
+            .iter()
+            .find(|r| r.lokey == 49 && r.hivel == 127)
+            .expect("Crash 49 loud");
+        assert!(
+            crash_loud.volume_db >= 10.0,
+            "Virtuosity crash must carry >= +10 dB normalization, got {}",
+            crash_loud.volume_db
+        );
+        // Standalone distorted-guitar wrapper must apply cabinet cutoff + balanced volume
+        assert!(
+            parsed_dist.regions[0].cutoff.is_some_and(|c| c <= 3800.0),
+            "lean distorted guitar must tame raw DI fizz with cutoff <= 3800 Hz, got {:?}",
+            parsed_dist.regions[0].cutoff
+        );
+        assert!(
+            parsed_dist.regions[0].volume_db <= -4.0,
+            "lean distorted guitar must attenuate raw -12 dB RMS samples, got {}",
+            parsed_dist.regions[0].volume_db
+        );
+        // Electric bass upper range extension covers notes above Bb2 (MIDI 46 -> 64)
+        let bass_raw = "<region>\n lokey=40 hikey=46\n pitch_keycenter=40\n sample=samples/pick/E2.flac\n";
+        let bass_ext = extend_bass_sfz_upper_range(bass_raw);
+        let bass_path = tmp.join("bass_ext.sfz");
+        std::fs::write(&bass_path, &bass_ext).unwrap();
+        let parsed_bass = parse_sfz_file(&bass_path, &tmp).unwrap();
+        assert_eq!(parsed_bass.regions[0].hikey, 64);
+        assert_eq!(parsed_bass.regions[0].pitch_keycenter, 40);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

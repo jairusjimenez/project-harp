@@ -3050,23 +3050,37 @@ pub fn apply_installed_sfz_routing(
 ) {
     for tr in tracks.iter_mut() {
         let candidate: Option<&str> = if tr.is_drum {
-            if is_electronic_trap && installed_sfz_ids.contains("studio-drums:hard-trap") {
-                Some("studio-drums:hard-trap")
-            } else if is_electronic_trap && installed_sfz_ids.contains("studio-drums:trap-808") {
-                Some("studio-drums:trap-808")
+            if is_electronic_trap {
+                if installed_sfz_ids.contains("studio-drums:hard-trap") {
+                    Some("studio-drums:hard-trap")
+                } else if installed_sfz_ids.contains("studio-drums:trap-808") {
+                    Some("studio-drums:trap-808")
+                } else if installed_sfz_ids.contains("studio-drums:acoustic-kit") {
+                    Some("studio-drums:acoustic-kit")
+                } else if installed_sfz_ids.contains("studio-drums:rock-kit") {
+                    Some("studio-drums:rock-kit")
+                } else {
+                    None
+                }
             } else if installed_sfz_ids.contains("studio-drums:acoustic-kit") {
                 Some("studio-drums:acoustic-kit")
-            } else if installed_sfz_ids.contains("studio-drums:hard-trap") {
-                Some("studio-drums:hard-trap")
-            } else if installed_sfz_ids.contains("studio-drums:trap-808") {
-                Some("studio-drums:trap-808")
+            } else if installed_sfz_ids.contains("studio-drums:rock-kit") {
+                Some("studio-drums:rock-kit")
             } else {
                 None
             }
-        } else if tr.program == 47 {
+        } else if tr.program == 47 && tr.bank == 0 {
             if installed_sfz_ids.contains("vpo3-orchestra:timpani") {
                 tr.default_volume = tr.default_volume.min(82);
                 Some("vpo3-orchestra:timpani")
+            } else {
+                None
+            }
+        } else if matches!(tr.program, 52..=54) && tr.bank == 0 {
+            if installed_sfz_ids.contains("vpo3-orchestra:choir-mixed") {
+                tr.default_volume = tr.default_volume.min(80);
+                tr.default_sidechain_duck = tr.default_sidechain_duck.max(24);
+                Some("vpo3-orchestra:choir-mixed")
             } else {
                 None
             }
@@ -3110,11 +3124,45 @@ pub fn apply_installed_sfz_routing(
                     }
                 }
                 "guitar" => {
-                    if tr.program == 25
-                        && installed_sfz_ids.contains("meta-guitars-piano:steel-guitar")
-                    {
-                        tr.default_volume = tr.default_volume.min(80);
-                        Some("meta-guitars-piano:steel-guitar")
+                    if matches!(tr.program, 29..=31) {
+                        if installed_sfz_ids.contains("rock-band:distorted-guitar") {
+                            tr.default_volume = tr.default_volume.min(84);
+                            Some("rock-band:distorted-guitar")
+                        } else if installed_sfz_ids.contains("rock-band:clean-guitar") {
+                            tr.default_volume = tr.default_volume.min(82);
+                            Some("rock-band:clean-guitar")
+                        } else if installed_sfz_ids.contains("meta-guitars-piano:steel-guitar") {
+                            tr.default_volume = tr.default_volume.min(80);
+                            Some("meta-guitars-piano:steel-guitar")
+                        } else {
+                            None
+                        }
+                    } else if matches!(tr.program, 26..=28) {
+                        if installed_sfz_ids.contains("rock-band:clean-guitar") {
+                            tr.default_volume = tr.default_volume.min(82);
+                            Some("rock-band:clean-guitar")
+                        } else if installed_sfz_ids.contains("meta-guitars-piano:steel-guitar") {
+                            tr.default_volume = tr.default_volume.min(80);
+                            Some("meta-guitars-piano:steel-guitar")
+                        } else if installed_sfz_ids.contains("meta-guitars-piano:spanish-nylon") {
+                            tr.default_volume = tr.default_volume.min(82);
+                            Some("meta-guitars-piano:spanish-nylon")
+                        } else {
+                            None
+                        }
+                    } else if tr.program == 25 {
+                        if installed_sfz_ids.contains("meta-guitars-piano:steel-guitar") {
+                            tr.default_volume = tr.default_volume.min(80);
+                            Some("meta-guitars-piano:steel-guitar")
+                        } else if installed_sfz_ids.contains("rock-band:clean-guitar") {
+                            tr.default_volume = tr.default_volume.min(80);
+                            Some("rock-band:clean-guitar")
+                        } else if installed_sfz_ids.contains("meta-guitars-piano:spanish-nylon") {
+                            tr.default_volume = tr.default_volume.min(80);
+                            Some("meta-guitars-piano:spanish-nylon")
+                        } else {
+                            None
+                        }
                     } else if installed_sfz_ids.contains("meta-guitars-piano:spanish-nylon") {
                         tr.default_volume = tr.default_volume.min(82);
                         Some("meta-guitars-piano:spanish-nylon")
@@ -3128,8 +3176,39 @@ pub fn apply_installed_sfz_routing(
                         None
                     }
                 }
+                "bass" => {
+                    if tr.bank == HARP_STUDIO_SYNTH_BANK {
+                        None
+                    } else if tr.program == 34 {
+                        if installed_sfz_ids.contains("rock-band:picked-bass") {
+                            Some("rock-band:picked-bass")
+                        } else if installed_sfz_ids.contains("rock-band:finger-bass") {
+                            Some("rock-band:finger-bass")
+                        } else {
+                            None
+                        }
+                    } else if matches!(tr.program, 32..=37) {
+                        if installed_sfz_ids.contains("rock-band:finger-bass") {
+                            Some("rock-band:finger-bass")
+                        } else if installed_sfz_ids.contains("rock-band:picked-bass") {
+                            Some("rock-band:picked-bass")
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
                 "piano" => {
-                    if installed_sfz_ids.contains("salamander-grand:grand-piano") {
+                    if tr.program == 8 {
+                        if installed_sfz_ids.contains("vpo3-orchestra:celesta") {
+                            Some("vpo3-orchestra:celesta")
+                        } else {
+                            None
+                        }
+                    } else if matches!(tr.program, 9..=23) {
+                        None
+                    } else if installed_sfz_ids.contains("salamander-grand:grand-piano") {
                         Some("salamander-grand:grand-piano")
                     } else if installed_sfz_ids.contains("meta-guitars-piano:upright-piano") {
                         Some("meta-guitars-piano:upright-piano")
@@ -4993,5 +5072,66 @@ mod tests {
         let (spic, sust) = split_spiccato_and_sustain_strings(&high_violin);
         assert!(spic.is_empty(), "high violin melody (>= 0.35 beats) must route to Sustain");
         assert_eq!(sust.len(), 2);
+    }
+
+    #[test]
+    fn sfz_routing_separates_rock_drums_distorted_guitar_electric_bass_organ_celesta_and_choir() {
+        use crate::audio::studio_synth::STUDIO_808_BASS_PROGRAM;
+        let installed: std::collections::HashSet<String> = [
+            "studio-drums:hard-trap",
+            "studio-drums:trap-808",
+            "studio-drums:rock-kit",
+            "rock-band:distorted-guitar",
+            "rock-band:clean-guitar",
+            "rock-band:finger-bass",
+            "rock-band:picked-bass",
+            "meta-guitars-piano:spanish-nylon",
+            "meta-guitars-piano:steel-guitar",
+            "salamander-grand:grand-piano",
+            "vpo3-orchestra:choir-mixed",
+            "vpo3-orchestra:celesta",
+            "vpo3-orchestra:timpani",
+            "vpo3-orchestra:strings-sustain",
+            "vpo3-orchestra:strings-spiccato",
+            "vpo3-orchestra:brass-section",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let mut rock_tracks = vec![
+            make_test_track("Drums", "drums", true, 128, 0, Some("drums"), None),
+            make_test_track("Rock Electric Guitar", "guitar", false, 0, 30, Some("guitar"), Some("rock-lead-amp")),
+            make_test_track("Clean Electric Guitar", "guitar", false, 0, 27, Some("guitar"), Some("dreamy-guitar")),
+            make_test_track("Picked Bass", "bass", false, 0, 34, Some("bass"), Some("electric-bass-punch")),
+            make_test_track("Finger Bass", "bass", false, 0, 33, Some("bass"), Some("electric-bass-punch")),
+            make_test_track("808 Sub Bass", "bass", false, HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, Some("bass"), Some("sub-bass-glue")),
+            make_test_track("Organ", "piano", false, 0, 16, Some("other"), Some("warm-piano-hall")),
+            make_test_track("Celesta", "piano", false, 0, 8, Some("piano"), Some("warm-piano-hall")),
+            make_test_track("Choir & Voice", "strings", false, 0, 52, Some("other"), Some("cinematic-strings")),
+            make_test_track("Timpani", "drums", false, 0, 47, Some("other"), None),
+            make_test_track("Synth Pad 47", "synth", false, 1, 47, Some("other"), None),
+        ];
+
+        apply_installed_sfz_routing(&mut rock_tracks, &installed, false);
+        assert_eq!(rock_tracks[0].sfz_instrument_id.as_deref(), Some("studio-drums:rock-kit"));
+        assert_eq!(rock_tracks[1].sfz_instrument_id.as_deref(), Some("rock-band:distorted-guitar"));
+        assert_eq!(rock_tracks[2].sfz_instrument_id.as_deref(), Some("rock-band:clean-guitar"));
+        assert_eq!(rock_tracks[3].sfz_instrument_id.as_deref(), Some("rock-band:picked-bass"));
+        assert_eq!(rock_tracks[4].sfz_instrument_id.as_deref(), Some("rock-band:finger-bass"));
+        assert_eq!(rock_tracks[5].sfz_instrument_id, None, "808 sub bank must stay Studio808Synth");
+        assert_eq!(rock_tracks[6].sfz_instrument_id, None, "Organ must stay SF2 Organ, not Salamander Grand");
+        assert_eq!(rock_tracks[7].sfz_instrument_id.as_deref(), Some("vpo3-orchestra:celesta"));
+        assert_eq!(rock_tracks[8].sfz_instrument_id.as_deref(), Some("vpo3-orchestra:choir-mixed"));
+        assert_eq!(rock_tracks[9].sfz_instrument_id.as_deref(), Some("vpo3-orchestra:timpani"));
+        assert_ne!(rock_tracks[10].sfz_instrument_id.as_deref(), Some("vpo3-orchestra:timpani"));
+
+        let mut trap_tracks = vec![
+            make_test_track("Drums", "drums", true, 128, 0, Some("drums"), None),
+            make_test_track("Nylon Guitar", "guitar", false, 0, 24, Some("guitar"), Some("nylon-oud-pluck")),
+        ];
+        apply_installed_sfz_routing(&mut trap_tracks, &installed, true);
+        assert_eq!(trap_tracks[0].sfz_instrument_id.as_deref(), Some("studio-drums:hard-trap"));
+        assert_eq!(trap_tracks[1].sfz_instrument_id.as_deref(), Some("meta-guitars-piano:spanish-nylon"));
     }
 }

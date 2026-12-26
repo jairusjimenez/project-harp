@@ -720,6 +720,7 @@ export function sfzEntryToInstrumentDef(entry: SfzInstrumentEntry): InstrumentDe
     "electric-guitar": "electric-guitar",
     bass: "bass",
     strings: "strings",
+    choir: "strings",
     orchestral: "strings",
     brass: "brass",
     synth: "synth",

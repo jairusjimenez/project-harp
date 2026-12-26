@@ -3017,7 +3017,7 @@ async fn run_stem_guided_full_midi_pipeline(
             let has_rock_drums = collected_tracks
                 .iter()
                 .any(|t| t.is_drum && t.bank != HARP_STUDIO_SYNTH_BANK && t.notes.len() >= 16);
-            if has_rock_drums {
+            if has_rock_drums && bass_res.is_picked {
                 bass_res.is_808_sub = false;
                 bass_res.control_events.clear();
             }
@@ -3124,6 +3124,14 @@ async fn run_stem_guided_full_midi_pipeline(
                     tr.preset = "guitar".to_string();
                     tr.name = "Nylon Guitar".to_string();
                     tr.suggested_fx_preset = Some("nylon-oud-pluck".to_string());
+                } else if stem_kind == "guitar"
+                    && guitar_timbre == GuitarTimbre::CleanElectric
+                    && matches!(tr.program, 0..=7 | 24..=28)
+                {
+                    tr.program = 27;
+                    tr.preset = "guitar".to_string();
+                    tr.name = "Clean Electric Guitar".to_string();
+                    tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
                 } else if stem_kind == "guitar"
                     && guitar_timbre == GuitarTimbre::DistortedElectric
                     && matches!(tr.program, 0..=7 | 24..=31)

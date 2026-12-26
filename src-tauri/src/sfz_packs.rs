@@ -510,7 +510,7 @@ fn curated_instruments_for_dir(pack_id: &str, pack_dir: &Path) -> Vec<SfzInstrum
                 });
             }
             let clean_small = pack_dir.join("clean-guitar").join("EGuitarFSBS-clean bridge small 20260807.sfz");
-            let clean_full = pack_dir.join("clean-guitar").join("EGuitarFSBS-clean bridge 20220911.sfz");
+            let clean_full = pack_dir.join("clean-guitar").join("EGuitarFSBS-clean bridge 20260807.sfz");
             let clean_sfz = if clean_full.is_file() { clean_full } else { clean_small };
             if clean_sfz.is_file() {
                 entries.push(SfzInstrumentEntry {
@@ -1448,67 +1448,144 @@ fn normalize_lexical_rel(base_dir: &Path, sample_path: &Path) -> Option<String> 
 /// keeping only `_01.` samples, stripping `lorand`/`hirand` so every strike fires,
 /// and enforcing `ampeg_release=0.45`.
 pub fn build_lean_distorted_guitar_sfz(upstream_sfz: &str) -> String {
-    let mut out = String::new();
-    let mut header = String::new();
-    let mut regions: Vec<String> = Vec::new();
-    let mut cur_region: Option<String> = None;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockKind {
+        Preamble,
+        Group,
+        Region,
+    }
+    struct Block {
+        kind: BlockKind,
+        lines: Vec<String>,
+    }
+
+    let mut blocks: Vec<Block> = vec![Block {
+        kind: BlockKind::Preamble,
+        lines: Vec::new(),
+    }];
 
     for raw_line in upstream_sfz.lines() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("<region>") {
-            if let Some(prev) = cur_region.take() {
-                regions.push(prev);
-            }
-            cur_region = Some(format!("{trimmed}\n"));
-        } else if let Some(ref mut reg) = cur_region {
-            reg.push_str(trimmed);
-            reg.push('\n');
-        } else {
-            header.push_str(raw_line);
-            header.push('\n');
-        }
-    }
-    if let Some(last) = cur_region.take() {
-        regions.push(last);
-    }
-
-    if !header.contains("ampeg_release=") {
-        out.push_str("<group>\nampeg_release=0.45\n");
-    }
-    for line in header.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("ampeg_release=") {
-            out.push_str("ampeg_release=0.45\n");
-        } else if !trimmed.starts_with("lorand=") && !trimmed.starts_with("hirand=") {
-            out.push_str(line);
-            out.push('\n');
+            blocks.push(Block {
+                kind: BlockKind::Region,
+                lines: vec![trimmed.to_string()],
+            });
+        } else if trimmed.starts_with("<group>") {
+            blocks.push(Block {
+                kind: BlockKind::Group,
+                lines: vec![trimmed.to_string()],
+            });
+        } else if trimmed.starts_with("<global>")
+            || trimmed.starts_with("<control>")
+            || trimmed.starts_with("<master>")
+            || trimmed.starts_with("<curve>")
+        {
+            blocks.push(Block {
+                kind: BlockKind::Preamble,
+                lines: vec![trimmed.to_string()],
+            });
+        } else if let Some(last) = blocks.last_mut() {
+            last.lines.push(raw_line.to_string());
         }
     }
 
-    for reg in regions {
-        let sample_line = reg.lines().find(|l| l.trim().starts_with("sample="));
-        let keep = sample_line
-            .map(|l| l.contains("_01."))
-            .unwrap_or(false);
-        if !keep {
-            continue;
-        }
-        for line in reg.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("lorand=") || trimmed.starts_with("hirand=") {
-                continue;
+    let strip_rand_tokens = |line: &str| -> String {
+        line.split_whitespace()
+            .filter(|tok| !tok.starts_with("lorand=") && !tok.starts_with("hirand="))
+            .collect::<Vec<&str>>()
+            .join(" ")
+    };
+
+    let region_is_rr1 = |lines: &[String]| -> bool {
+        lines.iter().any(|l| {
+            l.split_whitespace()
+                .any(|tok| tok.starts_with("sample=") && tok.contains("_01."))
+                || (l.contains("sample=") && l.contains("_01."))
+        })
+    };
+
+    let mut out = String::new();
+    let has_release = upstream_sfz.contains("ampeg_release=");
+    if !has_release {
+        out.push_str("<global>\nampeg_release=0.45\n");
+    }
+
+    let mut i = 0;
+    while i < blocks.len() {
+        match blocks[i].kind {
+            BlockKind::Preamble => {
+                for line in &blocks[i].lines {
+                    let cleaned = strip_rand_tokens(line);
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    if cleaned.starts_with("ampeg_release=") {
+                        out.push_str("ampeg_release=0.45\n");
+                    } else {
+                        out.push_str(&cleaned);
+                        out.push('\n');
+                    }
+                }
+                i += 1;
             }
-            if trimmed.starts_with("ampeg_release=") {
-                out.push_str("ampeg_release=0.45\n");
-                continue;
+            BlockKind::Group => {
+                // Collect all regions belonging to this group until next non-Region block
+                let group_lines = &blocks[i].lines;
+                let mut j = i + 1;
+                let mut kept_regions: Vec<&[String]> = Vec::new();
+                while j < blocks.len() && blocks[j].kind == BlockKind::Region {
+                    if region_is_rr1(&blocks[j].lines) {
+                        kept_regions.push(&blocks[j].lines);
+                    }
+                    j += 1;
+                }
+                if !kept_regions.is_empty() {
+                    for line in group_lines {
+                        let cleaned = strip_rand_tokens(line);
+                        if cleaned.is_empty() {
+                            continue;
+                        }
+                        if cleaned.starts_with("ampeg_release=") {
+                            out.push_str("ampeg_release=0.45\n");
+                        } else {
+                            out.push_str(&cleaned);
+                            out.push('\n');
+                        }
+                    }
+                    for reg in kept_regions {
+                        for line in reg {
+                            let cleaned = strip_rand_tokens(line);
+                            if cleaned.is_empty() {
+                                continue;
+                            }
+                            if cleaned.starts_with("ampeg_release=") {
+                                out.push_str("ampeg_release=0.45\n");
+                            } else {
+                                out.push_str(&cleaned);
+                                out.push('\n');
+                            }
+                        }
+                    }
+                }
+                i = j;
             }
-            let filtered_tokens: Vec<&str> = line
-                .split_whitespace()
-                .filter(|tok| !tok.starts_with("lorand=") && !tok.starts_with("hirand="))
-                .collect();
-            if !filtered_tokens.is_empty() {
-                out.push_str(&filtered_tokens.join(" "));
-                out.push('\n');
+            BlockKind::Region => {
+                if region_is_rr1(&blocks[i].lines) {
+                    for line in &blocks[i].lines {
+                        let cleaned = strip_rand_tokens(line);
+                        if cleaned.is_empty() {
+                            continue;
+                        }
+                        if cleaned.starts_with("ampeg_release=") {
+                            out.push_str("ampeg_release=0.45\n");
+                        } else {
+                            out.push_str(&cleaned);
+                            out.push('\n');
+                        }
+                    }
+                }
+                i += 1;
             }
         }
     }
@@ -1528,8 +1605,10 @@ pub fn build_lean_rock_kit_sfz() -> String {
     };
 
     // Kick (35, 36)
-    add(35, 36, 1, 85, "", "Samples/kickmic/kick/kickmic_kick_snon_vl2_rr1.flac");
-    add(35, 36, 86, 127, "", "Samples/kickmic/kick/kickmic_kick_snon_vl4_rr1.flac");
+    add(35, 35, 1, 85, "", "Samples/kickmic/kick/kickmic_kick_snon_vl2_rr1.flac");
+    add(35, 35, 86, 127, "", "Samples/kickmic/kick/kickmic_kick_snon_vl4_rr1.flac");
+    add(36, 36, 1, 85, "", "Samples/kickmic/kick/kickmic_kick_snon_vl2_rr1.flac");
+    add(36, 36, 86, 127, "", "Samples/kickmic/kick/kickmic_kick_snon_vl4_rr1.flac");
     // Sidestick / Rimshot (37)
     add(37, 37, 1, 100, "", "Samples/snaremic/snare/snaremic_snare_crossstick_vl10.flac");
     add(37, 37, 101, 127, "", "Samples/snaremic/snare/snaremic_snare_rimshot_vl12.flac");
@@ -1627,13 +1706,18 @@ async fn download_hard_trap_delta(
         ("tom", "percs/perc-low-tom.wav", "samples/hard-trap/tom.wav"),
     ];
     let mut file_map = HashMap::new();
-    let pairs: Vec<(String, PathBuf)> = items
+    let mut pairs: Vec<(String, PathBuf)> = items
         .iter()
         .map(|(k, up_rel, local_rel)| {
             file_map.insert((*k).to_string(), (*local_rel).to_string());
             (format!("{base}/{up_rel}"), target_dir.join(local_rel))
         })
         .collect();
+    file_map.insert("crash".to_string(), "samples/hard-trap/crash.wav".to_string());
+    pairs.push((
+        "https://raw.githubusercontent.com/averagenative/0x808/main/samples/808/01.CY.808.wav".to_string(),
+        target_dir.join("samples/hard-trap/crash.wav"),
+    ));
     download_raw_manifest(client, target_dir, pairs, cancel, on_msg).await?;
     let sfz_text = generate_hard_trap_sfz(&file_map)?;
     std::fs::write(target_dir.join("harp_hard_trap.sfz"), sfz_text).map_err(|e| e.to_string())?;
@@ -1842,7 +1926,7 @@ pub async fn install_sfz_pack_to_dir(
             let clean_sfz_name = if q == SfzPackQuality::Lean {
                 "EGuitarFSBS-clean bridge small 20260807.sfz"
             } else {
-                "EGuitarFSBS-clean bridge 20220911.sfz"
+                "EGuitarFSBS-clean bridge 20260807.sfz"
             };
             let clean_bytes = download_bytes_with_retry(
                 &client,
@@ -2436,6 +2520,14 @@ mod tests {
         assert!(hard_sfz.contains("key=42"));
         assert!(hard_sfz.contains("key=46"));
 
+        files.insert("crash".into(), "samples/hard-trap/crash.wav".into());
+        let hard_sfz_with_crash = generate_hard_trap_sfz(&files).expect("hard trap sfz with crash");
+        assert!(
+            hard_sfz_with_crash.contains("key=49\nlovel=1\nhivel=127\nsample=samples/hard-trap/crash.wav")
+                || hard_sfz_with_crash.contains("key=49") && hard_sfz_with_crash.contains("samples/hard-trap/crash.wav"),
+            "hard-trap with crash key must route key=49 to crash.wav"
+        );
+
         let vpo_dir = tempfile_dir("vpo3_curated");
         std::fs::write(vpo_dir.join("harp_vpo3_timpani.sfz"), "<region> key=48 sample=t.wav\n").unwrap();
         let insts = curated_instruments_for_dir("vpo3-orchestra", &vpo_dir);
@@ -2494,14 +2586,16 @@ mod tests {
 
         let sample_sfz = "\
 <global>\nloop_mode=no_loop\n\
-<group>\nampeg_release=0.20\n\
-<region>\nlovel=1\nhivel=63\nlorand=0.0\nhirand=0.25\npitch_keycenter=40\nsample=E2_v1_01.flac\n\
-<region>\nlovel=1\nhivel=63\nlorand=0.25\nhirand=0.50\npitch_keycenter=40\nsample=E2_v1_02.flac\n\
-<region>\nlovel=64\nhivel=127\nlorand=0.0\nhirand=0.25\npitch_keycenter=40\nsample=E2_v2_01.flac\n";
+<group>\nlokey=35\nhikey=38\npitch_keycenter=36\nampeg_release=0.20\n\
+<region>\nlovel=1\nhivel=63\nlorand=0.0\nhirand=0.25\nsample=E2_v1_01.flac\n\
+<region>\nlovel=1\nhivel=63\nlorand=0.25\nhirand=0.50\nsample=E2_v1_02.flac\n\
+<group>\nlokey=39\nhikey=42\npitch_keycenter=40\n\
+<region>\nlovel=64\nhivel=127\nlorand=0.0\nhirand=0.25\nsample=G#2_v2_01.flac\n\
+<region>\nlovel=64\nhivel=127\nlorand=0.25\nhirand=0.50\nsample=G#2_v2_02.flac\n";
 
         let lean_sfz = build_lean_distorted_guitar_sfz(sample_sfz);
         assert!(lean_sfz.contains("E2_v1_01.flac"));
-        assert!(lean_sfz.contains("E2_v2_01.flac"));
+        assert!(lean_sfz.contains("G#2_v2_01.flac"));
         assert!(!lean_sfz.contains("E2_v1_02.flac"), "RR2 must be stripped in Lean");
         assert!(!lean_sfz.contains("lorand") && !lean_sfz.contains("hirand"), "lorand/hirand must be stripped so every strike fires");
         assert!(lean_sfz.contains("ampeg_release=0.45"));
@@ -2511,12 +2605,17 @@ mod tests {
         std::fs::write(&dist_path, &lean_sfz).unwrap();
         let parsed_dist = parse_sfz_file(&dist_path, &tmp).unwrap();
         assert_eq!(parsed_dist.regions.len(), 2);
+        let r0 = parsed_dist.regions.iter().find(|r| r.sample.to_string_lossy().contains("E2_v1_01")).unwrap();
+        let r1 = parsed_dist.regions.iter().find(|r| r.sample.to_string_lossy().contains("G#2_v2_01")).unwrap();
+        assert_eq!((r0.lokey, r0.hikey, r0.pitch_keycenter), (35, 38, 36));
+        assert_eq!((r1.lokey, r1.hikey, r1.pitch_keycenter), (39, 42, 40));
 
         let rock_kit = build_lean_rock_kit_sfz();
         let rk_path = tmp.join("harp_rock_kit.sfz");
         std::fs::write(&rk_path, &rock_kit).unwrap();
         let parsed_rk = parse_sfz_file(&rk_path, &tmp).unwrap();
-        assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 36 && r.hikey >= 36), "Kick 36");
+        let k36 = parsed_rk.regions.iter().find(|r| r.lokey <= 36 && r.hikey >= 36).expect("Kick 36");
+        assert_eq!(k36.pitch_keycenter, 36, "GM Kick 36 must have pitch_keycenter=36, not 35");
         assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 38 && r.hikey >= 38), "Snare 38");
         assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 42 && r.hikey >= 42), "Closed Hat 42");
         assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 46 && r.hikey >= 46 && r.off_by == Some(1)), "Open Hat 46 choke");

@@ -2010,7 +2010,11 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 .collect();
             let harmonic_win = 0.055 * beats_per_sec;
             for tr in &mut stage_tracks {
-                if tr.is_drum || tr.preset != "piano" || tr.program > 7 {
+                if tr.is_drum
+                    || tr.source_stem.as_deref() != Some("piano")
+                    || tr.preset != "piano"
+                    || tr.program > 7
+                {
                     continue;
                 }
                 tr.notes.retain(|pn| {
@@ -3129,7 +3133,7 @@ pub fn apply_installed_sfz_routing(
                 "guitar" => {
                     if matches!(tr.program, 29..=31) {
                         if installed_sfz_ids.contains("rock-band:distorted-guitar") {
-                            tr.default_volume = tr.default_volume.min(84);
+                            tr.default_volume = tr.default_volume.min(62);
                             Some("rock-band:distorted-guitar")
                         } else if installed_sfz_ids.contains("rock-band:clean-guitar") {
                             tr.default_volume = tr.default_volume.min(82);
@@ -5048,8 +5052,20 @@ mod tests {
 
         // Pure solo piano song (no guitar/other): 100% preserved
         let solo_map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&piano_wav, sr));
-        let solo_out = enhance_ai_midi_tracks_with_stems(vec![piano_tr], &solo_map, 120.0, 0.0, None);
+        let solo_out = enhance_ai_midi_tracks_with_stems(vec![piano_tr.clone()], &solo_map, 120.0, 0.0, None);
         assert_eq!(solo_out[0].notes.len(), 2, "solo piano song must keep all notes");
+
+        // Piano notes routed by Demucs into `other.wav` must NEVER self-prune against `oth_env`
+        let mut oth_piano = make_test_track("Grand Piano", "piano", false, 0, 0, Some("other"), Some("warm-piano-hall"));
+        oth_piano.notes = vec![
+            TranscribedNote { pitch: 60, start_beat: 4.0, duration_beats: 1.0, velocity: 90, label: "C4".into() },
+            TranscribedNote { pitch: 64, start_beat: 6.0, duration_beats: 1.0, velocity: 90, label: "E4".into() },
+        ];
+        let mut oth_map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&gtr_wav, sr));
+        oth_map.stems.insert("other".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&gtr_wav, sr)));
+        oth_map.stems.insert("piano".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&piano_wav, sr)));
+        let oth_out = enhance_ai_midi_tracks_with_stems(vec![oth_piano], &oth_map, 120.0, 0.0, None);
+        assert_eq!(oth_out[0].notes.len(), 2, "other-stem piano must never self-prune against its own stem");
     }
 
     #[test]

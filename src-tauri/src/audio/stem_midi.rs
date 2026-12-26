@@ -103,7 +103,7 @@ pub fn classify_guitar_stem_timbre(samples: &[f32], sample_rate: u32) -> GuitarT
     let median_crest_db = percentile(&active_crests, 0.50);
     let hi_mid_ratio = (sum_hi.sqrt() / sum_low.sqrt().max(1e-6)) as f32;
 
-    if median_crest_db <= 12.5 && hi_mid_ratio >= 0.52 {
+    if median_crest_db <= 12.5 && hi_mid_ratio >= 0.60 {
         GuitarTimbre::DistortedElectric
     } else if median_crest_db <= 15.0 && hi_mid_ratio >= 0.46 {
         GuitarTimbre::CleanElectric
@@ -1224,7 +1224,7 @@ mod tests {
             let env = (-local_t / 0.28).exp();
             *s = ((TAU * 293.66 * t).sin() * 0.50
                 + (TAU * 587.33 * t).sin() * 0.25
-                + (TAU * 2200.0 * t).sin() * 0.245)
+                + (TAU * 2200.0 * t).sin() * 0.26)
                 * env
                 * 0.5;
         }

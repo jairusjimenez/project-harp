@@ -446,6 +446,7 @@ fn main() {
         let (samples, sr) = load_wav_mono(&bass_wav).expect("load bass.wav");
         let mut bass_res = transcribe_bass_stem_808(&samples, sr, bpm, db_sec);
         if !is_electronic_trap
+            && bass_res.is_picked
             && collected_tracks
                 .iter()
                 .any(|t| t.is_drum && t.notes.len() >= 16)
@@ -535,6 +536,14 @@ fn main() {
                     tr.preset = "guitar".to_string();
                     tr.name = "Nylon Guitar".to_string();
                     tr.suggested_fx_preset = Some("nylon-oud-pluck".to_string());
+                } else if stem_kind == "guitar"
+                    && guitar_timbre == GuitarTimbre::CleanElectric
+                    && matches!(tr.program, 0..=7 | 24..=28)
+                {
+                    tr.program = 27;
+                    tr.preset = "guitar".to_string();
+                    tr.name = "Clean Electric Guitar".to_string();
+                    tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
                 } else if stem_kind == "guitar"
                     && guitar_timbre == GuitarTimbre::DistortedElectric
                     && matches!(tr.program, 0..=7 | 24..=31)

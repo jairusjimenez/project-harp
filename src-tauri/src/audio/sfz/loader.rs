@@ -32,6 +32,8 @@ pub enum SfzVoiceProfile {
     StringsSustain,
     StringsSpiccato,
     Brass,
+    Choir,
+    GuitarLead,
     PluckedGuitar,
     Piano,
     Drums,
@@ -55,6 +57,11 @@ pub fn infer_voice_profile(
         || combined.contains("perc")
     {
         SfzVoiceProfile::Drums
+    } else if combined.contains("choir")
+        || combined.contains("vocal")
+        || combined.contains("chorus")
+    {
+        SfzVoiceProfile::Choir
     } else if combined.contains("spicc")
         || combined.contains("pizz")
         || combined.contains("stacc")
@@ -75,6 +82,13 @@ pub fn infer_voice_profile(
         || combined.contains("tuba")
     {
         SfzVoiceProfile::Brass
+    } else if combined.contains("distorted")
+        || combined.contains("overdrive")
+        || combined.contains("rock-band")
+        || combined.contains("electric-guitar")
+        || combined.contains("eguitar")
+    {
+        SfzVoiceProfile::GuitarLead
     } else if combined.contains("guitar")
         || combined.contains("nylon")
         || combined.contains("harp")
@@ -521,5 +535,45 @@ mod tests {
             &[],
         );
         assert_ne!(prof, crate::audio::sfz::SfzVoiceProfile::Drums);
+    }
+
+    #[test]
+    fn infer_voice_profile_detects_guitar_lead_and_choir() {
+        assert_eq!(
+            infer_voice_profile(
+                "rock-band:distorted-guitar",
+                "Distorted Electric Guitar",
+                Path::new("harp_distorted_guitar.sfz"),
+                &[],
+            ),
+            SfzVoiceProfile::GuitarLead
+        );
+        assert_eq!(
+            infer_voice_profile(
+                "rock-band:clean-guitar",
+                "Clean Electric Guitar",
+                Path::new("EGuitarFSBS-clean.sfz"),
+                &[],
+            ),
+            SfzVoiceProfile::GuitarLead
+        );
+        assert_eq!(
+            infer_voice_profile(
+                "meta-guitars-piano:spanish-nylon",
+                "Spanish Nylon Guitar",
+                Path::new("nylon.sfz"),
+                &[],
+            ),
+            SfzVoiceProfile::PluckedGuitar
+        );
+        assert_eq!(
+            infer_voice_profile(
+                "vpo3-orchestra:choir-mixed",
+                "Mixed Choir (VPO 3)",
+                Path::new("choir-MIXED-normal-mod-wheel.sfz"),
+                &[],
+            ),
+            SfzVoiceProfile::Choir
+        );
     }
 }

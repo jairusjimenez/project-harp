@@ -486,6 +486,7 @@ impl SfzEngine {
                     let target = 0.040 + (1.0 - vel_norm) * 0.045;
                     (target - spec.ampeg_attack).max(0.0)
                 }
+                SfzVoiceProfile::Choir => (0.045 - spec.ampeg_attack).max(0.0),
                 SfzVoiceProfile::Brass => (1.0 - vel_norm) * 0.035,
                 SfzVoiceProfile::StringsSpiccato => rand_onset * 0.006,
                 _ => 0.0,
@@ -497,6 +498,9 @@ impl SfzEngine {
                 if let Some(&cc_val) = cc_snapshot.get(cc_num as usize) {
                     release_secs += cc_val * rel_mod;
                 }
+            }
+            if profile == SfzVoiceProfile::Choir {
+                release_secs = release_secs.max(0.35);
             }
             release_secs = release_secs.max(0.002);
 
@@ -670,6 +674,20 @@ impl SfzEngine {
                     let fade = ((elapsed_s - 0.26) / 0.39).clamp(0.0, 1.0);
                     let vib = (v.vibrato_phase * TAU).sin() * 14.0 * fade;
                     v.vibrato_phase = (v.vibrato_phase + (4.8 * frames as f32 / sr)).fract();
+                    vib
+                }
+                SfzVoiceProfile::GuitarLead => {
+                    let elapsed_s = v.note_elapsed_samples as f32 / sr;
+                    let fade = ((elapsed_s - 0.22) / 0.33).clamp(0.0, 1.0);
+                    let vib = (v.vibrato_phase * TAU).sin() * 16.0 * fade;
+                    v.vibrato_phase = (v.vibrato_phase + (5.4 * frames as f32 / sr)).fract();
+                    vib
+                }
+                SfzVoiceProfile::Choir => {
+                    let elapsed_s = v.note_elapsed_samples as f32 / sr;
+                    let fade = ((elapsed_s - 0.25) / 0.35).clamp(0.0, 1.0);
+                    let vib = (v.vibrato_phase * TAU).sin() * 8.0 * fade;
+                    v.vibrato_phase = (v.vibrato_phase + (4.5 * frames as f32 / sr)).fract();
                     vib
                 }
                 _ => 0.0,
@@ -903,15 +921,22 @@ pub(crate) fn compute_voice_cutoff_hz(
     let (min_fc, max_fc) = match profile {
         SfzVoiceProfile::StringsSustain => (4_500.0f32, 20_000.0f32),
         SfzVoiceProfile::StringsSpiccato => (5_500.0f32, 20_000.0f32),
+        SfzVoiceProfile::GuitarLead => (6_500.0f32, 18_000.0f32),
         SfzVoiceProfile::PluckedGuitar => (5_500.0f32, 20_000.0f32),
         SfzVoiceProfile::Brass => (3_500.0f32, 18_000.0f32),
+        SfzVoiceProfile::Choir => (3_200.0f32, 14_000.0f32),
         SfzVoiceProfile::Piano => (4_000.0f32, 20_000.0f32),
         SfzVoiceProfile::Drums => (8_500.0f32, 20_000.0f32),
         SfzVoiceProfile::Generic => (5_000.0f32, 20_000.0f32),
     };
     let mut cutoff = min_fc * (max_fc / min_fc).powf(dyn_drive);
     if let Some(sfz_fc) = explicit_sfz_cutoff {
-        cutoff = cutoff.min(sfz_fc);
+        if sfz_fc.is_finite() && sfz_fc > 0.0 {
+            cutoff = cutoff.min(sfz_fc);
+        }
+    }
+    if !cutoff.is_finite() {
+        cutoff = min_fc;
     }
     cutoff.clamp(200.0, sr * 0.45)
 }
@@ -1222,5 +1247,45 @@ mod tests {
         // Explicit SFZ cutoff opcode must still be honored verbatim
         let explicit_fc = compute_voice_cutoff_hz(SfzVoiceProfile::Drums, 0.9, 1.0, Some(3_000.0), sr);
         assert!((explicit_fc - 3_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn guitar_lead_and_choir_profiles_render_vibrato_and_clamp_nonfinite_cutoff() {
+        let sr = 48_000.0;
+        let lead_fc = compute_voice_cutoff_hz(SfzVoiceProfile::GuitarLead, 0.5, 1.0, None, sr);
+        assert!(lead_fc >= 6_500.0, "GuitarLead cutoff must stay >= 6.5 kHz, got {lead_fc}");
+
+        let nan_fc = compute_voice_cutoff_hz(SfzVoiceProfile::StringsSustain, 0.5, 1.0, Some(f32::NAN), sr);
+        assert!(nan_fc.is_finite() && nan_fc >= 200.0, "NaN explicit cutoff must clamp safely: {nan_fc}");
+        let inf_fc = compute_voice_cutoff_hz(SfzVoiceProfile::StringsSustain, 0.5, 1.0, Some(f32::INFINITY), sr);
+        assert!(inf_fc.is_finite() && inf_fc <= sr * 0.45, "Inf explicit cutoff must clamp below Nyquist: {inf_fc}");
+
+        // Render synthetic Choir SFZ instrument with default CC 1 = 0 (must produce audible finite stereo RMS)
+        let mut engine = SfzEngine::new();
+        let sample = make_sample(4800, 440.0, 48_000);
+        let mut spec = base_spec();
+        spec.loop_mode = SfzLoopMode::LoopContinuous;
+        spec.loop_start = Some(480);
+        spec.loop_end = Some(4320);
+        spec.ampeg_attack = 0.01;
+        spec.ampeg_release = 0.1;
+        let inst = Arc::new(SfzInstrument {
+            id: "vpo3-orchestra:choir-mixed".into(),
+            name: "Mixed Choir".into(),
+            sfz_path: std::path::PathBuf::from("choir-MIXED-normal-mod-wheel.sfz"),
+            profile: SfzVoiceProfile::Choir,
+            initial_cc: HashMap::new(),
+            curves: HashMap::new(),
+            regions: vec![SfzRegion { spec, sample }],
+            approx_ram_bytes: 0,
+        });
+        engine.set_bus_instrument(0, Some(inst));
+        engine.note_on(0, 60, 100, sr);
+
+        let mut l = vec![0.0f32; 4096];
+        let mut r = vec![0.0f32; 4096];
+        engine.render_bus_stereo(0, &mut l, &mut r, sr);
+        let rms = (l.iter().map(|&x| x * x).sum::<f32>() / l.len() as f32).sqrt();
+        assert!(rms > 0.01 && l.iter().all(|x| x.is_finite()), "Choir with CC 1 = 0 must render audible finite audio, rms={rms}");
     }
 }

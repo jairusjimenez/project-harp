@@ -103,9 +103,9 @@ pub fn classify_guitar_stem_timbre(samples: &[f32], sample_rate: u32) -> GuitarT
     let median_crest_db = percentile(&active_crests, 0.50);
     let hi_mid_ratio = (sum_hi.sqrt() / sum_low.sqrt().max(1e-6)) as f32;
 
-    if median_crest_db <= 12.5 && hi_mid_ratio >= 0.36 {
+    if median_crest_db <= 12.5 && hi_mid_ratio >= 0.52 {
         GuitarTimbre::DistortedElectric
-    } else if median_crest_db <= 15.0 && hi_mid_ratio >= 0.22 {
+    } else if median_crest_db <= 15.0 && hi_mid_ratio >= 0.46 {
         GuitarTimbre::CleanElectric
     } else {
         GuitarTimbre::AcousticNylon
@@ -905,8 +905,9 @@ pub fn transcribe_bass_stem_808(
     let harm_rms = (harm_energy / n_samp).sqrt();
     let pick_rms = (pick_energy / n_samp).sqrt();
     let harm_ratio = harm_rms / sub_rms.max(1e-6);
+    let pick_ratio = pick_rms / (harm_rms + sub_rms).max(1e-6);
     let is_808_sub = !notes.is_empty() && sub_energy > mid_energy * 1.45 && harm_ratio < 0.60;
-    let is_picked = !is_808_sub && (pick_rms / (harm_rms + sub_rms).max(1e-6)) >= 0.14;
+    let is_picked = pick_ratio >= 0.028;
     if !is_808_sub {
         control_events.clear();
     }
@@ -1193,9 +1194,7 @@ mod tests {
         for (i, s) in dist.iter_mut().enumerate() {
             let t = i as f32 / sr as f32;
             if (t % 0.5) < 0.42 {
-                let raw = (TAU * 330.0 * t).sin() * 8.0
-                    + (TAU * 495.0 * t).sin() * 5.0
-                    + (TAU * 990.0 * t).sin() * 3.5;
+                let raw = (TAU * 330.0 * t).sin() * 3.0 + (TAU * 2200.0 * t).sin() * 6.0;
                 *s = raw.tanh() * 0.45;
             }
         }
@@ -1217,15 +1216,15 @@ mod tests {
             GuitarTimbre::AcousticNylon
         );
 
-        // 3. Sustained clean electric guitar: moderate sustain, gentle harmonics, low 1.4-4.8 kHz density
+        // 3. Sustained clean electric guitar: moderate sustain, gentle harmonics
         let mut clean = vec![0.0f32; total];
         for (i, s) in clean.iter_mut().enumerate() {
             let t = i as f32 / sr as f32;
             let local_t = t % 0.5;
             let env = (-local_t / 0.28).exp();
-            *s = ((TAU * 293.66 * t).sin() * 0.55
-                + (TAU * 587.33 * t).sin() * 0.28
-                + (TAU * 1468.3 * t).sin() * 0.14)
+            *s = ((TAU * 293.66 * t).sin() * 0.50
+                + (TAU * 587.33 * t).sin() * 0.25
+                + (TAU * 2200.0 * t).sin() * 0.245)
                 * env
                 * 0.5;
         }

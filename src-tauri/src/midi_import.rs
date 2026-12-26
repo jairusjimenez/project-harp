@@ -1262,6 +1262,12 @@ pub fn sanitize_track_pitch_bends(
         })
         .collect();
     for n in notes {
+        let pre_start_reset = (n.start_beat - 0.001).max(0.0);
+        timeline.push(BendStep {
+            beat: pre_start_reset,
+            value: 8192,
+            is_reset: true,
+        });
         let reset_beat = (n.start_beat + n.duration_beats - 0.002).max(n.start_beat);
         if active_note_indices(reset_beat).len() <= 1 {
             timeline.push(BendStep {
@@ -2004,10 +2010,7 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 .collect();
             let harmonic_win = 0.055 * beats_per_sec;
             for tr in &mut stage_tracks {
-                if tr.is_drum
-                    || tr.source_stem.as_deref() != Some("piano")
-                    || matches!(tr.program, 8..=10)
-                {
+                if tr.is_drum || tr.preset != "piano" || tr.program > 7 {
                     continue;
                 }
                 tr.notes.retain(|pn| {
@@ -4899,6 +4902,9 @@ mod tests {
             TranscribedNote { pitch: 71, start_beat: 5.0, duration_beats: 1.0, velocity: 95, label: "B4".into() },
             // Note F (7.0..8.5) with wide intentional Basic Pitch bend
             TranscribedNote { pitch: 74, start_beat: 7.0, duration_beats: 1.5, velocity: 105, label: "D5".into() },
+            // Overlapping pair: Note G (9.0..10.5) bent at 9.2, Note H (9.8..11.0) starts before Note G ends
+            TranscribedNote { pitch: 76, start_beat: 9.0, duration_beats: 1.5, velocity: 100, label: "E5".into() },
+            TranscribedNote { pitch: 79, start_beat: 9.8, duration_beats: 1.2, velocity: 100, label: "G5".into() },
         ];
         let mut control_events = vec![
             TranscribedControlEvent { beat: 0.4, kind: ControlEventKind::PitchBend { value: 13653 } },
@@ -4912,6 +4918,8 @@ mod tests {
             TranscribedControlEvent { beat: 7.35, kind: ControlEventKind::PitchBend { value: 13653 } },
             TranscribedControlEvent { beat: 7.50, kind: ControlEventKind::PitchBend { value: 13653 } },
             TranscribedControlEvent { beat: 7.65, kind: ControlEventKind::PitchBend { value: 8192 } },
+            // Overlapping Note G bend before Note H starts at 9.8
+            TranscribedControlEvent { beat: 9.20, kind: ControlEventKind::PitchBend { value: 12000 } },
         ];
 
         sanitize_track_pitch_bends(&notes, &mut control_events, 120.0, true);
@@ -4955,6 +4963,11 @@ mod tests {
         assert!(
             bends.iter().any(|&(b, v)| (7.6..=8.5).contains(&b) && v == 8192),
             "wide bend must reset to 8192 before Note F ends: {bends:?}"
+        );
+        // 5. Overlapping Note H (9.8..11.0) must see a 8192 reset strictly before 9.8
+        assert!(
+            bends.iter().any(|&(b, v)| (9.79..9.80).contains(&b) && v == 8192),
+            "overlapping note start at 9.8 must reset bend to 8192: {bends:?}"
         );
     }
 

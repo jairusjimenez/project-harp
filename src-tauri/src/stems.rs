@@ -3008,12 +3008,19 @@ async fn run_stem_guided_full_midi_pipeline(
         let b_path = bass_wav.clone();
         let bpm = opts.analysis_bpm;
         let db_sec = opts.first_downbeat_sec;
-        if let Ok(Ok(bass_res)) = tokio::task::spawn_blocking(move || {
+        if let Ok(Ok(mut bass_res)) = tokio::task::spawn_blocking(move || {
             let (samples, sr) = load_wav_mono(&b_path)?;
             Ok::<_, String>(transcribe_bass_stem_808(&samples, sr, bpm, db_sec))
         })
         .await
         {
+            let has_rock_drums = collected_tracks
+                .iter()
+                .any(|t| t.is_drum && t.bank != HARP_STUDIO_SYNTH_BANK && t.notes.len() >= 16);
+            if has_rock_drums {
+                bass_res.is_808_sub = false;
+                bass_res.control_events.clear();
+            }
             if !bass_res.notes.is_empty() {
                 collected_tracks.push(build_bass_track_from_stem(bass_res));
             }

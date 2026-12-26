@@ -444,7 +444,15 @@ fn main() {
     let bass_wav = stems_dir.join("bass.wav");
     if bass_wav.is_file() {
         let (samples, sr) = load_wav_mono(&bass_wav).expect("load bass.wav");
-        let bass_res = transcribe_bass_stem_808(&samples, sr, bpm, db_sec);
+        let mut bass_res = transcribe_bass_stem_808(&samples, sr, bpm, db_sec);
+        if !is_electronic_trap
+            && collected_tracks
+                .iter()
+                .any(|t| t.is_drum && t.notes.len() >= 16)
+        {
+            bass_res.is_808_sub = false;
+            bass_res.control_events.clear();
+        }
         is_808_sub = bass_res.is_808_sub;
         println!(
             "[bench] Rust 808 bass: {} notes, {} bends, is_808_sub={is_808_sub}",
@@ -685,7 +693,7 @@ fn main() {
             for n in &tr.notes {
                 let mut cur_bend = 8192u16;
                 for ev in &tr.control_events {
-                    if ev.beat <= n.start_beat {
+                    if ev.beat < n.start_beat - 1e-6 {
                         if let project_harp_lib::audio::sequencer::ControlEventKind::PitchBend { value } = ev.kind {
                             cur_bend = value;
                         }

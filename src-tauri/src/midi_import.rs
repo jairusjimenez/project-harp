@@ -1291,6 +1291,68 @@ pub fn enhance_ai_midi_tracks(
     enhance_ai_midi_tracks_with_key(tracks, envelope, bpm, first_downbeat_sec, None)
 }
 
+/// Chord-aware string splitter: keeps simultaneous drop chords and octave-doubled leads
+/// (`|start_a - start_b| <= 0.03` beats, `duration >= 0.60` beats) in Sustain Strings
+/// while routing fast monophonic ostinatos (`duration < 0.45` or non-chord IOI `< 0.35`)
+/// to Spiccato Strings. Returns `(spiccato_notes, sustain_notes)`.
+pub fn split_spiccato_and_sustain_strings(
+    notes: &[TranscribedNote],
+) -> (Vec<TranscribedNote>, Vec<TranscribedNote>) {
+    const CHORD_WINDOW_BEATS: f64 = 0.03;
+    let mut sorted = notes.to_vec();
+    sorted.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+
+    let mut spiccato_notes = Vec::new();
+    let mut sustain_notes = Vec::new();
+    let n_len = sorted.len();
+
+    for idx in 0..n_len {
+        let n = &sorted[idx];
+        let mut prev_non_chord_ioi = 1.0f64;
+        let mut k = idx;
+        while k > 0 {
+            k -= 1;
+            let diff = (n.start_beat - sorted[k].start_beat).abs();
+            if diff > CHORD_WINDOW_BEATS {
+                prev_non_chord_ioi = diff;
+                break;
+            }
+        }
+
+        let mut next_non_chord_ioi = 1.0f64;
+        let mut m = idx + 1;
+        while m < n_len {
+            let diff = (sorted[m].start_beat - n.start_beat).abs();
+            if diff > CHORD_WINDOW_BEATS {
+                next_non_chord_ioi = diff;
+                break;
+            }
+            m += 1;
+        }
+
+        let non_chord_min_ioi = prev_non_chord_ioi.min(next_non_chord_ioi);
+        let is_spiccato = if n.duration_beats >= 0.60 {
+            false
+        } else if n.duration_beats < 0.45 {
+            true
+        } else {
+            non_chord_min_ioi < 0.35
+        };
+
+        if is_spiccato {
+            spiccato_notes.push(n.clone());
+        } else {
+            sustain_notes.push(n.clone());
+        }
+    }
+
+    (spiccato_notes, sustain_notes)
+}
+
 /// Applies AI-only expressive & mix polish to transcribed MIDI tracks:
 /// 1. Harsh GM patch softening + duplicate `(is_drum, bank, program)` merging + Solo Violin / Spiccato split
 /// 2. Ambient-intro/outro phantom drum pruning + 35 ms same-pitch drum dedup
@@ -1429,78 +1491,56 @@ pub fn enhance_ai_midi_tracks_with_key(
         }
     }
 
-    // 1b. Split lush String Ensemble (`bank = 0, program = 48`) into Solo Violin Lead + Spiccato Strings
-    // when the arrangement has both a high melodic line (>= B4 / 71) and a mid/low ostinato (<= 70).
+    // 1b. Split lush String Ensemble (`bank = 0, program = 48`) into Spiccato Strings vs. Sustain Strings
+    // using chord-aware IOI so simultaneous drop chords stay in Sustain Strings.
     if let Some(str_tr) = merged_by_key.get(&(false, 0, 48)) {
-        // Split dense strings into rhythmic Spiccato Strings vs. slower Sustain Strings
-        // (eliminating the thin GM Solo Violin #40 split).
         if str_tr.notes.len() >= 12 {
-                if let Some(mut base_str) = merged_by_key.remove(&(false, 0, 48)) {
-                    let mut spiccato_notes = Vec::new();
-                    let mut sustain_notes = Vec::new();
-                    let n_len = base_str.notes.len();
-                    for idx in 0..n_len {
-                        let prev_ioi = if idx > 0 {
-                            (base_str.notes[idx].start_beat - base_str.notes[idx - 1].start_beat).abs()
-                        } else {
-                            1.0
-                        };
-                        let next_ioi = if idx + 1 < n_len {
-                            (base_str.notes[idx + 1].start_beat - base_str.notes[idx].start_beat).abs()
-                        } else {
-                            1.0
-                        };
-                        let min_ioi = prev_ioi.min(next_ioi);
-                        let n = base_str.notes[idx].clone();
-                        if n.duration_beats < 0.55 || min_ioi < 0.30 {
-                            spiccato_notes.push(n);
-                        } else {
-                            sustain_notes.push(n);
-                        }
-                    }
+            if let Some(mut base_str) = merged_by_key.remove(&(false, 0, 48)) {
+                let (spiccato_notes, sustain_notes) =
+                    split_spiccato_and_sustain_strings(&base_str.notes);
 
-                    if !spiccato_notes.is_empty() {
-                        let spic_key = (false, 0, 45);
-                        let spic_tr = ParsedMidiTrack {
-                            name: "Spiccato Strings".to_string(),
-                            preset: "strings".to_string(),
-                            is_drum: false,
-                            bank: 0,
-                            program: 45,
-                            suggested_fx_preset: Some("orchestral-staccato".to_string()),
-                            sfz_instrument_id: None,
-                            default_sidechain_duck: 0,
-                            notes: spiccato_notes,
-                            control_events: Vec::new(),
-                            default_volume: 88,
-                            default_pan: -22,
-                        };
-                        if let Some(existing) = merged_by_key.get_mut(&spic_key) {
-                            existing.notes.extend(spic_tr.notes);
-                        } else {
-                            merged_by_key.insert(spic_key, spic_tr);
-                        }
+                if !spiccato_notes.is_empty() {
+                    let spic_key = (false, 0, 45);
+                    let spic_tr = ParsedMidiTrack {
+                        name: "Spiccato Strings".to_string(),
+                        preset: "strings".to_string(),
+                        is_drum: false,
+                        bank: 0,
+                        program: 45,
+                        suggested_fx_preset: Some("orchestral-staccato".to_string()),
+                        sfz_instrument_id: None,
+                        default_sidechain_duck: 0,
+                        notes: spiccato_notes,
+                        control_events: Vec::new(),
+                        default_volume: 88,
+                        default_pan: -22,
+                    };
+                    if let Some(existing) = merged_by_key.get_mut(&spic_key) {
+                        existing.notes.extend(spic_tr.notes);
+                    } else {
+                        merged_by_key.insert(spic_key, spic_tr);
                     }
+                }
 
-                    if !sustain_notes.is_empty() {
-                        base_str.name = "Sustain Strings".to_string();
-                        base_str.bank = 0;
-                        base_str.program = 48;
-                        base_str.suggested_fx_preset = Some("cinematic-strings".to_string());
-                        base_str.default_volume = 86;
-                        base_str.default_pan = 16;
-                        base_str.default_sidechain_duck = 28;
-                        base_str.notes = sustain_notes;
-                        let rem_key = (false, 0, 48);
-                        if let Some(existing) = merged_by_key.get_mut(&rem_key) {
-                            existing.notes.extend(base_str.notes);
-                            existing.control_events.extend(base_str.control_events);
-                        } else {
-                            merged_by_key.insert(rem_key, base_str);
-                        }
+                if !sustain_notes.is_empty() {
+                    base_str.name = "Sustain Strings".to_string();
+                    base_str.bank = 0;
+                    base_str.program = 48;
+                    base_str.suggested_fx_preset = Some("cinematic-strings".to_string());
+                    base_str.default_volume = 86;
+                    base_str.default_pan = 16;
+                    base_str.default_sidechain_duck = 28;
+                    base_str.notes = sustain_notes;
+                    let rem_key = (false, 0, 48);
+                    if let Some(existing) = merged_by_key.get_mut(&rem_key) {
+                        existing.notes.extend(base_str.notes);
+                        existing.control_events.extend(base_str.control_events);
+                    } else {
+                        merged_by_key.insert(rem_key, base_str);
                     }
                 }
             }
+        }
     }
 
     let dedup_25ms_beats = 0.025 * beats_per_sec;
@@ -3276,5 +3316,40 @@ mod tests {
         ];
         let strummed = humanize_notes_for_track(&notes, 120.0, 1.0, HumanizeStyle::GuitarStrum);
         assert!(strummed[0].start_beat < strummed[1].start_beat && strummed[1].start_beat < strummed[2].start_beat);
+    }
+
+    #[test]
+    fn string_splitter_keeps_simultaneous_drop_chords_in_sustain_and_fast_ostinatos_in_spiccato() {
+        let mk = |pitch: u8, start: f64, dur: f64| TranscribedNote {
+            pitch,
+            start_beat: start,
+            duration_beats: dur,
+            velocity: 96,
+            label: midi_to_label(pitch),
+        };
+        let mut notes = Vec::new();
+        // 4-note sustained drop chord + octave lead at Beat 0 and Beat 2 (simultaneous ioi == 0.0!)
+        for beat in [0.0, 2.0] {
+            notes.push(mk(57, beat, 1.8));
+            notes.push(mk(64, beat + 0.005, 1.8));
+            notes.push(mk(69, beat + 0.010, 1.8));
+            notes.push(mk(81, beat + 0.015, 1.8));
+        }
+        // Fast monophonic 16th-note spiccato ostinato from Beat 4..6
+        for step in 0..8 {
+            notes.push(mk(60 + (step % 3) as u8, 4.0 + step as f64 * 0.25, 0.22));
+        }
+        // Ambiguous 0.50-beat note inside a fast phrase -> Spiccato; isolated 0.52-beat chord -> Sustain
+        notes.push(mk(65, 6.0, 0.50));
+        notes.push(mk(67, 6.25, 0.20));
+        notes.push(mk(60, 10.0, 0.52));
+        notes.push(mk(67, 10.01, 0.52));
+
+        let (spic, sus) = split_spiccato_and_sustain_strings(&notes);
+        // All 8 sustained drop chord notes + 2 isolated 0.52-beat chord notes -> Sustain
+        assert_eq!(sus.len(), 10, "expected 10 sustain notes, got {}", sus.len());
+        assert_eq!(spic.len(), 10, "expected 10 spiccato notes, got {}", spic.len());
+        assert!(sus.iter().any(|n| n.pitch == 81 && n.start_beat < 0.05));
+        assert!(spic.iter().all(|n| n.duration_beats < 0.60));
     }
 }

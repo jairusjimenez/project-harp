@@ -905,8 +905,13 @@ struct SlotDsp {
     last_sr: f32,
 
     // Stereo Biquads (shared by Eq3, GuitarAmp, TapeWobble)
-    bq_l: [Biquad; 3],
-    bq_r: [Biquad; 3],
+    bq_l: [Biquad; 5],
+    bq_r: [Biquad; 5],
+
+    // GuitarAmp sustain envelope & interstage LPF state
+    amp_env: f32,
+    amp_lp_l: f32,
+    amp_lp_r: f32,
 
     // Compressor envelope
     comp_env: f32,
@@ -947,8 +952,11 @@ impl SlotDsp {
             last_p2: 255,
             last_p3: 255,
             last_sr: 0.0,
-            bq_l: [Biquad::identity(); 3],
-            bq_r: [Biquad::identity(); 3],
+            bq_l: [Biquad::identity(); 5],
+            bq_r: [Biquad::identity(); 5],
+            amp_env: 0.0,
+            amp_lp_l: 0.0,
+            amp_lp_r: 0.0,
             comp_env: 0.0,
             crush_hold_l: 0.0,
             crush_hold_r: 0.0,
@@ -975,6 +983,9 @@ impl SlotDsp {
         for b in &mut self.bq_r {
             b.reset();
         }
+        self.amp_env = 0.0;
+        self.amp_lp_l = 0.0;
+        self.amp_lp_r = 0.0;
         self.comp_env = 0.0;
         self.crush_hold_l = 0.0;
         self.crush_hold_r = 0.0;
@@ -1042,12 +1053,23 @@ impl SlotDsp {
                 self.bq_r[2].set_high_shelf(sr, 6000.0, treble_db);
             }
             FxEffectType::GuitarAmp => {
+                let drive_norm = (slot.param1.min(100) as f32) / 100.0;
                 let tone_norm = (slot.param2.min(100) as f32) / 100.0;
-                let tone_hz = 1200.0 + tone_norm * tone_norm * 6300.0;
-                self.bq_l[0].set_highpass(sr, 90.0, 0.707);
-                self.bq_r[0].set_highpass(sr, 90.0, 0.707);
-                self.bq_l[1].set_lowpass(sr, tone_hz, 0.85);
-                self.bq_r[1].set_lowpass(sr, tone_hz, 0.85);
+                let cab_norm = (slot.param3.min(100) as f32) / 100.0;
+                let mid_hump_db = 2.0 + drive_norm * 2.8;
+                let presence_db = -3.0 + tone_norm * 7.5;
+                let cab_hz = (3600.0 + cab_norm * 2000.0).min(sr * 0.44);
+
+                self.bq_l[0].set_highpass(sr, 110.0, 0.707);
+                self.bq_r[0].set_highpass(sr, 110.0, 0.707);
+                self.bq_l[1].set_peaking(sr, 780.0, 1.1, mid_hump_db);
+                self.bq_r[1].set_peaking(sr, 780.0, 1.1, mid_hump_db);
+                self.bq_l[2].set_peaking(sr, 135.0, 1.2, 2.5);
+                self.bq_r[2].set_peaking(sr, 135.0, 1.2, 2.5);
+                self.bq_l[3].set_peaking(sr, 2400.0, 0.9, presence_db);
+                self.bq_r[3].set_peaking(sr, 2400.0, 0.9, presence_db);
+                self.bq_l[4].set_lowpass(sr, cab_hz, 0.85);
+                self.bq_r[4].set_lowpass(sr, cab_hz, 0.85);
             }
             FxEffectType::TapeWobble => {
                 // Warmth rolls off highs from 16 kHz down to 2.2 kHz and adds subtle low-mid bump
@@ -1141,23 +1163,57 @@ impl SlotDsp {
 
             FxEffectType::GuitarAmp => {
                 let drive_norm = (slot.param1.min(100) as f32) / 100.0;
-                let pre_gain = 1.2 + drive_norm * drive_norm * 18.0;
-                let asym_bias = 0.08 + drive_norm * 0.18;
+                let stage1_gain = 1.1 + drive_norm * drive_norm * 9.5;
+                let stage2_gain = 0.95 + drive_norm * 1.65;
+                let asym_bias = 0.06 + drive_norm * 0.14;
                 let bias_offset = asym_bias.tanh();
-                let amp_level = 0.85 / (1.0 + drive_norm * 0.45);
+                let amp_level = 0.82 / (1.0 + drive_norm * 0.35);
+                let atk_c = (-1.0 / (0.008 * sr)).exp();
+                let rel_c = (-1.0 / (0.140 * sr)).exp();
+                let lp_c = (1.0 - (-std::f32::consts::TAU * 6500.0 / sr).exp()).clamp(0.05, 0.95);
 
                 for i in 0..frames {
                     let mix = self.next_mix(target_mix, mix_coeff);
-                    let dl = left[i];
-                    let dr = right[i];
-                    let hp_l = self.bq_l[0].process(dl);
-                    let hp_r = self.bq_r[0].process(dr);
-                    let sat_l = ((hp_l * pre_gain + asym_bias).tanh() - bias_offset) * amp_level;
-                    let sat_r = ((hp_r * pre_gain + asym_bias).tanh() - bias_offset) * amp_level;
-                    let wl = self.bq_l[1].process(sat_l);
-                    let wr = self.bq_r[1].process(sat_r);
-                    left[i] = dl + (wl - dl) * mix;
-                    right[i] = dr + (wr - dr) * mix;
+                    let dl = if left[i].is_finite() { left[i] } else { 0.0 };
+                    let dr = if right[i].is_finite() { right[i] } else { 0.0 };
+
+                    let peak = dl.abs().max(dr.abs());
+                    let env_c = if peak > self.amp_env { atk_c } else { rel_c };
+                    self.amp_env = env_c * self.amp_env + (1.0 - env_c) * peak;
+                    if self.amp_env < 1e-12 {
+                        self.amp_env = 0.0;
+                    }
+                    let sustain = 1.0 + drive_norm * 1.2 * (0.12 / (self.amp_env + 0.08)).clamp(0.35, 1.5);
+
+                    let hp_l = self.bq_l[0].process(dl * sustain);
+                    let pre_l = self.bq_l[1].process(hp_l);
+                    let hp_r = self.bq_r[0].process(dr * sustain);
+                    let pre_r = self.bq_r[1].process(hp_r);
+
+                    let s1_l = (pre_l * stage1_gain + asym_bias).tanh() - bias_offset;
+                    let s1_r = (pre_r * stage1_gain + asym_bias).tanh() - bias_offset;
+
+                    self.amp_lp_l += lp_c * (s1_l - self.amp_lp_l);
+                    self.amp_lp_r += lp_c * (s1_r - self.amp_lp_r);
+                    if self.amp_lp_l.abs() < 1e-12 {
+                        self.amp_lp_l = 0.0;
+                    }
+                    if self.amp_lp_r.abs() < 1e-12 {
+                        self.amp_lp_r = 0.0;
+                    }
+
+                    let s2_l = (self.amp_lp_l * stage2_gain).tanh() * amp_level;
+                    let s2_r = (self.amp_lp_r * stage2_gain).tanh() * amp_level;
+
+                    let c2_l = self.bq_l[2].process(s2_l);
+                    let c3_l = self.bq_l[3].process(c2_l);
+                    let cab_l = self.bq_l[4].process(c3_l);
+                    let c2_r = self.bq_r[2].process(s2_r);
+                    let c3_r = self.bq_r[3].process(c2_r);
+                    let cab_r = self.bq_r[4].process(c3_r);
+
+                    left[i] = (dl + (cab_l - dl) * mix).clamp(-2.0, 2.0);
+                    right[i] = (dr + (cab_r - dr) * mix).clamp(-2.0, 2.0);
                 }
             }
 
@@ -2279,5 +2335,88 @@ mod tests {
         }
         assert!(tail_energy > 0.05, "expected lush FDN tail, got {tail_energy}");
         assert!(max_diff > 0.005, "expected stereo decorrelation, got {max_diff}");
+    }
+
+    #[test]
+    fn guitar_amp_cabinet_attenuates_harsh_highs_and_sustains_cleanly() {
+        let sr = 48_000.0;
+        let run_sine = |freq: f32, drive: u8, tone: u8, cab: u8| -> (f32, f32) {
+            let mut chain = TrackFxChain::new();
+            chain.set_params(
+                &single_slot_params(FxSlot {
+                    id: "amp".into(),
+                    effect: FxEffectType::GuitarAmp,
+                    enabled: true,
+                    mix: 100,
+                    param1: drive,
+                    param2: tone,
+                    param3: cab,
+                }),
+                sr,
+            );
+            let mut l: Vec<f32> = (0..4096)
+                .map(|i| (2.0 * PI * freq * (i as f32) / sr).sin() * 0.35)
+                .collect();
+            let mut r = l.clone();
+            chain.process_block(&mut l, &mut r, sr, 120.0);
+            let tail = &l[1024..];
+            let rms = (tail.iter().map(|&x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
+            let peak = l.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+            (rms, peak)
+        };
+
+        let (rms_440, _) = run_sine(440.0, 32, 64, 58);
+        let (rms_8k, _) = run_sine(8000.0, 32, 64, 58);
+        let db_diff = 20.0 * (rms_440 / rms_8k.max(1e-6)).log10();
+        assert!(
+            db_diff >= 8.0,
+            "4x12 cabinet must attenuate 8 kHz fizz by >= 8 dB vs 440 Hz (got {db_diff:.2} dB)"
+        );
+
+        let (rms_5k_dark, _) = run_sine(5000.0, 32, 64, 0);
+        let (rms_5k_bright, _) = run_sine(5000.0, 32, 64, 100);
+        let cab_span_db = 20.0 * (rms_5k_bright / rms_5k_dark.max(1e-6)).log10();
+        assert!(
+            cab_span_db >= 4.0,
+            "param3 Cabinet knob must shape 5 kHz cabinet rolloff by >= 4 dB (got {cab_span_db:.2} dB)"
+        );
+
+        let (rms_hg, peak_hg) = run_sine(440.0, 85, 60, 55);
+        assert!(rms_hg > 0.10, "high-gain amp must sustain cleanly, rms={rms_hg}");
+        assert!(peak_hg <= 1.2, "high-gain peak must stay <= 1.2, peak={peak_hg}");
+    }
+
+    #[test]
+    fn guitar_amp_handles_extreme_params_and_recovers_from_nan_input() {
+        let sr = 48_000.0;
+        let mut chain = TrackFxChain::new();
+        chain.set_params(
+            &single_slot_params(FxSlot {
+                id: "amp".into(),
+                effect: FxEffectType::GuitarAmp,
+                enabled: true,
+                mix: 100,
+                param1: 100,
+                param2: 100,
+                param3: 100,
+            }),
+            sr,
+        );
+        let mut l = vec![0.4f32; 2600];
+        l[100] = f32::NAN;
+        l[101] = f32::INFINITY;
+        l[102] = f32::NEG_INFINITY;
+        for s in &mut l[200..] {
+            *s = 0.0;
+        }
+        let mut r = l.clone();
+        chain.process_block(&mut l, &mut r, sr, 120.0);
+
+        for (idx, (&sl, &sr_s)) in l[120..].iter().zip(r[120..].iter()).enumerate() {
+            assert!(sl.is_finite() && sr_s.is_finite(), "non-finite sample at +{idx}");
+            assert!(sl.abs() <= 2.0 && sr_s.abs() <= 2.0, "unbounded sample at +{idx}: {sl}/{sr_s}");
+        }
+        let end_rms = (l[2400..].iter().map(|&x| x * x).sum::<f32>() / 200.0).sqrt();
+        assert!(end_rms < 1e-3, "expected clean decay to 0.0 on silence, end_rms={end_rms}");
     }
 }

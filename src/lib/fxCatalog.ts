@@ -164,10 +164,11 @@ export const FX_EFFECT_CATALOG: FxEffectMeta[] = [
     defaultMix: 100,
     defaultParam1: 55,
     defaultParam2: 60,
-    defaultParam3: 50,
+    defaultParam3: 58,
     params: [
       { key: "param1", label: "Drive", min: 0, max: 100, format: formatPct },
       { key: "param2", label: "Tone", min: 0, max: 100, format: formatPct },
+      { key: "param3", label: "Cabinet", min: 0, max: 100, format: formatPct },
     ],
   },
 
@@ -554,6 +555,27 @@ export const FX_PRESETS: FxPresetDefinition[] = [
       { effect: "eq3", mix: 100, param1: 44, param2: 54, param3: 60 },
       { effect: "pingPongDelay", mix: 8, param1: 38, param2: 24 },
       { effect: "reverb", mix: 20, param1: 40, param2: 62 },
+    ],
+  },
+  {
+    id: "rock-lead-amp",
+    name: "Rock Lead Amp",
+    tagline: "Cascaded tube sustain + 4x12 cabinet + stereo delay & hall",
+    slots: [
+      { effect: "guitarAmp", mix: 100, param1: 32, param2: 64, param3: 58 },
+      { effect: "eq3", mix: 100, param1: 44, param2: 58, param3: 54 },
+      { effect: "pingPongDelay", mix: 16, param1: 42, param2: 28 },
+      { effect: "reverb", mix: 24, param1: 56, param2: 52 },
+    ],
+  },
+  {
+    id: "electric-bass-punch",
+    name: "Electric Bass Punch",
+    tagline: "Tight low-end body + harmonic grit + studio compressor",
+    slots: [
+      { effect: "eq3", mix: 100, param1: 58, param2: 54, param3: 42 },
+      { effect: "saturator", mix: 65, param1: 28, param2: 52, param3: 44 },
+      { effect: "compressor", mix: 100, param1: 56, param2: 50 },
     ],
   },
   {

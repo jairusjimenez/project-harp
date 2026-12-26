@@ -21,7 +21,8 @@ use project_harp_lib::audio::fx::{FxEffectType, FxParams, FxSlot};
 use project_harp_lib::audio::sequencer::{ScheduledControlEvent, ScheduledNote};
 use project_harp_lib::audio::sfz::SfzRegistry;
 use project_harp_lib::audio::stem_midi::{
-    detect_drum_active_window, transcribe_bass_stem_808, transcribe_drum_stem_hybrid,
+    classify_guitar_stem_timbre, detect_drum_active_window, transcribe_bass_stem_808,
+    transcribe_drum_stem_hybrid, GuitarTimbre,
 };
 use project_harp_lib::audio::studio_synth::{
     HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, STUDIO_TRAP_DRUMS_PROGRAM,
@@ -48,6 +49,7 @@ struct TrackSummary {
     bank: u16,
     program: u8,
     fx_preset: Option<String>,
+    sfz_instrument_id: Option<String>,
     volume: u8,
     pan: i8,
     note_count: usize,
@@ -64,8 +66,11 @@ struct BenchSummary {
     rendered_duration_secs: f64,
     is_electronic_trap_drums: bool,
     is_808_sub_bass: bool,
+    guitar_timbre: String,
     total_notes: usize,
     pitch_bend_events: usize,
+    stuck_pitch_bends: usize,
+    poly_overlap_bends: usize,
     drum_hits_0_15s: usize,
     drum_hits_16_33s: usize,
     drum_hits_34_47s: usize,
@@ -109,6 +114,17 @@ fn fx_from_preset_id(preset_id: Option<&str>) -> FxParams {
             slot("s1", FxEffectType::Eq3, 100, 44, 54, 60),
             slot("s2", FxEffectType::PingPongDelay, 8, 38, 24, 50),
             slot("s3", FxEffectType::Reverb, 20, 40, 62, 50),
+        ],
+        Some("rock-lead-amp") => vec![
+            slot("s1", FxEffectType::GuitarAmp, 100, 32, 64, 58),
+            slot("s2", FxEffectType::Eq3, 100, 44, 58, 54),
+            slot("s3", FxEffectType::PingPongDelay, 16, 42, 28, 50),
+            slot("s4", FxEffectType::Reverb, 24, 56, 52, 50),
+        ],
+        Some("electric-bass-punch") => vec![
+            slot("s1", FxEffectType::Eq3, 100, 58, 54, 42),
+            slot("s2", FxEffectType::Saturator, 65, 28, 52, 44),
+            slot("s3", FxEffectType::Compressor, 100, 56, 50, 50),
         ],
         Some("orchestral-staccato") => vec![
             slot("s1", FxEffectType::Eq3, 100, 48, 58, 60),
@@ -235,11 +251,17 @@ fn compute_audio_metrics(wav_path: &Path) -> AudioMetrics {
     }
 }
 
-fn print_audio_gates(out_wav: &Path, mix_wav: &Path, drum_hits_0_15s: usize) {
+fn print_audio_gates(
+    out_wav: &Path,
+    mix_wav: &Path,
+    drum_hits_0_15s: usize,
+    stuck_pitch_bends: usize,
+    poly_overlap_bends: usize,
+) {
     let orig = compute_audio_metrics(mix_wav);
     let rend = compute_audio_metrics(out_wav);
     println!(
-        "[GATES] drum_hits_0_15s={drum_hits_0_15s} | RMS={:.2} dBFS (orig {:.2}) | Peak={:.2} dBFS | NaNs={}",
+        "[GATES] drum_hits_0_15s={drum_hits_0_15s} | stuck_bends={stuck_pitch_bends} | poly_bends={poly_overlap_bends} | RMS={:.2} dBFS (orig {:.2}) | Peak={:.2} dBFS | NaNs={}",
         rend.rms_db, orig.rms_db, rend.peak_db, rend.nans
     );
     println!(
@@ -293,6 +315,7 @@ fn main() {
         rt.block_on(async {
             let existing = list_sfz_packs_in_dir(&target_dir);
             for pack_id in [
+                "rock-band",
                 "vpo3-orchestra",
                 "vsco2-orchestra",
                 "meta-guitars-piano",
@@ -429,14 +452,18 @@ fn main() {
             bass_res.control_events.len()
         );
         if !bass_res.notes.is_empty() {
-            let (bank, program, name) = if is_808_sub {
+            let (bank, program, name, fx_preset, vol) = if is_808_sub {
                 (
                     HARP_STUDIO_SYNTH_BANK,
                     STUDIO_808_BASS_PROGRAM,
                     "808 Sub Bass",
+                    "sub-bass-glue",
+                    82,
                 )
+            } else if bass_res.is_picked {
+                (0, 34, "Picked Bass", "electric-bass-punch", 78)
             } else {
-                (0, 33, "Finger Bass")
+                (0, 33, "Finger Bass", "electric-bass-punch", 78)
             };
             collected_tracks.push(ParsedMidiTrack {
                 name: name.to_string(),
@@ -444,18 +471,28 @@ fn main() {
                 is_drum: false,
                 bank,
                 program,
-                suggested_fx_preset: Some("sub-bass-glue".to_string()),
+                suggested_fx_preset: Some(fx_preset.to_string()),
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
                 source_stem: Some("bass".to_string()),
                 notes: bass_res.notes,
                 control_events: bass_res.control_events,
-                default_volume: 82,
+                default_volume: vol,
                 default_pan: 0,
             });
         }
     }
+
+    let guitar_wav = stems_dir.join("guitar.wav");
+    let guitar_timbre = if guitar_wav.is_file() {
+        load_wav_mono(&guitar_wav)
+            .map(|(s, sr)| classify_guitar_stem_timbre(&s, sr))
+            .unwrap_or(GuitarTimbre::AcousticNylon)
+    } else {
+        GuitarTimbre::AcousticNylon
+    };
+    println!("[bench] Guitar timbre: {guitar_timbre:?}");
 
     // 3. Melodic stem MIDIs from YourMT3+
     for (stem_kind, mid_name, min_notes) in [
@@ -482,11 +519,22 @@ fn main() {
                 if tr.is_drum || (stem_kind == "guitar" && tr.preset == "bass") {
                     continue;
                 }
-                if stem_kind == "guitar" && matches!(tr.program, 0..=7 | 24..=25) {
+                if stem_kind == "guitar"
+                    && guitar_timbre == GuitarTimbre::AcousticNylon
+                    && matches!(tr.program, 0..=7 | 24..=25)
+                {
                     tr.program = 24;
                     tr.preset = "guitar".to_string();
                     tr.name = "Nylon Guitar".to_string();
                     tr.suggested_fx_preset = Some("nylon-oud-pluck".to_string());
+                } else if stem_kind == "guitar"
+                    && guitar_timbre == GuitarTimbre::DistortedElectric
+                    && matches!(tr.program, 0..=7 | 24..=31)
+                {
+                    tr.program = 30;
+                    tr.preset = "guitar".to_string();
+                    tr.name = "Rock Electric Guitar".to_string();
+                    tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
                 } else if stem_kind == "piano" && !tr.name.to_ascii_lowercase().contains("bell") {
                     tr.name = format!("Piano / {}", tr.name);
                 } else if stem_kind == "vocals" {
@@ -521,7 +569,7 @@ fn main() {
                         others.push(t);
                     }
                 }
-                let fused_guitar = fuse_guitar_transcriptions(ym_guitar, &bp_parsed.tracks, bpm, project_harp_lib::audio::stem_midi::GuitarTimbre::AcousticNylon);
+                let fused_guitar = fuse_guitar_transcriptions(ym_guitar, &bp_parsed.tracks, bpm, guitar_timbre);
                 println!("[bench] Fused Basic Pitch guitar -> {} track(s)", fused_guitar.len());
                 collected_tracks = others;
                 collected_tracks.extend(fused_guitar);
@@ -599,6 +647,8 @@ fn main() {
     let mut intro_melodic_notes_0_15s = 0usize;
     let mut outro_melodic_notes_last_20s = 0usize;
     let mut pitch_bend_events = 0usize;
+    let mut stuck_pitch_bends = 0usize;
+    let mut poly_overlap_bends = 0usize;
     let mut sax_tracks = 0usize;
     let mut total_notes = 0usize;
     let mut track_summaries = Vec::new();
@@ -612,6 +662,40 @@ fn main() {
             .iter()
             .filter(|c| matches!(c.kind, project_harp_lib::audio::sequencer::ControlEventKind::PitchBend { .. }))
             .count();
+        if !tr.is_drum {
+            let mut last_bend = 8192u16;
+            for ev in &tr.control_events {
+                if let project_harp_lib::audio::sequencer::ControlEventKind::PitchBend { value } = ev.kind {
+                    last_bend = value;
+                    if value != 8192 {
+                        let active_cnt = tr
+                            .notes
+                            .iter()
+                            .filter(|n| n.start_beat <= ev.beat + 1e-4 && ev.beat < n.start_beat + n.duration_beats - 0.005)
+                            .count();
+                        if active_cnt >= 2 {
+                            poly_overlap_bends += 1;
+                        }
+                    }
+                }
+            }
+            if last_bend != 8192 {
+                stuck_pitch_bends += 1;
+            }
+            for n in &tr.notes {
+                let mut cur_bend = 8192u16;
+                for ev in &tr.control_events {
+                    if ev.beat <= n.start_beat {
+                        if let project_harp_lib::audio::sequencer::ControlEventKind::PitchBend { value } = ev.kind {
+                            cur_bend = value;
+                        }
+                    }
+                }
+                if cur_bend != 8192 {
+                    stuck_pitch_bends += 1;
+                }
+            }
+        }
         if tr.is_drum {
             drum_hits_0_15s += count_in_secs(tr, 0.0, 15.0);
             drum_hits_16_33s += count_in_secs(tr, 16.0, 33.0);
@@ -631,6 +715,7 @@ fn main() {
             bank: tr.bank,
             program: tr.program,
             fx_preset: tr.suggested_fx_preset.clone(),
+            sfz_instrument_id: tr.sfz_instrument_id.clone(),
             volume: tr.default_volume,
             pan: tr.default_pan,
             note_count: tr.notes.len(),
@@ -704,7 +789,13 @@ fn main() {
     )
     .expect("render_mixdown_to_wav_with_sfz");
 
-    print_audio_gates(&out_wav, &mix_wav, drum_hits_0_15s);
+    print_audio_gates(
+        &out_wav,
+        &mix_wav,
+        drum_hits_0_15s,
+        stuck_pitch_bends,
+        poly_overlap_bends,
+    );
 
     let summary = BenchSummary {
         bpm,
@@ -713,8 +804,11 @@ fn main() {
         rendered_duration_secs,
         is_electronic_trap_drums: is_electronic_trap,
         is_808_sub_bass: is_808_sub,
+        guitar_timbre: format!("{guitar_timbre:?}"),
         total_notes,
         pitch_bend_events,
+        stuck_pitch_bends,
+        poly_overlap_bends,
         drum_hits_0_15s,
         drum_hits_16_33s,
         drum_hits_34_47s,

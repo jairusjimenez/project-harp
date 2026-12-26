@@ -8,6 +8,7 @@
 
 use crate::audio::analysis::TranscribedNote;
 use crate::audio::clips::load_wav_mono;
+use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::Path;
 
@@ -151,6 +152,7 @@ impl AudioDynamicsEnvelope {
         let mut full = Vec::with_capacity(num_frames);
 
         let mut lp = Biquad::lowpass(200.0, sr as f32);
+        let mut lp_mid = Biquad::lowpass(2500.0, sr as f32);
         let mut hp = Biquad::highpass(2500.0, sr as f32);
 
         for chunk in samples.chunks(hop) {
@@ -163,7 +165,7 @@ impl AudioDynamicsEnvelope {
                 let x = if raw.is_finite() { raw } else { 0.0 };
                 let l = lp.process(x);
                 let h = hp.process(x);
-                let m = x - l - h;
+                let m = lp_mid.process(x - l);
 
                 sum_low += (l as f64) * (l as f64);
                 sum_mid += (m as f64) * (m as f64);
@@ -251,6 +253,167 @@ impl AudioDynamicsEnvelope {
             time_sec + 0.045,
         );
         norm < threshold_ratio.clamp(0.0, 1.0)
+    }
+
+    pub fn p95_full(&self) -> f32 {
+        if self.p95_full.is_finite() {
+            self.p95_full
+        } else {
+            0.0
+        }
+    }
+
+    /// Mean linear RMS across active frames where `full[i] >= p95_full * 0.25`.
+    pub fn active_rms(&self) -> f32 {
+        if self.is_silent || self.full.is_empty() || self.p95_full <= SILENT_RMS_FLOOR {
+            return 0.0;
+        }
+        let thresh = self.p95_full * 0.25;
+        let mut acc = 0.0f64;
+        let mut count = 0usize;
+        for &v in &self.full {
+            if v.is_finite() && v >= thresh {
+                acc += v as f64;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            0.0
+        } else {
+            (acc / count as f64) as f32
+        }
+    }
+
+    /// Unnormalized mean linear RMS in `[start_sec, end_sec]` (`0.0` when empty/silent, always finite).
+    pub fn raw_rms(&self, band: DynamicsBand, start_sec: f64, end_sec: f64) -> f32 {
+        if self.is_silent || self.full.is_empty() {
+            return 0.0;
+        }
+        let series = match band {
+            DynamicsBand::Low => &self.low,
+            DynamicsBand::Mid => &self.mid,
+            DynamicsBand::High => &self.high,
+            DynamicsBand::Full => &self.full,
+        };
+        if series.is_empty() {
+            return 0.0;
+        }
+        let lo_sec = start_sec.min(end_sec).max(0.0);
+        let hi_sec = start_sec.max(end_sec).max(lo_sec);
+        let last_idx = series.len() - 1;
+        let i0 = ((lo_sec / self.hop_secs).floor() as usize).min(last_idx);
+        let i1 = ((hi_sec / self.hop_secs).ceil() as usize).min(last_idx);
+
+        let mut acc = 0.0f64;
+        let mut count = 0usize;
+        for &v in &series[i0..=i1] {
+            if v.is_finite() {
+                acc += v as f64;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            0.0
+        } else {
+            let avg = (acc / count as f64) as f32;
+            if avg.is_finite() { avg } else { 0.0 }
+        }
+    }
+
+    /// Normalized `[low, mid, high]` energy shares over active frames (`[0.33, 0.34, 0.33]` when silent).
+    pub fn band_shares(&self) -> [f32; 3] {
+        if self.is_silent || self.full.is_empty() || self.p95_full <= SILENT_RMS_FLOOR {
+            return [0.33, 0.34, 0.33];
+        }
+        let thresh = self.p95_full * 0.25;
+        let mut e_low = 0.0f64;
+        let mut e_mid = 0.0f64;
+        let mut e_high = 0.0f64;
+        for i in 0..self.full.len() {
+            if self.full[i] >= thresh {
+                let l = self.low[i] as f64;
+                let m = self.mid[i] as f64;
+                let h = self.high[i] as f64;
+                e_low += l * l;
+                e_mid += m * m;
+                e_high += h * h;
+            }
+        }
+        let total = e_low + e_mid + e_high;
+        if !total.is_finite() || total <= 1e-12 {
+            return [0.33, 0.34, 0.33];
+        }
+        [
+            (e_low / total) as f32,
+            (e_mid / total) as f32,
+            (e_high / total) as f32,
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StemAudioProfile {
+    pub envelope: AudioDynamicsEnvelope,
+    pub active_rms: f32,
+    pub p95_rms: f32,
+    pub band_shares: [f32; 3],
+}
+
+impl StemAudioProfile {
+    pub fn from_envelope(envelope: AudioDynamicsEnvelope) -> Self {
+        let active_rms = envelope.active_rms();
+        let p95_rms = envelope.p95_full();
+        let band_shares = envelope.band_shares();
+        Self {
+            envelope,
+            active_rms,
+            p95_rms,
+            band_shares,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StemDynamicsMap {
+    pub mix: AudioDynamicsEnvelope,
+    pub stems: HashMap<String, StemAudioProfile>,
+}
+
+impl StemDynamicsMap {
+    pub fn from_mix_only(mix: AudioDynamicsEnvelope) -> Self {
+        Self {
+            mix,
+            stems: HashMap::new(),
+        }
+    }
+
+    pub fn from_mix_and_stems(mix_wav: &Path, stem_paths: &[(&str, &Path)]) -> Result<Self, String> {
+        let mix = AudioDynamicsEnvelope::from_wav_path(mix_wav)?;
+        let mut stems = HashMap::new();
+        for &(name, path) in stem_paths {
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(env) = AudioDynamicsEnvelope::from_wav_path(path) {
+                stems.insert(name.to_string(), StemAudioProfile::from_envelope(env));
+            }
+        }
+        Ok(Self { mix, stems })
+    }
+
+    pub fn envelope_for(&self, stem: Option<&str>) -> &AudioDynamicsEnvelope {
+        if let Some(name) = stem {
+            if let Some(profile) = self.stems.get(name) {
+                if !profile.envelope.is_silent {
+                    return &profile.envelope;
+                }
+            }
+        }
+        &self.mix
+    }
+
+    pub fn stem_profile(&self, stem: Option<&str>) -> Option<&StemAudioProfile> {
+        stem.and_then(|name| self.stems.get(name))
     }
 }
 
@@ -541,5 +704,48 @@ mod tests {
             !post_release_surge,
             "CC 11 must not surge upward immediately after note_off: {curve:?}"
         );
+    }
+
+    #[test]
+    fn stem_profile_measures_band_shares_and_active_rms() {
+        let sr = 48_000u32;
+        let n = sr as usize;
+        let sub: Vec<f32> = (0..n)
+            .map(|i| 0.5 * (2.0 * PI * 60.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let bright: Vec<f32> = (0..n)
+            .map(|i| 0.4 * (2.0 * PI * 5_000.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        let sub_env = AudioDynamicsEnvelope::from_samples(&sub, sr);
+        let bright_env = AudioDynamicsEnvelope::from_samples(&bright, sr);
+
+        assert!(sub_env.p95_full() > 0.30);
+        assert!(sub_env.active_rms() > 0.30);
+        assert!(sub_env.band_shares()[0] > 0.70, "60Hz should dominate Low band");
+        assert!(bright_env.band_shares()[2] > 0.70, "5kHz should dominate High band");
+        let sum: f32 = bright_env.band_shares().iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn stem_dynamics_map_handles_silent_and_missing_stems_without_nan() {
+        let sr = 48_000u32;
+        let mix_samples: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.4 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let silent = vec![0.0f32; sr as usize];
+
+        let mix_env = AudioDynamicsEnvelope::from_samples(&mix_samples, sr);
+        let silent_profile = StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&silent, sr));
+        assert_eq!(silent_profile.p95_rms, 0.0);
+        assert_eq!(silent_profile.active_rms, 0.0);
+        assert!(silent_profile.band_shares.iter().all(|v| v.is_finite()));
+
+        let mut map = StemDynamicsMap::from_mix_only(mix_env);
+        map.stems.insert("piano".to_string(), silent_profile);
+        // Missing stem falls back to mix envelope; silent stem profile stays finite
+        assert!(map.envelope_for(Some("nonexistent")).p95_full() > 0.2);
+        assert!(map.envelope_for(Some("piano")).raw_rms(DynamicsBand::Mid, 0.0, 0.5).is_finite());
     }
 }

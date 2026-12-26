@@ -32,6 +32,7 @@ pub enum SfzPackQuality {
 pub enum SfzPackStatus {
     NotInstalled,
     Installed,
+    UpdateAvailable,
     Corrupt,
     Missing,
 }
@@ -95,10 +96,16 @@ struct PackSettingsFile {
     storage_dir: Option<String>,
 }
 
+fn default_schema_v1() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct InstalledManifest {
+pub(crate) struct InstalledManifest {
     pack_id: String,
     quality: SfzPackQuality,
+    #[serde(default = "default_schema_v1")]
+    schema_version: u32,
     files: Vec<(String, u64)>,
 }
 
@@ -119,6 +126,7 @@ struct CuratedPackDef {
     homepage_url: &'static str,
     lean_approx_bytes: u64,
     full_approx_bytes: u64,
+    current_schema_version: u32,
 }
 
 const CURATED_PACKS: &[CuratedPackDef] = &[
@@ -131,6 +139,7 @@ const CURATED_PACKS: &[CuratedPackDef] = &[
         homepage_url: "https://github.com/sgossner/VSCO-2-CE",
         lean_approx_bytes: 295 * 1024 * 1024,
         full_approx_bytes: 2_300 * 1024 * 1024,
+        current_schema_version: 1,
     },
     CuratedPackDef {
         id: "meta-guitars-piano",
@@ -141,6 +150,7 @@ const CURATED_PACKS: &[CuratedPackDef] = &[
         homepage_url: "https://github.com/facebookincubator/Meta-open-sound",
         lean_approx_bytes: 90 * 1024 * 1024,
         full_approx_bytes: 1_830 * 1024 * 1024,
+        current_schema_version: 2,
     },
     CuratedPackDef {
         id: "salamander-grand",
@@ -151,6 +161,7 @@ const CURATED_PACKS: &[CuratedPackDef] = &[
         homepage_url: "https://github.com/sfzinstruments/SalamanderGrandPiano",
         lean_approx_bytes: 110 * 1024 * 1024,
         full_approx_bytes: 460 * 1024 * 1024,
+        current_schema_version: 1,
     },
     CuratedPackDef {
         id: "studio-drums",
@@ -161,6 +172,7 @@ const CURATED_PACKS: &[CuratedPackDef] = &[
         homepage_url: "https://github.com/averagenative/0x808",
         lean_approx_bytes: 12 * 1024 * 1024,
         full_approx_bytes: 420 * 1024 * 1024,
+        current_schema_version: 2,
     },
 ];
 
@@ -602,6 +614,24 @@ fn verify_pack_manifest(pack_dir: &Path) -> Result<Option<InstalledManifest>, ()
     Ok(Some(manifest))
 }
 
+pub(crate) fn can_apply_delta_update(
+    pack_dir: &Path,
+    target_quality: SfzPackQuality,
+    target_schema: u32,
+) -> Option<InstalledManifest> {
+    if !pack_dir.is_dir() {
+        return None;
+    }
+    match verify_pack_manifest(pack_dir) {
+        Ok(Some(manifest))
+            if manifest.quality == target_quality && manifest.schema_version < target_schema =>
+        {
+            Some(manifest)
+        }
+        _ => None,
+    }
+}
+
 pub fn list_sfz_packs_in_dir(storage: &Path) -> Vec<SfzPackItem> {
     let mut items = Vec::new();
     for def in CURATED_PACKS {
@@ -619,7 +649,11 @@ pub fn list_sfz_packs_in_dir(storage: &Path) -> Vec<SfzPackItem> {
                     if instruments.is_empty() {
                         status = SfzPackStatus::Corrupt;
                     } else {
-                        status = SfzPackStatus::Installed;
+                        status = if manifest.schema_version < def.current_schema_version {
+                            SfzPackStatus::UpdateAvailable
+                        } else {
+                            SfzPackStatus::Installed
+                        };
                         installed_quality = Some(manifest.quality);
                         installed_bytes = Some(dir_size_bytes(&pack_dir));
                         installed_path = Some(pack_dir.to_string_lossy().to_string());
@@ -725,7 +759,7 @@ pub fn list_sfz_packs_in_dir(storage: &Path) -> Vec<SfzPackItem> {
 pub fn list_installed_sfz_instruments_in_dir(storage: &Path) -> Vec<SfzInstrumentEntry> {
     list_sfz_packs_in_dir(storage)
         .into_iter()
-        .filter(|p| p.status == SfzPackStatus::Installed)
+        .filter(|p| matches!(p.status, SfzPackStatus::Installed | SfzPackStatus::UpdateAvailable))
         .flat_map(|p| p.instruments)
         .collect()
 }
@@ -1431,9 +1465,16 @@ pub async fn install_sfz_pack_to_dir(
     collect_dir_manifest_files(&stage_dir, &stage_dir, &mut manifest_files);
     manifest_files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let target_schema = CURATED_PACKS
+        .iter()
+        .find(|p| p.id == pack_id)
+        .map(|p| p.current_schema_version)
+        .unwrap_or(1);
+
     let manifest = InstalledManifest {
         pack_id: pack_id.to_string(),
         quality,
+        schema_version: target_schema,
         files: manifest_files,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
@@ -1616,5 +1657,38 @@ mod tests {
         let drums = listed.iter().find(|p| p.id == "studio-drums").unwrap();
         assert_eq!(drums.status, SfzPackStatus::Corrupt);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_manifest_reports_update_available_keeps_v1_voices_and_detects_corrupt_delta_fallback() {
+        let storage = tempfile_dir("sfz_schema_v2");
+        let pack_dir = storage.join("studio-drums");
+        std::fs::create_dir_all(pack_dir.join("samples/trap-808")).unwrap();
+        write_test_wav(&pack_dir.join("samples/trap-808/kick.wav"), 44_100, 1, 256);
+        std::fs::write(pack_dir.join("harp_trap_808.sfz"), "<region> key=36 sample=samples/trap-808/kick.wav\n").unwrap();
+        let k_len = std::fs::metadata(pack_dir.join("samples/trap-808/kick.wav")).unwrap().len();
+        let s_len = std::fs::metadata(pack_dir.join("harp_trap_808.sfz")).unwrap().len();
+        // Legacy v1 manifest without `schema_version` field
+        let v1_json = format!(
+            r#"{{"pack_id":"studio-drums","quality":"lean","files":[["harp_trap_808.sfz",{s_len}],["samples/trap-808/kick.wav",{k_len}]]}}"#
+        );
+        std::fs::write(pack_dir.join("pack_manifest.json"), v1_json).unwrap();
+
+        let listed = list_sfz_packs_in_dir(&storage);
+        let drums = listed.iter().find(|p| p.id == "studio-drums").unwrap();
+        assert_eq!(drums.status, SfzPackStatus::UpdateAvailable);
+        // Existing v1 voice still playable; missing v2 voice NOT advertised
+        let ids = list_installed_sfz_instrument_ids(&storage);
+        assert!(ids.contains("studio-drums:trap-808"));
+        assert!(!ids.contains("studio-drums:hard-trap"));
+        assert!(can_apply_delta_update(&pack_dir, SfzPackQuality::Lean, 2).is_some());
+
+        // Review Focus #4: corrupt/delete a v1 sample -> delta must return None (forces full atomic reinstall)
+        std::fs::remove_file(pack_dir.join("samples/trap-808/kick.wav")).unwrap();
+        assert!(can_apply_delta_update(&pack_dir, SfzPackQuality::Lean, 2).is_none());
+        let listed_after = list_sfz_packs_in_dir(&storage);
+        let drums_after = listed_after.iter().find(|p| p.id == "studio-drums").unwrap();
+        assert_eq!(drums_after.status, SfzPackStatus::Corrupt);
+        let _ = std::fs::remove_dir_all(&storage);
     }
 }

@@ -161,6 +161,16 @@ impl SfzRegistry {
             guard.remove(id);
         }
     }
+
+    pub fn invalidate_pack(&self, pack_id: &str) -> usize {
+        let Ok(mut guard) = self.cache.write() else {
+            return 0;
+        };
+        let prefix = format!("{pack_id}:");
+        let before = guard.len();
+        guard.retain(|k, _| !k.starts_with(&prefix));
+        before.saturating_sub(guard.len())
+    }
 }
 
 #[inline]
@@ -480,6 +490,25 @@ mod tests {
         assert!(reg.get_or_load("test:bad", "Bad", &bad_sfz, &tmp).is_err());
         assert!(reg.get_or_load("test:missing", "Missing", &missing_sfz, &tmp).is_err());
         assert!(reg.get_cached("test:bad").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn invalidate_pack_evicts_only_matching_pack_entries() {
+        let tmp = tempfile_dir("sfz_invalidate_pack");
+        write_test_wav(&tmp.join("tone.wav"), 44_100, 1, 256);
+        let sfz = tmp.join("inst.sfz");
+        std::fs::write(&sfz, "<region> key=60 sample=tone.wav\n").unwrap();
+
+        let reg = SfzRegistry::new();
+        reg.get_or_load("studio-drums:trap-808", "Trap", &sfz, &tmp).unwrap();
+        reg.get_or_load("studio-drums:hard-trap", "Hard", &sfz, &tmp).unwrap();
+        reg.get_or_load("vsco2-orchestra:strings-sustain", "Str", &sfz, &tmp).unwrap();
+
+        assert_eq!(reg.invalidate_pack("studio-drums"), 2);
+        assert!(reg.get_cached("studio-drums:trap-808").is_none());
+        assert!(reg.get_cached("studio-drums:hard-trap").is_none());
+        assert!(reg.get_cached("vsco2-orchestra:strings-sustain").is_some());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

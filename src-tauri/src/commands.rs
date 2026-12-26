@@ -484,8 +484,13 @@ pub async fn sfz_pack_install(
     quality: SfzPackQuality,
     app: AppHandle,
     manager: State<'_, SfzPackManager>,
+    engine: State<'_, AudioEngine>,
 ) -> Result<SfzPackItem, String> {
-    install_sfz_pack_command_impl(app, &manager, pack_id, quality).await
+    let res = install_sfz_pack_command_impl(app, &manager, pack_id.clone(), quality).await;
+    if res.is_ok() {
+        engine.sfz_registry().invalidate_pack(&pack_id);
+    }
+    res
 }
 
 #[tauri::command]

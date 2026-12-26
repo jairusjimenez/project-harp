@@ -2593,6 +2593,85 @@ pub fn fuse_hybrid_drums(
     final_hits
 }
 
+/// Fuses Spotify `Basic Pitch` ONNX guitar transcription (sharp 16th-note onsets & expressive pitch bends)
+/// with `YourMT3+` guitar tracks (preserving guitar instrument classification & chordal backup).
+/// Returns `yourmt3_tracks` unchanged whenever `basic_pitch_tracks` has no notes.
+pub fn fuse_guitar_transcriptions(
+    yourmt3_tracks: Vec<ParsedMidiTrack>,
+    basic_pitch_tracks: &[ParsedMidiTrack],
+    bpm: f32,
+) -> Vec<ParsedMidiTrack> {
+    let bp_notes: Vec<TranscribedNote> = basic_pitch_tracks
+        .iter()
+        .filter(|t| !t.is_drum)
+        .flat_map(|t| t.notes.iter().cloned())
+        .collect();
+    if bp_notes.is_empty() {
+        return yourmt3_tracks;
+    }
+
+    let bp_bends: Vec<TranscribedControlEvent> = basic_pitch_tracks
+        .iter()
+        .filter(|t| !t.is_drum)
+        .flat_map(|t| t.control_events.iter().cloned())
+        .filter(|c| matches!(c.kind, ControlEventKind::PitchBend { .. }))
+        .collect();
+
+    if yourmt3_tracks.is_empty() {
+        let mut tr = ParsedMidiTrack {
+            name: "Nylon Guitar".to_string(),
+            preset: "guitar".to_string(),
+            is_drum: false,
+            bank: 0,
+            program: 24,
+            suggested_fx_preset: Some("nylon-oud-pluck".to_string()),
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            source_stem: Some("guitar".to_string()),
+            notes: bp_notes,
+            control_events: bp_bends,
+            default_volume: 82,
+            default_pan: 18,
+        };
+        tr.notes.sort_by(|a, b| {
+            a.start_beat
+                .total_cmp(&b.start_beat)
+                .then_with(|| a.pitch.cmp(&b.pitch))
+        });
+        sort_control_events(&mut tr.control_events);
+        return vec![tr];
+    }
+
+    let bps = (bpm.clamp(40.0, 240.0) as f64) / 60.0;
+    let win_beats = 0.042 * bps;
+
+    let mut out = yourmt3_tracks;
+    let mut fused_notes = bp_notes;
+    for ym_n in out[0].notes.drain(..) {
+        let covered = fused_notes.iter().any(|bp_n| {
+            bp_n.pitch == ym_n.pitch && (bp_n.start_beat - ym_n.start_beat).abs() <= win_beats
+        });
+        if !covered {
+            fused_notes.push(ym_n);
+        }
+    }
+    fused_notes.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+    out[0].notes = fused_notes;
+    if !bp_bends.is_empty() {
+        out[0].control_events.extend(bp_bends);
+        sort_control_events(&mut out[0].control_events);
+    }
+    if out[0].source_stem.is_none() {
+        out[0].source_stem = Some("guitar".to_string());
+    }
+    out
+}
+
 /// Automatically binds installed SFZ Studio Pack instruments to imported MIDI tracks,
 /// keeping `.sf2` / Studio Synth fallback intact whenever a pack is not installed.
 pub fn apply_installed_sfz_routing(
@@ -4209,5 +4288,64 @@ mod tests {
         assert_eq!(tracks[3].sfz_instrument_id.as_deref(), Some("vpo3-orchestra:strings-spiccato"));
         assert_eq!(tracks[4].sfz_instrument_id.as_deref(), Some("vpo3-orchestra:brass-section"));
         assert_eq!(tracks[5].sfz_instrument_id.as_deref(), Some("meta-guitars-piano:spanish-nylon"));
+    }
+
+    #[test]
+    fn fuse_guitar_transcriptions_keeps_yourmt3_program_and_adopts_basic_pitch_onsets_and_bends() {
+        let ym_track = ParsedMidiTrack {
+            name: "Steel Acoustic Guitar".into(),
+            preset: "guitar".into(),
+            is_drum: false,
+            bank: 0,
+            program: 25,
+            suggested_fx_preset: Some("nylon-oud-pluck".into()),
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            source_stem: Some("guitar".into()),
+            notes: vec![
+                TranscribedNote { pitch: 64, start_beat: 0.02, duration_beats: 0.45, velocity: 88, label: "E4".into() },
+                TranscribedNote { pitch: 67, start_beat: 2.00, duration_beats: 0.50, velocity: 85, label: "G4".into() },
+            ],
+            control_events: Vec::new(),
+            default_volume: 84,
+            default_pan: 0,
+        };
+        let bp_track = ParsedMidiTrack {
+            name: "Grand Piano".into(),
+            preset: "piano".into(),
+            is_drum: false,
+            bank: 0,
+            program: 0,
+            suggested_fx_preset: None,
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            source_stem: Some("guitar".into()),
+            notes: vec![
+                TranscribedNote { pitch: 64, start_beat: 0.00, duration_beats: 0.24, velocity: 92, label: "E4".into() },
+                TranscribedNote { pitch: 66, start_beat: 0.25, duration_beats: 0.24, velocity: 86, label: "F#4".into() },
+            ],
+            control_events: vec![TranscribedControlEvent {
+                beat: 0.12,
+                kind: ControlEventKind::PitchBend { value: 9200 },
+            }],
+            default_volume: 80,
+            default_pan: 0,
+        };
+
+        let fused = fuse_guitar_transcriptions(vec![ym_track.clone()], &[bp_track], 120.0);
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].program, 25, "must keep YourMT3+ guitar program classification");
+        assert_eq!(fused[0].preset, "guitar");
+        // 0.00 (BP wins over 0.02 within 42ms), 0.25 (BP new 16th), 2.00 (YM chordal backup kept)
+        assert_eq!(fused[0].notes.len(), 3);
+        assert!((fused[0].notes[0].start_beat - 0.0).abs() < 1e-3);
+        assert_eq!(fused[0].control_events.len(), 1);
+
+        // Empty Basic Pitch -> transparently returns YourMT3+ intact
+        let fallback = fuse_guitar_transcriptions(vec![ym_track], &[], 120.0);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].notes.len(), 2);
     }
 }

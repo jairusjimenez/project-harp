@@ -65,11 +65,14 @@ const YOURMT3_TIMEOUT: Duration = Duration::from_secs(1800);
 #[cfg(desktop)]
 const ADTOF_TIMEOUT: Duration = Duration::from_secs(600);
 #[cfg(desktop)]
+const BASIC_PITCH_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(desktop)]
 const AI_INSTALL_TIMEOUT: Duration = Duration::from_secs(1800);
 #[cfg(desktop)]
 const STDERR_TAIL_LINES: usize = 10;
 const MIN_YOURMT3_CHECKPOINT_BYTES: u64 = 50 * 1024 * 1024;
 const ADTOF_READY_MARKER: &str = "adtof_ready.marker";
+pub const BASIC_PITCH_READY_MARKER: &str = "basic_pitch_ready.marker";
 const PYTORCH_CUDA_INDEX_URL: &str = "https://download.pytorch.org/whl/cu128";
 const TORCH_CUDA_SPEC: &str = "torch==2.7.1+cu128";
 const TORCHAUDIO_CUDA_SPEC: &str = "torchaudio==2.7.1+cu128";
@@ -1186,6 +1189,26 @@ pub fn has_adtof_marker(models_dir: &Path) -> bool {
     models_dir.join(ADTOF_READY_MARKER).is_file()
 }
 
+pub fn has_basic_pitch_marker(models_dir: &Path) -> bool {
+    models_dir.join(BASIC_PITCH_READY_MARKER).is_file()
+}
+
+/// Builds deterministic `uvx` arguments for Spotify `Basic Pitch` (ONNX runtime).
+/// Pins Python 3.11 + `numpy<2` + `setuptools<81` for Windows TensorFlow/resampy wheel compatibility.
+pub fn build_basic_pitch_uvx_args() -> Vec<String> {
+    vec![
+        "--python".to_string(),
+        "3.11".to_string(),
+        "--with".to_string(),
+        "numpy<2".to_string(),
+        "--with".to_string(),
+        "setuptools<81".to_string(),
+        "--with".to_string(),
+        "onnxruntime".to_string(),
+        "basic-pitch".to_string(),
+    ]
+}
+
 /// Builds deterministic `uvx` arguments for `YourMT3+` (`mt3-infer[torch]`).
 /// Always pins Python 3.12 and `transformers==4.43.4` (required by `mt3-infer` T5Stack).
 /// When `use_cuda` is true, pins PyTorch 2.7.1+cu128 with `unsafe-best-match` so NVIDIA
@@ -1335,28 +1358,27 @@ pub async fn check_song_import_tools(app: AppHandle) -> SongImportToolsStatus {
     {
         let ffmpeg_ready = probe_ffmpeg_ready(&app).await;
         let app_clone = app.clone();
-        let (ytdlp, demucs, basic_pitch_ready, uv_ready, cuda_gpu_name, models_dir) =
+        let (ytdlp, demucs, uv_ready, cuda_gpu_name, models_dir) =
             tokio::task::spawn_blocking(move || {
                 let ytdlp = resolve_ytdlp(&app_clone);
                 let demucs = resolve_demucs_runner();
-                let basic_pitch_ready = which_exists("basic-pitch", &["--help"]);
                 let uv_ready = which_exists("uvx", &["--version"]);
                 let cuda_gpu_name = detect_cuda_gpu();
                 let models_dir = resolve_mt3_models_dir(&app_clone).unwrap_or_default();
                 (
                     ytdlp,
                     demucs,
-                    basic_pitch_ready,
                     uv_ready,
                     cuda_gpu_name,
                     models_dir,
                 )
             })
             .await
-            .unwrap_or((None, None, false, false, None, PathBuf::new()));
+            .unwrap_or((None, None, false, None, PathBuf::new()));
 
         let yourmt3_ready = uv_ready && has_yourmt3_checkpoint(&models_dir);
         let adtof_ready = uv_ready && has_adtof_marker(&models_dir);
+        let basic_pitch_ready = uv_ready && has_basic_pitch_marker(&models_dir);
 
         SongImportToolsStatus {
             ffmpeg_ready,
@@ -1956,6 +1978,7 @@ struct AiMidiPipelineOptions<'a> {
     adtof_source_wav: &'a Path,
     work_dir: &'a Path,
     final_dir: &'a Path,
+    pre_separated_stems_dir: Option<&'a Path>,
     analysis_bpm: f32,
     detected_key: Option<&'a str>,
     first_downbeat_sec: f64,
@@ -2368,6 +2391,160 @@ async fn run_yourmt3_transcribe(
 }
 
 #[cfg(desktop)]
+async fn invoke_basic_pitch_guitar(
+    app: &AppHandle,
+    manager: &SongImportManager,
+    input_wav: &Path,
+    output_mid: &Path,
+    models_dir: &Path,
+    bpm: f32,
+    progress_pct: f32,
+    event_channel: &str,
+) -> Result<(), String> {
+    let bp_out_dir = output_mid
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("bp_out_{}", timestamp_ms()));
+    std::fs::create_dir_all(&bp_out_dir).map_err(|e| e.to_string())?;
+
+    let is_install = event_channel == AI_MIDI_INSTALL_PROGRESS_EVENT;
+    let mut cmd = Command::new("uvx");
+    cmd.args(build_basic_pitch_uvx_args())
+        .arg("--model-serialization")
+        .arg("onnx")
+        .arg("--save-midi")
+        .arg("--midi-tempo")
+        .arg(format!("{:.2}", bpm.clamp(40.0, 240.0)))
+        .arg(bp_out_dir.to_string_lossy().as_ref())
+        .arg(input_wav.to_string_lossy().as_ref())
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start Basic Pitch via uvx: {e}"))?;
+    let child_pid = child.id();
+    manager.register_child(child_pid)?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let shared_pct = Arc::new(AtomicU32::new(progress_pct.to_bits()));
+    let last_output_ms = Arc::new(AtomicU64::new(now_epoch_ms_u64()));
+
+    let heartbeat_task = if is_install {
+        Some(spawn_install_heartbeat(
+            app.clone(),
+            models_dir.to_path_buf(),
+            "Downloading Basic Pitch ONNX guitar engine".to_string(),
+            (progress_pct + 8.0).min(98.0),
+            Arc::clone(&shared_pct),
+            Arc::clone(&last_output_ms),
+        ))
+    } else {
+        None
+    };
+
+    let stderr_lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let app_out = app.clone();
+    let last_out_ref = Arc::clone(&last_output_ms);
+    let out_task = tokio::spawn(async move {
+        if let Some(s) = stdout {
+            let mut lines = BufReader::new(s).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim().to_string();
+                if !trimmed.is_empty() {
+                    last_out_ref.store(now_epoch_ms_u64(), Ordering::Relaxed);
+                    if is_install {
+                        emit_ai_install_progress(&app_out, "installing", progress_pct, "Preparing Basic Pitch ONNX...", Some(trimmed));
+                    } else {
+                        emit_progress(&app_out, "transcribing", progress_pct, "Transcribing isolated guitar with Basic Pitch...", Some(trimmed));
+                    }
+                }
+            }
+        }
+    });
+    let err_ref = Arc::clone(&stderr_lines);
+    let last_err_ref = Arc::clone(&last_output_ms);
+    let err_task = tokio::spawn(async move {
+        if let Some(s) = stderr {
+            let mut lines = BufReader::new(s).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim().to_string();
+                if !trimmed.is_empty() {
+                    last_err_ref.store(now_epoch_ms_u64(), Ordering::Relaxed);
+                    if let Ok(mut g) = err_ref.lock() {
+                        g.push(trimmed);
+                    }
+                }
+            }
+        }
+    });
+
+    let wait_res = tokio::time::timeout(BASIC_PITCH_TIMEOUT, child.wait()).await;
+    if let Some(hb) = heartbeat_task {
+        hb.abort();
+    }
+    let _ = manager.register_child(None);
+    let _ = out_task.await;
+    let _ = err_task.await;
+
+    let status = match wait_res {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => {
+            let _ = std::fs::remove_dir_all(&bp_out_dir);
+            return Err(format!("Basic Pitch process error: {e}"));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = std::fs::remove_dir_all(&bp_out_dir);
+            return Err("Basic Pitch timed out".to_string());
+        }
+    };
+
+    if manager.is_cancelled() {
+        let _ = std::fs::remove_dir_all(&bp_out_dir);
+        return Err("Cancelled.".to_string());
+    }
+
+    if !status.success() {
+        let tail = stderr_lines
+            .lock()
+            .map(|g| g.iter().rev().take(STDERR_TAIL_LINES).cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = std::fs::remove_dir_all(&bp_out_dir);
+        return Err(format!("Basic Pitch failed (exit {:?}): {tail}", status.code()));
+    }
+
+    let produced = std::fs::read_dir(&bp_out_dir)
+        .ok()
+        .and_then(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("mid")).unwrap_or(false))
+        });
+    let Some(mid_src) = produced else {
+        let _ = std::fs::remove_dir_all(&bp_out_dir);
+        return Err("Basic Pitch completed without generating a .mid file".to_string());
+    };
+    std::fs::copy(&mid_src, output_mid).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&bp_out_dir);
+    let _ = std::fs::write(models_dir.join(BASIC_PITCH_READY_MARKER), b"ready\n");
+    Ok(())
+}
+
+#[cfg(desktop)]
 async fn invoke_adtof_drums(
     app: &AppHandle,
     manager: &SongImportManager,
@@ -2601,59 +2778,44 @@ async fn run_stem_guided_full_midi_pipeline(
     opts: &AiMidiPipelineOptions<'_>,
 ) -> Result<(Vec<ParsedMidiTrack>, String), String> {
     let models_dir = ensure_mt3_models_dir(app)?;
-    let demucs_out = opts.work_dir.join("demucs_out");
-    std::fs::create_dir_all(&demucs_out)
-        .map_err(|e| format!("Failed creating Demucs work folder: {e}"))?;
-
-    let has_cuda = tokio::task::spawn_blocking(detect_cuda_gpu)
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-
     let demucs_progress = ProgressRange {
         base: opts.progress.base,
         span: opts.progress.span * 0.34,
     };
 
-    emit_progress(
-        app,
-        "separating",
-        demucs_progress.base,
-        "Isolating instruments with Demucs (6 stems) for clean MIDI...",
-        Some(format!(
-            "Runner: {}{}",
-            runner.source_label(),
-            if has_cuda { " (CUDA GPU)" } else { "" }
-        )),
-    );
+    let (stem_folder, mut engine_parts) = if let Some(pre_dir) = opts.pre_separated_stems_dir {
+        emit_progress(
+            app,
+            "transcribing",
+            demucs_progress.base + demucs_progress.span,
+            "Reusing isolated 4-stem audio for Pro Remix MIDI...",
+            None,
+        );
+        (pre_dir.to_path_buf(), vec!["Demucs 4s".to_string()])
+    } else {
+        let demucs_out = opts.work_dir.join("demucs_out");
+        std::fs::create_dir_all(&demucs_out)
+            .map_err(|e| format!("Failed creating Demucs work folder: {e}"))?;
 
-    if let Err(first_err) = invoke_demucs_once(
-        app,
-        manager,
-        &DemucsRunOptions {
-            runner,
-            model: "htdemucs_6s",
-            input_wav: opts.mix_wav,
-            out_dir: &demucs_out,
-            force_cpu: false,
-            use_cuda_wheels: has_cuda,
-            progress: demucs_progress,
-        },
-    )
-    .await
-    {
-        if manager.is_cancelled() {
-            return Err("Import cancelled.".to_string());
-        }
+        let has_cuda = tokio::task::spawn_blocking(detect_cuda_gpu)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+
         emit_progress(
             app,
             "separating",
-            demucs_progress.base + 2.0,
-            "GPU separation unavailable — retrying Demucs on CPU...",
-            Some(first_err),
+            demucs_progress.base,
+            "Isolating instruments with Demucs (6 stems) for clean MIDI...",
+            Some(format!(
+                "Runner: {}{}",
+                runner.source_label(),
+                if has_cuda { " (CUDA GPU)" } else { "" }
+            )),
         );
-        invoke_demucs_once(
+
+        if let Err(first_err) = invoke_demucs_once(
             app,
             manager,
             &DemucsRunOptions {
@@ -2661,28 +2823,54 @@ async fn run_stem_guided_full_midi_pipeline(
                 model: "htdemucs_6s",
                 input_wav: opts.mix_wav,
                 out_dir: &demucs_out,
-                force_cpu: true,
-                use_cuda_wheels: false,
+                force_cpu: false,
+                use_cuda_wheels: has_cuda,
                 progress: demucs_progress,
             },
         )
-        .await?;
-    }
+        .await
+        {
+            if manager.is_cancelled() {
+                return Err("Import cancelled.".to_string());
+            }
+            emit_progress(
+                app,
+                "separating",
+                demucs_progress.base + 2.0,
+                "GPU separation unavailable — retrying Demucs on CPU...",
+                Some(first_err),
+            );
+            invoke_demucs_once(
+                app,
+                manager,
+                &DemucsRunOptions {
+                    runner,
+                    model: "htdemucs_6s",
+                    input_wav: opts.mix_wav,
+                    out_dir: &demucs_out,
+                    force_cpu: true,
+                    use_cuda_wheels: false,
+                    progress: demucs_progress,
+                },
+            )
+            .await?;
+        }
 
-    if manager.is_cancelled() {
-        return Err("Import cancelled.".to_string());
-    }
+        if manager.is_cancelled() {
+            return Err("Import cancelled.".to_string());
+        }
 
-    let stem_folder = demucs_out.join("htdemucs_6s").join("input_48k");
-    if !stem_folder.is_dir() {
-        return Err(format!(
-            "Demucs finished without expected stem folder: {}",
-            stem_folder.display()
-        ));
-    }
+        let folder = demucs_out.join("htdemucs_6s").join("input_48k");
+        if !folder.is_dir() {
+            return Err(format!(
+                "Demucs finished without expected stem folder: {}",
+                folder.display()
+            ));
+        }
+        (folder, vec!["Demucs 6s".to_string()])
+    };
 
     let mut collected_tracks: Vec<ParsedMidiTrack> = Vec::new();
-    let mut engine_parts: Vec<String> = vec!["Demucs 6s".to_string()];
 
     // 1. Drums stem: pure-Rust hybrid onset detector + optional isolated ADTOF-pytorch
     let drums_wav = stem_folder.join("drums.wav");
@@ -2782,7 +2970,7 @@ async fn run_stem_guided_full_midi_pipeline(
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
-                source_stem: None,
+                source_stem: Some("drums".to_string()),
                 notes: fused_notes,
                 control_events: Vec::new(),
                 default_volume: 86,
@@ -2819,7 +3007,7 @@ async fn run_stem_guided_full_midi_pipeline(
                     suggested_fx_params: None,
                     sfz_instrument_id: None,
                     default_sidechain_duck: 0,
-                    source_stem: None,
+                    source_stem: Some("bass".to_string()),
                     notes: bass_res.notes,
                     control_events: bass_res.control_events,
                     default_volume: 82,
@@ -2880,6 +3068,8 @@ async fn run_stem_guided_full_midi_pipeline(
         "YourMT3+ (CPU)".to_string()
     });
 
+    let guitar_stem_active = stem_kinds.iter().any(|(k, _)| *k == "guitar");
+
     for (stem_kind, mid_path) in stem_kinds {
         if !mid_path.is_file() {
             continue;
@@ -2897,6 +3087,7 @@ async fn run_stem_guided_full_midi_pipeline(
         if let Ok(Ok(parsed)) =
             tokio::task::spawn_blocking(move || parse_midi_file(&mid_path, &parse_opts)).await
         {
+            let mut stem_tracks: Vec<ParsedMidiTrack> = Vec::new();
             for mut tr in parsed.tracks {
                 // Drop stray drum bleed from melodic stems
                 if tr.is_drum {
@@ -2912,8 +3103,65 @@ async fn run_stem_guided_full_midi_pipeline(
                 } else if stem_kind == "vocals" {
                     tr.name = format!("Lead / {}", tr.name);
                 }
-                collected_tracks.push(tr);
+                tr.source_stem = Some(stem_kind.to_string());
+                stem_tracks.push(tr);
             }
+            collected_tracks.extend(stem_tracks);
+        }
+    }
+
+    // 3b. Optional Basic Pitch (ONNX) guitar onset & pitch-bend fusion on isolated guitar.wav
+    let guitar_wav = stem_folder.join("guitar.wav");
+    if guitar_stem_active && guitar_wav.is_file() && has_basic_pitch_marker(&models_dir) {
+        let bp_mid = opts.work_dir.join("basic_pitch_guitar.mid");
+        let bp_pct = (opts.progress.base + opts.progress.span - 3.0).min(95.0);
+        if invoke_basic_pitch_guitar(
+            app,
+            manager,
+            &guitar_wav,
+            &bp_mid,
+            &models_dir,
+            opts.analysis_bpm,
+            bp_pct,
+            SONG_IMPORT_PROGRESS_EVENT,
+        )
+        .await
+        .is_ok()
+        {
+            let bp_opts = MidiPostProcessOptions {
+                target_bpm: Some(opts.analysis_bpm.clamp(40.0, 240.0)),
+                first_downbeat_sec: opts.first_downbeat_sec.max(0.0),
+                min_note_duration_ms: 30.0,
+                dedup_window_ms: 20.0,
+                min_track_notes: 4,
+                smart_bass_split: false,
+                quantize_grid_beats: None,
+            };
+            if let Ok(Ok(bp_parsed)) =
+                tokio::task::spawn_blocking(move || parse_midi_file(&bp_mid, &bp_opts)).await
+            {
+                if bp_parsed.tracks.iter().any(|t| !t.is_drum && !t.notes.is_empty()) {
+                    let mut ym_guitar = Vec::new();
+                    let mut others = Vec::new();
+                    for t in collected_tracks {
+                        if !t.is_drum && t.source_stem.as_deref() == Some("guitar") {
+                            ym_guitar.push(t);
+                        } else {
+                            others.push(t);
+                        }
+                    }
+                    let fused_guitar = crate::midi_import::fuse_guitar_transcriptions(
+                        ym_guitar,
+                        &bp_parsed.tracks,
+                        opts.analysis_bpm,
+                    );
+                    collected_tracks = others;
+                    collected_tracks.extend(fused_guitar);
+                    engine_parts.push("Basic Pitch".to_string());
+                }
+            }
+        } else if manager.is_cancelled() {
+            return Err("Import cancelled.".to_string());
         }
     }
 
@@ -2926,18 +3174,31 @@ async fn run_stem_guided_full_midi_pipeline(
             None,
         );
         let env_wav = opts.mix_wav.to_path_buf();
+        let stem_dir_owned = stem_folder.clone();
         let bpm = opts.analysis_bpm;
         let db = opts.first_downbeat_sec;
         let key_owned = opts.detected_key.map(str::to_string);
-        tokio::task::spawn_blocking(move || match AudioDynamicsEnvelope::from_wav_path(&env_wav) {
-            Ok(env) => enhance_ai_midi_tracks_with_key(
-                collected_tracks,
-                &env,
-                bpm,
-                db,
-                key_owned.as_deref(),
-            ),
-            Err(_) => collected_tracks,
+        tokio::task::spawn_blocking(move || {
+            let stem_paths_owned: Vec<(&str, PathBuf)> =
+                ["drums", "bass", "guitar", "piano", "other", "vocals"]
+                    .into_iter()
+                    .map(|k| (k, stem_dir_owned.join(format!("{k}.wav"))))
+                    .collect();
+            let stem_refs: Vec<(&str, &Path)> = stem_paths_owned
+                .iter()
+                .map(|(k, p)| (*k, p.as_path()))
+                .collect();
+            match crate::audio::dynamics::StemDynamicsMap::from_mix_and_stems(&env_wav, &stem_refs)
+            {
+                Ok(stem_map) => crate::midi_import::enhance_ai_midi_tracks_with_stems(
+                    collected_tracks,
+                    &stem_map,
+                    bpm,
+                    db,
+                    key_owned.as_deref(),
+                ),
+                Err(_) => collected_tracks,
+            }
         })
         .await
         .map_err(|e| format!("Audio dynamics enhancement worker failed: {e}"))?
@@ -3369,9 +3630,47 @@ async fn install_ai_midi_engine_inner(
         emit_ai_install_progress(
             app,
             "verifying",
-            94.0,
-            "YourMT3+ is ready! (ADTOF drum booster had a warning — will retry on demand)",
+            88.0,
+            "ADTOF had a warning — will retry on demand",
             Some(adtof_err),
+        );
+    }
+
+    // Step 3: Warm Basic Pitch ONNX guitar booster + verify inference
+    emit_ai_install_progress(
+        app,
+        "installing",
+        88.0,
+        if has_basic_pitch_marker(&models_dir) {
+            "Verifying Basic Pitch ONNX guitar engine..."
+        } else {
+            "Installing Basic Pitch ONNX guitar engine..."
+        },
+        Some("Running 1-second verification probe on Basic Pitch ONNX...".to_string()),
+    );
+    let probe_bp_mid = probe_dir.join("probe_basic_pitch.mid");
+    if let Err(bp_err) = invoke_basic_pitch_guitar(
+        app,
+        &manager.inner,
+        &probe_wav,
+        &probe_bp_mid,
+        &models_dir,
+        120.0,
+        94.0,
+        AI_MIDI_INSTALL_PROGRESS_EVENT,
+    )
+    .await
+    {
+        if manager.is_cancelled() {
+            return Err(bp_err);
+        }
+        let _ = std::fs::remove_file(models_dir.join(BASIC_PITCH_READY_MARKER));
+        emit_ai_install_progress(
+            app,
+            "verifying",
+            98.0,
+            "YourMT3+ & ADTOF ready! (Basic Pitch guitar boost had a warning)",
+            Some(bp_err),
         );
     }
 
@@ -3627,6 +3926,7 @@ async fn run_song_import_inner(
             adtof_source_wav: &normalized_wav,
             work_dir: &work_dir,
             final_dir: &final_dir,
+            pre_separated_stems_dir: None,
             analysis_bpm,
             detected_key: detected_key.as_deref(),
             first_downbeat_sec,
@@ -3889,29 +4189,34 @@ async fn run_song_import_inner(
         });
     }
 
-    // Step 6 (StemsAndMidi): Run YourMT3+ on the clean full mix + ADTOF on isolated drums.wav
+    // Step 6 (StemsAndMidi): Reuse the 4 saved stem WAVs when Demucs is available, else fallback
     let (midi_tracks, ai_engine_used) = if request.stem_mode == StemMode::StemsAndMidi {
         let adtof_src = saved_drums_wav.as_deref().unwrap_or(&normalized_wav);
-        let (tracks, engine_label) = run_ai_full_midi_pipeline(
-            app,
-            manager,
-            &AiMidiPipelineOptions {
-                mix_wav: &normalized_wav,
-                adtof_source_wav: adtof_src,
-                work_dir: &work_dir,
-                final_dir: &final_dir,
-                analysis_bpm,
-                detected_key: detected_key.as_deref(),
-                first_downbeat_sec,
-                drum_and_bass_boost: request.drum_and_bass_boost,
-                auto_enhance: request.auto_apply_fx,
-                progress: ProgressRange {
-                    base: 60.0,
-                    span: 37.0,
-                },
+        let ai_opts = AiMidiPipelineOptions {
+            mix_wav: &normalized_wav,
+            adtof_source_wav: adtof_src,
+            work_dir: &work_dir,
+            final_dir: &final_dir,
+            pre_separated_stems_dir: Some(&final_dir),
+            analysis_bpm,
+            detected_key: detected_key.as_deref(),
+            first_downbeat_sec,
+            drum_and_bass_boost: request.drum_and_bass_boost,
+            auto_enhance: request.auto_apply_fx,
+            progress: ProgressRange {
+                base: 60.0,
+                span: 37.0,
             },
-        )
-        .await?;
+        };
+        let (tracks, engine_label) = match run_stem_guided_full_midi_pipeline(app, manager, &runner, &ai_opts).await {
+            Ok(res) => res,
+            Err(err) => {
+                if manager.is_cancelled() {
+                    return Err(err);
+                }
+                run_ai_full_midi_pipeline(app, manager, &ai_opts).await?
+            }
+        };
         (tracks, Some(engine_label))
     } else {
         (Vec::new(), None)
@@ -4166,5 +4471,20 @@ mod tests {
         assert_eq!(dir_size_bytes(&tmp), 3072);
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(dir_size_bytes(&tmp), 0);
+    }
+
+    #[test]
+    fn basic_pitch_uvx_args_and_marker_helper() {
+        let args = build_basic_pitch_uvx_args();
+        assert!(args.contains(&"3.11".to_string()));
+        assert!(args.contains(&"onnxruntime".to_string()));
+        assert!(args.contains(&"basic-pitch".to_string()));
+
+        let tmp = std::env::temp_dir().join(format!("harp-bp-marker-{}", timestamp_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!has_basic_pitch_marker(&tmp));
+        std::fs::write(tmp.join(BASIC_PITCH_READY_MARKER), b"ok\n").unwrap();
+        assert!(has_basic_pitch_marker(&tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

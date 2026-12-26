@@ -521,7 +521,7 @@ fn main() {
                         others.push(t);
                     }
                 }
-                let fused_guitar = fuse_guitar_transcriptions(ym_guitar, &bp_parsed.tracks, bpm);
+                let fused_guitar = fuse_guitar_transcriptions(ym_guitar, &bp_parsed.tracks, bpm, project_harp_lib::audio::stem_midi::GuitarTimbre::AcousticNylon);
                 println!("[bench] Fused Basic Pitch guitar -> {} track(s)", fused_guitar.len());
                 collected_tracks = others;
                 collected_tracks.extend(fused_guitar);

@@ -3176,6 +3176,7 @@ async fn run_stem_guided_full_midi_pipeline(
                         ym_guitar,
                         &bp_parsed.tracks,
                         opts.analysis_bpm,
+                        crate::audio::stem_midi::GuitarTimbre::AcousticNylon,
                     );
                     collected_tracks = others;
                     collected_tracks.extend(fused_guitar);

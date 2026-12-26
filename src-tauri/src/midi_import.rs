@@ -518,12 +518,12 @@ pub fn map_gm_program(is_drum: bool, program: u8) -> (&'static str, &'static str
         26 => ("guitar", "Jazz Guitar", 0, Some("dreamy-guitar")),
         27 => ("guitar", "Clean Electric Guitar", 0, Some("dreamy-guitar")),
         28 => ("guitar", "Muted Guitar", 0, None),
-        29..=31 => ("guitar", "Rock Electric Guitar", 0, None),
-        32 => ("bass", "Acoustic Bass", 0, Some("sub-bass-glue")),
-        33 => ("bass", "Finger Bass", 0, Some("sub-bass-glue")),
-        34 => ("bass", "Picked Bass", 0, Some("sub-bass-glue")),
-        35 => ("bass", "Fretless Bass", 0, Some("sub-bass-glue")),
-        36..=37 => ("bass", "Slap Bass", 0, Some("sub-bass-glue")),
+        29..=31 => ("guitar", "Rock Electric Guitar", 0, Some("rock-lead-amp")),
+        32 => ("bass", "Acoustic Bass", 0, Some("electric-bass-punch")),
+        33 => ("bass", "Finger Bass", 0, Some("electric-bass-punch")),
+        34 => ("bass", "Picked Bass", 0, Some("electric-bass-punch")),
+        35 => ("bass", "Fretless Bass", 0, Some("electric-bass-punch")),
+        36..=37 => ("bass", "Slap Bass", 0, Some("electric-bass-punch")),
         38..=39 => ("bass", "Synth Bass", 0, Some("sub-bass-glue")),
         40 => ("strings", "Solo Violin", 0, Some("cinematic-strings")),
         41 => ("strings", "Viola", 0, Some("cinematic-strings")),
@@ -536,7 +536,7 @@ pub fn map_gm_program(is_drum: bool, program: u8) -> (&'static str, &'static str
         48 => ("strings", "String Ensemble", 0, Some("cinematic-strings")),
         49 => ("strings", "Slow Strings", 0, Some("cinematic-strings")),
         50..=51 => ("strings", "Synth Strings", 0, Some("cinematic-strings")),
-        52..=54 => ("brass", "Choir & Voice", 0, Some("cinematic-strings")),
+        52..=54 => ("strings", "Choir & Voice", 0, Some("cinematic-strings")),
         55 => ("brass", "Orchestra Hit", 0, Some("epic-brass")),
         56 => ("brass", "Trumpet", 0, Some("epic-brass")),
         57 => ("brass", "Trombone", 0, Some("epic-brass")),
@@ -1521,12 +1521,14 @@ pub fn split_spiccato_and_sustain_strings(
         }
 
         let non_chord_min_ioi = prev_non_chord_ioi.min(next_non_chord_ioi);
-        let is_spiccato = if n.duration_beats >= 0.60 {
+        let is_spiccato = if n.duration_beats >= 0.55
+            || (n.pitch >= 67 && n.duration_beats >= 0.35 && non_chord_min_ioi >= 0.32)
+        {
             false
-        } else if n.duration_beats < 0.45 {
+        } else if n.duration_beats < 0.40 {
             true
         } else {
-            non_chord_min_ioi < 0.35
+            non_chord_min_ioi < 0.32
         };
 
         if is_spiccato {
@@ -1716,7 +1718,15 @@ pub fn enhance_ai_midi_tracks_with_stems(
                             } else {
                                 true
                             };
-                            return stem_local >= stem_profile.p95_rms * 0.45 && mix_gate;
+                            let thresh = if stem_map
+                                .stem_profile(Some("other"))
+                                .is_some_and(|p| p.p95_rms >= mix_p95 * 0.50)
+                            {
+                                0.30
+                            } else {
+                                0.45
+                            };
+                            return stem_local >= stem_profile.p95_rms * thresh && mix_gate;
                         }
                         if preset_str == "bass" {
                             let bass_low = stem_profile
@@ -1968,6 +1978,65 @@ pub fn enhance_ai_midi_tracks_with_stems(
         }
     }
 
+    // 1e. Cross-stem Piano Bleed Arbitration:
+    // Demucs `piano.wav` often absorbs distorted guitar overtones and strings in dense rock/symphonic mixes.
+    // Prune weak piano bleed when `guitar` or `other` dominates at that timestamp, while preserving solo piano & celesta.
+    if let Some(piano_profile) = stem_map
+        .stem_profile(Some("piano"))
+        .filter(|p| p.p95_rms > 0.0)
+    {
+        let gtr_env = stem_map
+            .stem_profile(Some("guitar"))
+            .filter(|p| p.p95_rms > 0.0)
+            .map(|p| &p.envelope);
+        let oth_env = stem_map
+            .stem_profile(Some("other"))
+            .filter(|p| p.p95_rms > 0.0)
+            .map(|p| &p.envelope);
+        if gtr_env.is_some() || oth_env.is_some() {
+            use crate::audio::dynamics::DynamicsBand;
+            let rival_notes: Vec<(f64, u8)> = stage_tracks
+                .iter()
+                .filter(|t| {
+                    !t.is_drum && matches!(t.source_stem.as_deref(), Some("guitar") | Some("other"))
+                })
+                .flat_map(|t| t.notes.iter().map(|n| (n.start_beat, n.pitch)))
+                .collect();
+            let harmonic_win = 0.055 * beats_per_sec;
+            for tr in &mut stage_tracks {
+                if tr.is_drum
+                    || tr.source_stem.as_deref() != Some("piano")
+                    || matches!(tr.program, 8..=10)
+                {
+                    continue;
+                }
+                tr.notes.retain(|pn| {
+                    let t_sec = (pn.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                    let w0 = (t_sec - 0.03).max(0.0);
+                    let w1 = t_sec + 0.07;
+                    let piano_rms = piano_profile.envelope.raw_rms(DynamicsBand::Full, w0, w1);
+                    let rival_rms = gtr_env
+                        .map(|e| e.raw_rms(DynamicsBand::Full, w0, w1))
+                        .unwrap_or(0.0)
+                        .max(oth_env.map(|e| e.raw_rms(DynamicsBand::Full, w0, w1)).unwrap_or(0.0));
+                    if rival_rms <= 1e-5 || piano_rms >= rival_rms * 0.60 {
+                        return true;
+                    }
+                    if piano_rms < rival_rms * 0.32 {
+                        return false;
+                    }
+                    let has_harmonic_rival = rival_notes.iter().any(|&(rb, rp)| {
+                        (rb - pn.start_beat).abs() <= harmonic_win
+                            && (rp % 12 == pn.pitch % 12
+                                || ((rp as i16 - pn.pitch as i16).abs() % 12) == 7)
+                    });
+                    !has_harmonic_rival
+                });
+            }
+            stage_tracks.retain(|t| !t.notes.is_empty());
+        }
+    }
+
     let mut out: Vec<ParsedMidiTrack> = Vec::with_capacity(stage_tracks.len());
 
     for mut tr in stage_tracks {
@@ -2208,6 +2277,13 @@ pub fn enhance_ai_midi_tracks_with_stems(
         (rank, std::cmp::Reverse(t.notes.len()))
     });
 
+    let has_808_sub = out
+        .iter()
+        .any(|t| !t.is_drum && t.preset == "bass" && t.bank == HARP_STUDIO_SYNTH_BANK);
+    let active_mid_families = out
+        .iter()
+        .filter(|t| !t.is_drum && matches!(t.preset.as_str(), "guitar" | "piano" | "strings"))
+        .count();
     let mut family_counts: HashMap<String, usize> = HashMap::new();
     for tr in &mut out {
         let slot_idx = *family_counts.entry(tr.preset.clone()).or_insert(0);
@@ -2229,6 +2305,21 @@ pub fn enhance_ai_midi_tracks_with_stems(
         tr.default_pan = pan;
         let is_808 = !tr.is_drum && tr.preset == "bass" && tr.bank == HARP_STUDIO_SYNTH_BANK;
         compute_reference_auto_mix(tr, stem_map, is_808);
+        if !has_808_sub
+            && active_mid_families >= 3
+            && matches!(tr.preset.as_str(), "guitar" | "piano" | "strings")
+        {
+            if let Some(fx) = tr.suggested_fx_params.as_mut() {
+                if let Some(slots) = fx.slots.as_mut() {
+                    if let Some(eq) = slots
+                        .iter_mut()
+                        .find(|s| s.effect == crate::audio::fx::FxEffectType::Eq3)
+                    {
+                        eq.param2 = eq.param2.saturating_sub(4).max(46);
+                    }
+                }
+            }
+        }
         if !tr.is_drum {
             sanitize_track_pitch_bends(&tr.notes, &mut tr.control_events, bpm, false);
         }
@@ -2269,6 +2360,17 @@ pub fn build_base_fx_params(preset_id: &str) -> crate::audio::fx::FxParams {
             mk(0, FxEffectType::Eq3, 100, 44, 54, 60),
             mk(1, FxEffectType::PingPongDelay, 8, 38, 24, 50),
             mk(2, FxEffectType::Reverb, 16, 40, 62, 50),
+        ],
+        "rock-lead-amp" => vec![
+            mk(0, FxEffectType::GuitarAmp, 100, 32, 64, 58),
+            mk(1, FxEffectType::Eq3, 100, 44, 58, 54),
+            mk(2, FxEffectType::PingPongDelay, 16, 42, 28, 50),
+            mk(3, FxEffectType::Reverb, 24, 56, 52, 50),
+        ],
+        "electric-bass-punch" => vec![
+            mk(0, FxEffectType::Eq3, 100, 58, 54, 42),
+            mk(1, FxEffectType::Saturator, 65, 28, 52, 44),
+            mk(2, FxEffectType::Compressor, 100, 56, 50, 50),
         ],
         "orchestral-staccato" => vec![
             mk(0, FxEffectType::Eq3, 100, 48, 58, 60),
@@ -2784,7 +2886,16 @@ pub fn fuse_guitar_transcriptions(
     yourmt3_tracks: Vec<ParsedMidiTrack>,
     basic_pitch_tracks: &[ParsedMidiTrack],
     bpm: f32,
+    guitar_timbre: crate::audio::stem_midi::GuitarTimbre,
 ) -> Vec<ParsedMidiTrack> {
+    use crate::audio::stem_midi::GuitarTimbre;
+
+    let (default_name, default_program, default_fx) = match guitar_timbre {
+        GuitarTimbre::DistortedElectric => ("Rock Electric Guitar", 30u8, "rock-lead-amp"),
+        GuitarTimbre::CleanElectric => ("Clean Electric Guitar", 27u8, "dreamy-guitar"),
+        GuitarTimbre::AcousticNylon => ("Nylon Guitar", 24u8, "nylon-oud-pluck"),
+    };
+
     let bp_notes: Vec<TranscribedNote> = basic_pitch_tracks
         .iter()
         .filter(|t| !t.is_drum)
@@ -2803,12 +2914,12 @@ pub fn fuse_guitar_transcriptions(
 
     if yourmt3_tracks.is_empty() {
         let mut tr = ParsedMidiTrack {
-            name: "Nylon Guitar".to_string(),
+            name: default_name.to_string(),
             preset: "guitar".to_string(),
             is_drum: false,
             bank: 0,
-            program: 24,
-            suggested_fx_preset: Some("nylon-oud-pluck".to_string()),
+            program: default_program,
+            suggested_fx_preset: Some(default_fx.to_string()),
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
@@ -2831,19 +2942,31 @@ pub fn fuse_guitar_transcriptions(
     let win_beats = 0.042 * bps;
 
     let mut out = yourmt3_tracks;
-    let target_idx = out
-        .iter()
-        .position(|t| !t.is_drum && t.preset == "guitar")
-        .or_else(|| out.iter().position(|t| !t.is_drum));
+    let target_idx = match guitar_timbre {
+        GuitarTimbre::DistortedElectric => out
+            .iter()
+            .position(|t| !t.is_drum && t.preset == "guitar" && matches!(t.program, 29..=31))
+            .or_else(|| out.iter().position(|t| !t.is_drum && t.preset == "guitar"))
+            .or_else(|| out.iter().position(|t| !t.is_drum)),
+        GuitarTimbre::CleanElectric => out
+            .iter()
+            .position(|t| !t.is_drum && t.preset == "guitar" && matches!(t.program, 26..=28))
+            .or_else(|| out.iter().position(|t| !t.is_drum && t.preset == "guitar"))
+            .or_else(|| out.iter().position(|t| !t.is_drum)),
+        GuitarTimbre::AcousticNylon => out
+            .iter()
+            .position(|t| !t.is_drum && t.preset == "guitar")
+            .or_else(|| out.iter().position(|t| !t.is_drum)),
+    };
 
     let Some(target_idx) = target_idx else {
         let mut tr = ParsedMidiTrack {
-            name: "Nylon Guitar".to_string(),
+            name: default_name.to_string(),
             preset: "guitar".to_string(),
             is_drum: false,
             bank: 0,
-            program: 24,
-            suggested_fx_preset: Some("nylon-oud-pluck".to_string()),
+            program: default_program,
+            suggested_fx_preset: Some(default_fx.to_string()),
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
@@ -2863,11 +2986,17 @@ pub fn fuse_guitar_transcriptions(
         return out;
     };
 
-    if out[target_idx].preset != "guitar" {
+    let should_promote = out[target_idx].preset != "guitar"
+        || match guitar_timbre {
+            GuitarTimbre::DistortedElectric => !matches!(out[target_idx].program, 29..=31),
+            GuitarTimbre::CleanElectric => !matches!(out[target_idx].program, 26..=28),
+            GuitarTimbre::AcousticNylon => false,
+        };
+    if should_promote {
         out[target_idx].preset = "guitar".to_string();
-        out[target_idx].program = 24;
-        out[target_idx].name = "Nylon Guitar".to_string();
-        out[target_idx].suggested_fx_preset = Some("nylon-oud-pluck".to_string());
+        out[target_idx].program = default_program;
+        out[target_idx].name = default_name.to_string();
+        out[target_idx].suggested_fx_preset = Some(default_fx.to_string());
     }
 
     let mut fused_notes = bp_notes.clone();
@@ -4574,7 +4703,7 @@ mod tests {
             default_pan: 0,
         };
 
-        let fused = fuse_guitar_transcriptions(vec![ym_track.clone()], &[bp_track], 120.0);
+        let fused = fuse_guitar_transcriptions(vec![ym_track.clone()], &[bp_track], 120.0, crate::audio::stem_midi::GuitarTimbre::AcousticNylon);
         assert_eq!(fused.len(), 1);
         assert_eq!(fused[0].program, 25, "must keep YourMT3+ guitar program classification");
         assert_eq!(fused[0].preset, "guitar");
@@ -4599,7 +4728,7 @@ mod tests {
         );
 
         // Empty Basic Pitch -> transparently returns YourMT3+ intact
-        let fallback = fuse_guitar_transcriptions(vec![ym_track], &[], 120.0);
+        let fallback = fuse_guitar_transcriptions(vec![ym_track], &[], 120.0, crate::audio::stem_midi::GuitarTimbre::AcousticNylon);
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].notes.len(), 2);
     }
@@ -4672,7 +4801,7 @@ mod tests {
         let mut bp_tr = bp_tr;
         bp_tr.notes = vec![TranscribedNote { pitch: 64, start_beat: 0.00, duration_beats: 0.25, velocity: 90, label: "E4".into() }];
 
-        let fused = fuse_guitar_transcriptions(vec![drum_tr, sec_str, gtr_tr], &[bp_tr], 120.0);
+        let fused = fuse_guitar_transcriptions(vec![drum_tr, sec_str, gtr_tr], &[bp_tr], 120.0, crate::audio::stem_midi::GuitarTimbre::AcousticNylon);
         let strings_after = fused.iter().find(|t| t.preset == "strings").unwrap();
         assert_eq!(strings_after.notes.len(), 1, "overlapping guitar note on secondary track must be deduplicated");
         assert_eq!(strings_after.notes[0].pitch, 72);
@@ -4748,5 +4877,121 @@ mod tests {
             bends.iter().any(|&(b, v)| b >= 7.6 && b <= 8.5 && v == 8192),
             "wide bend must reset to 8192 before Note F ends: {bends:?}"
         );
+    }
+
+    #[test]
+    fn fuse_guitar_distorted_targets_rock_lead_and_deduplicates_clean_guitar() {
+        use crate::audio::stem_midi::GuitarTimbre;
+        let mut clean_gtr = make_test_track("Nylon Guitar", "guitar", false, 0, 24, Some("guitar"), Some("nylon-oud-pluck"));
+        clean_gtr.notes = vec![
+            TranscribedNote { pitch: 67, start_beat: 0.0, duration_beats: 0.5, velocity: 85, label: "G4".into() },
+        ];
+        let mut dist_gtr = make_test_track("Rock Electric Guitar", "guitar", false, 0, 30, Some("guitar"), Some("rock-lead-amp"));
+        dist_gtr.notes = vec![
+            TranscribedNote { pitch: 67, start_beat: 0.01, duration_beats: 0.5, velocity: 100, label: "G4".into() },
+        ];
+        let mut bp_tr = make_test_track("Grand Piano", "piano", false, 0, 0, Some("guitar"), None);
+        bp_tr.notes = vec![
+            TranscribedNote { pitch: 67, start_beat: 0.0, duration_beats: 0.5, velocity: 105, label: "G4".into() },
+            TranscribedNote { pitch: 70, start_beat: 0.5, duration_beats: 0.5, velocity: 102, label: "A#4".into() },
+        ];
+        bp_tr.control_events = vec![
+            TranscribedControlEvent { beat: 0.25, kind: ControlEventKind::PitchBend { value: 9557 } },
+        ];
+
+        let fused = fuse_guitar_transcriptions(vec![clean_gtr, dist_gtr], &[bp_tr], 120.0, GuitarTimbre::DistortedElectric);
+        let rock_tr = fused.iter().find(|t| t.program == 30).expect("must target program 30");
+        assert_eq!(rock_tr.suggested_fx_preset.as_deref(), Some("rock-lead-amp"));
+        assert!(rock_tr.notes.iter().any(|n| n.pitch == 70));
+        assert!(fused.iter().all(|t| t.program != 24 || t.notes.is_empty()), "secondary clean guitar duplicate must be removed");
+        assert!(
+            !rock_tr.control_events.iter().any(|c| matches!(c.kind, ControlEventKind::PitchBend { value } if value != 8192)),
+            "single-bin BP jitter must be sanitized"
+        );
+    }
+
+    #[test]
+    fn piano_bleed_arbitration_prunes_loud_guitar_bleed_but_keeps_solo_piano_outro() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let total_secs = 25usize; // 50 beats @ 120 BPM
+        let mut gtr_wav = vec![0.0f32; sr as usize * total_secs];
+        let mut piano_wav = vec![0.0f32; sr as usize * total_secs];
+        let mut mix_wav = vec![0.0f32; sr as usize * total_secs];
+
+        // 0..10s (beats 0..20): loud guitar (0.50), weak piano bleed (0.08)
+        for i in 0..(sr as usize * 10) {
+            let t = i as f32 / sr as f32;
+            gtr_wav[i] = (std::f32::consts::TAU * 392.0 * t).sin() * 0.50;
+            piano_wav[i] = (std::f32::consts::TAU * 784.0 * t).sin() * 0.08;
+            mix_wav[i] = gtr_wav[i] + piano_wav[i];
+        }
+        // 18..24s (beats 36..48): silent guitar, genuine solo piano outro (0.20)
+        for i in (sr as usize * 18)..(sr as usize * 24) {
+            let t = i as f32 / sr as f32;
+            piano_wav[i] = (std::f32::consts::TAU * 523.25 * t).sin() * 0.20;
+            mix_wav[i] = piano_wav[i];
+        }
+
+        let mut map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&mix_wav, sr));
+        map.stems.insert("guitar".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&gtr_wav, sr)));
+        map.stems.insert("piano".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&piano_wav, sr)));
+
+        let mut gtr_tr = make_test_track("Rock Electric Guitar", "guitar", false, 0, 30, Some("guitar"), Some("rock-lead-amp"));
+        gtr_tr.notes = vec![
+            TranscribedNote { pitch: 55, start_beat: 4.0, duration_beats: 1.0, velocity: 100, label: "G3".into() },
+        ];
+        let mut piano_tr = make_test_track("Grand Piano", "piano", false, 0, 0, Some("piano"), Some("warm-piano-hall"));
+        piano_tr.notes = vec![
+            // Beat 4.0: harmonic octave G4 bleed under loud guitar G3
+            TranscribedNote { pitch: 67, start_beat: 4.01, duration_beats: 0.5, velocity: 70, label: "G4".into() },
+            // Beat 40.0: solo piano outro C4
+            TranscribedNote { pitch: 60, start_beat: 40.0, duration_beats: 2.0, velocity: 72, label: "C4".into() },
+        ];
+
+        let out = enhance_ai_midi_tracks_with_stems(vec![gtr_tr, piano_tr.clone()], &map, 120.0, 0.0, None);
+        let p_out = out.iter().find(|t| t.preset == "piano").expect("solo outro piano must survive");
+        assert_eq!(p_out.notes.len(), 1, "bleed at beat 4.0 must be pruned while outro at beat 40.0 survives: {:?}", p_out.notes);
+        assert_eq!(p_out.notes[0].pitch, 60);
+
+        // Pure solo piano song (no guitar/other): 100% preserved
+        let solo_map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&piano_wav, sr));
+        let solo_out = enhance_ai_midi_tracks_with_stems(vec![piano_tr], &solo_map, 120.0, 0.0, None);
+        assert_eq!(solo_out[0].notes.len(), 2, "solo piano song must keep all notes");
+    }
+
+    #[test]
+    fn gm_mapping_and_symphonic_strings_rebalance_preserve_choir_and_lead_melodies() {
+        use crate::audio::fx::FxEffectType;
+
+        let (preset, _, _, fx) = map_gm_program(false, 52);
+        assert_eq!(preset, "strings", "GM Choir (52) must map to strings preset, not brass");
+        assert_eq!(fx, Some("cinematic-strings"));
+
+        let (g_preset, _, _, g_fx) = map_gm_program(false, 30);
+        assert_eq!(g_preset, "guitar");
+        assert_eq!(g_fx, Some("rock-lead-amp"));
+
+        let (b_preset, _, _, b_fx) = map_gm_program(false, 33);
+        assert_eq!(b_preset, "bass");
+        assert_eq!(b_fx, Some("electric-bass-punch"));
+
+        let amp_fx = build_base_fx_params("rock-lead-amp");
+        let amp_slot = amp_fx.slots.as_ref().unwrap().iter().find(|s| s.effect == FxEffectType::GuitarAmp).expect("rock-lead-amp must include GuitarAmp");
+        assert_eq!((amp_slot.param1, amp_slot.param2, amp_slot.param3), (32, 64, 58));
+
+        let bass_fx = build_base_fx_params("electric-bass-punch");
+        let b_slots = bass_fx.slots.as_ref().unwrap();
+        assert!(b_slots.iter().any(|s| s.effect == FxEffectType::Eq3));
+        assert!(b_slots.iter().any(|s| s.effect == FxEffectType::Saturator));
+        assert!(b_slots.iter().any(|s| s.effect == FxEffectType::Compressor));
+
+        let high_violin = vec![
+            TranscribedNote { pitch: 74, start_beat: 0.0, duration_beats: 0.40, velocity: 95, label: "D5".into() },
+            TranscribedNote { pitch: 76, start_beat: 0.5, duration_beats: 0.40, velocity: 95, label: "E5".into() },
+        ];
+        let (spic, sust) = split_spiccato_and_sustain_strings(&high_violin);
+        assert!(spic.is_empty(), "high violin melody (>= 0.35 beats) must route to Sustain");
+        assert_eq!(sust.len(), 2);
     }
 }

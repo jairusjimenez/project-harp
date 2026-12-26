@@ -1422,9 +1422,8 @@ pub fn enhance_ai_midi_tracks_with_stems(
         .map(|t| t.notes.len())
         .sum();
 
-    // 1. Harsh GM patch softening + merge tracks that remap onto the same `(is_drum, bank, program)`
-    // (preserving custom built-in Studio Synth bank `HARP_STUDIO_SYNTH_BANK = 129`!).
-    let mut merged_by_key: BTreeMap<(bool, u16, u8), ParsedMidiTrack> = BTreeMap::new();
+    // 1a. Harsh GM patch softening (unmerged, preserving each track's exact `source_stem`)
+    let mut softened_tracks: Vec<ParsedMidiTrack> = Vec::with_capacity(tracks.len());
     for mut tr in tracks {
         if tr.bank == HARP_STUDIO_SYNTH_BANK {
             if tr.suggested_fx_preset.is_none() {
@@ -1503,81 +1502,11 @@ pub fn enhance_ai_midi_tracks_with_stems(
         } else if tr.suggested_fx_preset.is_none() {
             tr.suggested_fx_preset = Some("cinematic-drums".to_string());
         }
-
-        let key = (tr.is_drum, tr.bank, tr.program);
-        if let Some(existing) = merged_by_key.get_mut(&key) {
-            existing.notes.extend(tr.notes);
-            existing.control_events.extend(tr.control_events);
-            if existing.source_stem.is_none() {
-                existing.source_stem = tr.source_stem;
-            }
-        } else {
-            merged_by_key.insert(key, tr);
-        }
+        softened_tracks.push(tr);
     }
 
-    // 1b. Split lush String Ensemble (`bank = 0, program = 48`) into Spiccato Strings vs. Sustain Strings
-    // using chord-aware IOI so simultaneous drop chords stay in Sustain Strings.
-    if let Some(str_tr) = merged_by_key.get(&(false, 0, 48)) {
-        if str_tr.notes.len() >= 12 {
-            if let Some(mut base_str) = merged_by_key.remove(&(false, 0, 48)) {
-                let (spiccato_notes, sustain_notes) =
-                    split_spiccato_and_sustain_strings(&base_str.notes);
-
-                if !spiccato_notes.is_empty() {
-                    let spic_key = (false, 0, 45);
-                    let spic_tr = ParsedMidiTrack {
-                        name: "Spiccato Strings".to_string(),
-                        preset: "strings".to_string(),
-                        is_drum: false,
-                        bank: 0,
-                        program: 45,
-                        suggested_fx_preset: Some("orchestral-staccato".to_string()),
-                        suggested_fx_params: None,
-                        sfz_instrument_id: None,
-                        default_sidechain_duck: 0,
-                        source_stem: base_str.source_stem.clone(),
-                        notes: spiccato_notes,
-                        control_events: Vec::new(),
-                        default_volume: 88,
-                        default_pan: -22,
-                    };
-                    if let Some(existing) = merged_by_key.get_mut(&spic_key) {
-                        existing.notes.extend(spic_tr.notes);
-                    } else {
-                        merged_by_key.insert(spic_key, spic_tr);
-                    }
-                }
-
-                if !sustain_notes.is_empty() {
-                    base_str.name = "Sustain Strings".to_string();
-                    base_str.bank = 0;
-                    base_str.program = 48;
-                    base_str.suggested_fx_preset = Some("cinematic-strings".to_string());
-                    base_str.default_volume = 86;
-                    base_str.default_pan = 16;
-                    base_str.default_sidechain_duck = 28;
-                    base_str.notes = sustain_notes;
-                    let rem_key = (false, 0, 48);
-                    if let Some(existing) = merged_by_key.get_mut(&rem_key) {
-                        existing.notes.extend(base_str.notes);
-                        existing.control_events.extend(base_str.control_events);
-                    } else {
-                        merged_by_key.insert(rem_key, base_str);
-                    }
-                }
-            }
-        }
-    }
-
-    let dedup_25ms_beats = 0.025 * beats_per_sec;
-    let drum_dedup_35ms_beats = 0.035 * beats_per_sec;
-    let neighbor_window_beats = 1.5 * beats_per_sec;
-
-    let mut stage_tracks: Vec<ParsedMidiTrack> = merged_by_key.into_values().collect();
-
-    // 2a. Per-stem bleed gating (before cross-stem arbitration & cleanup)
-    for tr in &mut stage_tracks {
+    // 1b. Per-stem bleed gating (unmerged, so each track uses its own exact `source_stem`)
+    for tr in &mut softened_tracks {
         if let Some(stem_profile) = stem_map.stem_profile(tr.source_stem.as_deref()) {
             use crate::audio::dynamics::DynamicsBand;
             if mix_p95 > 1e-5 {
@@ -1601,7 +1530,8 @@ pub fn enhance_ai_midi_tracks_with_stems(
                         let mix_local = envelope.raw_rms(DynamicsBand::Full, w0, w1);
 
                         if preset_str == "brass" {
-                            return stem_local >= stem_profile.p95_rms * 0.45;
+                            return stem_local >= stem_profile.p95_rms * 0.45
+                                && mix_local >= mix_p95 * 0.60;
                         }
                         if preset_str == "bass" {
                             let bass_low = stem_profile
@@ -1624,7 +1554,89 @@ pub fn enhance_ai_midi_tracks_with_stems(
             }
         }
     }
-    stage_tracks.retain(|t| !t.notes.is_empty());
+    softened_tracks.retain(|t| !t.notes.is_empty());
+
+    // 1c. Merge surviving tracks by `(is_drum, bank, program)`, keeping `source_stem` of the
+    // contributing track with the largest note count so `other` owns `String Ensemble`.
+    let mut merged_by_key: BTreeMap<(bool, u16, u8), (ParsedMidiTrack, usize)> = BTreeMap::new();
+    for tr in softened_tracks {
+        let key = (tr.is_drum, tr.bank, tr.program);
+        let contrib_len = tr.notes.len();
+        if let Some((existing, dominant_notes)) = merged_by_key.get_mut(&key) {
+            existing.notes.extend(tr.notes);
+            existing.control_events.extend(tr.control_events);
+            if contrib_len > *dominant_notes && tr.source_stem.is_some() {
+                existing.source_stem = tr.source_stem;
+                *dominant_notes = contrib_len;
+            }
+        } else {
+            merged_by_key.insert(key, (tr, contrib_len));
+        }
+    }
+
+    // 1d. Chord-aware split of `String Ensemble` (`bank = 0, program = 48`) into Spiccato vs Sustain
+    if let Some((str_tr, _)) = merged_by_key.get(&(false, 0, 48)) {
+        if str_tr.notes.len() >= 12 {
+            if let Some((mut base_str, _)) = merged_by_key.remove(&(false, 0, 48)) {
+                let (spiccato_notes, sustain_notes) =
+                    split_spiccato_and_sustain_strings(&base_str.notes);
+
+                if !spiccato_notes.is_empty() {
+                    let spic_key = (false, 0, 45);
+                    let spic_len = spiccato_notes.len();
+                    let spic_tr = ParsedMidiTrack {
+                        name: "Spiccato Strings".to_string(),
+                        preset: "strings".to_string(),
+                        is_drum: false,
+                        bank: 0,
+                        program: 45,
+                        suggested_fx_preset: Some("orchestral-staccato".to_string()),
+                        suggested_fx_params: None,
+                        sfz_instrument_id: None,
+                        default_sidechain_duck: 0,
+                        source_stem: base_str.source_stem.clone(),
+                        notes: spiccato_notes,
+                        control_events: Vec::new(),
+                        default_volume: 88,
+                        default_pan: -22,
+                    };
+                    if let Some((existing, dom)) = merged_by_key.get_mut(&spic_key) {
+                        existing.notes.extend(spic_tr.notes);
+                        *dom = (*dom).max(spic_len);
+                    } else {
+                        merged_by_key.insert(spic_key, (spic_tr, spic_len));
+                    }
+                }
+
+                if !sustain_notes.is_empty() {
+                    let sus_len = sustain_notes.len();
+                    base_str.name = "Sustain Strings".to_string();
+                    base_str.bank = 0;
+                    base_str.program = 48;
+                    base_str.suggested_fx_preset = Some("cinematic-strings".to_string());
+                    base_str.default_volume = 86;
+                    base_str.default_pan = 16;
+                    base_str.default_sidechain_duck = 28;
+                    base_str.notes = sustain_notes;
+                    let rem_key = (false, 0, 48);
+                    if let Some((existing, dom)) = merged_by_key.get_mut(&rem_key) {
+                        existing.notes.extend(base_str.notes);
+                        existing.control_events.extend(base_str.control_events);
+                        *dom = (*dom).max(sus_len);
+                    } else {
+                        merged_by_key.insert(rem_key, (base_str, sus_len));
+                    }
+                }
+            }
+        }
+    }
+
+    let dedup_25ms_beats = 0.025 * beats_per_sec;
+    let drum_dedup_35ms_beats = 0.035 * beats_per_sec;
+    let neighbor_window_beats = 1.5 * beats_per_sec;
+
+    let mut stage_tracks: Vec<ParsedMidiTrack> =
+        merged_by_key.into_values().map(|(tr, _)| tr).collect();
 
     // 2b. Cross-stem Guitar vs. Other arbitration & Intro Plucked Riff Rescue (un-humanized timestamps)
     if let (Some(gtr_profile), Some(other_profile)) = (
@@ -2143,16 +2155,16 @@ pub fn compute_reference_auto_mix(
         if mix_active > 1e-5 && stem.active_rms > 1e-5 {
             let ratio = (stem.active_rms / mix_active).clamp(0.15, 1.4);
             if is_808_sub {
-                let target = (58.0 + (ratio - 0.5) * 18.0).round() as u8;
-                track.default_volume = target.clamp(52, 72);
+                let target = (46.0 + (ratio - 0.5) * 10.0).round() as u8;
+                track.default_volume = target.clamp(42, 54);
             } else {
-                let blended = ((track.default_volume as f32) * 0.60
-                    + (62.0 + ratio * 24.0) * 0.40)
+                let blended = ((track.default_volume as f32) * 0.45
+                    + (72.0 + ratio * 22.0) * 0.55)
                     .round() as u8;
-                track.default_volume = blended.clamp(52, 92);
+                track.default_volume = blended.clamp(62, 92);
             }
         } else if is_808_sub {
-            track.default_volume = track.default_volume.clamp(52, 72);
+            track.default_volume = track.default_volume.clamp(42, 54);
         }
 
         let baseline: [f32; 3] = match track.preset.as_str() {
@@ -2167,20 +2179,24 @@ pub fn compute_reference_auto_mix(
 
         if let Some(eq) = slots.iter_mut().find(|s| s.effect == FxEffectType::Eq3) {
             if is_808_sub {
-                eq.param1 = (eq.param1.min(48)).clamp(42, 48);
-                eq.param2 = 56;
-                eq.param3 = eq.param3.clamp(44, 54);
+                eq.param1 = 28;
+                eq.param2 = 64;
+                eq.param3 = 56;
+            } else if track.is_drum && preset_id == "trap-808-drums" {
+                eq.param1 = 36;
+                eq.param2 = 60;
+                eq.param3 = 62;
             } else {
                 let d_low = ((stem.band_shares[0] - baseline[0]) * 36.0).round() as i16;
-                let d_mid = ((stem.band_shares[1] - baseline[1]) * 28.0).round() as i16;
-                let d_high = ((stem.band_shares[2] - baseline[2]) * 40.0).round() as i16;
+                let d_mid = ((stem.band_shares[1] - baseline[1]) * 28.0).round() as i16 + 4;
+                let d_high = ((stem.band_shares[2] - baseline[2]) * 40.0).round() as i16 + 2;
                 eq.param1 = (eq.param1 as i16 + d_low).clamp(32, 68) as u8;
                 eq.param2 = (eq.param2 as i16 + d_mid).clamp(32, 68) as u8;
                 eq.param3 = (eq.param3 as i16 + d_high).clamp(32, 68) as u8;
             }
         }
     } else if is_808_sub {
-        track.default_volume = track.default_volume.clamp(52, 72);
+        track.default_volume = track.default_volume.clamp(42, 54);
     }
 
     // Role-bounded Reverb mix
@@ -4082,5 +4098,50 @@ mod tests {
         assert!(bass.default_volume <= 72, "808 sub volume must be capped <= 72, got {}", bass.default_volume);
         let bass_fx = bass.suggested_fx_params.as_ref().expect("bass fx populated");
         assert!(bass_fx.slots.as_ref().unwrap().iter().any(|s| s.effect == FxEffectType::Eq3));
+    }
+
+    #[test]
+    fn small_guitar_stem_strings_do_not_hijack_large_other_stem_sustain_strings() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let n = sr as usize * 4;
+        let mix_samples: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (std::f32::consts::TAU * 330.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let gtr_samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let amp = if t < 2.0 { 0.25 } else { 0.005 };
+                amp * (std::f32::consts::TAU * 440.0 * t).sin()
+            })
+            .collect();
+        let other_samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let amp = if t < 2.0 { 0.02 } else { 0.35 };
+                amp * (std::f32::consts::TAU * 520.0 * t).sin()
+            })
+            .collect();
+        let mut map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&mix_samples, sr));
+        map.stems.insert("guitar".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&gtr_samples, sr)));
+        map.stems.insert("other".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&other_samples, sr)));
+
+        let mut gtr_str = make_test_track("String Ensemble", "strings", false, 0, 48, Some("guitar"), Some("cinematic-strings"));
+        gtr_str.notes = vec![TranscribedNote { pitch: 60, start_beat: 0.5, duration_beats: 1.0, velocity: 80, label: "C4".into() }];
+
+        let mut other_str = make_test_track("String Ensemble", "strings", false, 0, 48, Some("other"), Some("cinematic-strings"));
+        other_str.notes = (0..16)
+            .map(|i| TranscribedNote {
+                pitch: 64 + (i % 4) as u8,
+                start_beat: 4.5 + (i / 4) as f64 * 1.5,
+                duration_beats: 0.9,
+                velocity: 100,
+                label: "E4".into(),
+            })
+            .collect();
+
+        let out = enhance_ai_midi_tracks_with_stems(vec![gtr_str, other_str], &map, 120.0, 0.0, None);
+        let sus = out.iter().find(|t| t.name == "Sustain Strings").expect("Sustain Strings must survive");
+        assert!(sus.notes.len() >= 12, "Drop Sustain Strings from other stem must not be pruned by silent guitar stem, got {}", sus.notes.len());
     }
 }

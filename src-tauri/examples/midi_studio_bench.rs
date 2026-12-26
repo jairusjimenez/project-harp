@@ -13,7 +13,7 @@
 
 use project_harp_lib::audio::analysis::{analyze_audio_file, TranscribedNote};
 use project_harp_lib::audio::clips::load_wav_mono;
-use project_harp_lib::audio::dynamics::AudioDynamicsEnvelope;
+use project_harp_lib::audio::dynamics::StemDynamicsMap;
 use project_harp_lib::audio::export::{
     render_mixdown_to_wav_with_sfz, MixdownRequest, MixdownTrack,
 };
@@ -27,7 +27,7 @@ use project_harp_lib::audio::studio_synth::{
     HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, STUDIO_TRAP_DRUMS_PROGRAM,
 };
 use project_harp_lib::midi_import::{
-    apply_installed_sfz_routing, enhance_ai_midi_tracks_with_key, fuse_hybrid_drums,
+    apply_installed_sfz_routing, enhance_ai_midi_tracks_with_stems, fuse_hybrid_drums,
     parse_midi_file, MidiPostProcessOptions, ParsedMidiTrack,
 };
 use project_harp_lib::sfz_packs::{
@@ -149,42 +149,59 @@ fn load_sf2(path: &Path) -> Arc<SoundFont> {
     Arc::new(SoundFont::new(&mut f).expect("invalid SoundFont"))
 }
 
-fn print_audio_gates(wav_path: &Path, drum_hits_0_15s: usize) {
-    let mut reader = hound::WavReader::open(wav_path).expect("open rendered wav");
-    let sr = reader.spec().sample_rate as f64;
-    let ch = reader.spec().channels.max(1) as usize;
-    let samples: Vec<f32> = reader
-        .samples::<i16>()
-        .map(|s| s.unwrap_or(0) as f32 / i16::MAX as f32)
-        .collect();
-    let mut nans = 0usize;
-    let mut peak = 0.0f32;
+struct AudioMetrics {
+    rms_db: f64,
+    peak_db: f64,
+    nans: usize,
+    bands: [f64; 5],
+    intro_db: f64,
+    verse1_db: f64,
+    drop1_db: f64,
+}
+
+fn compute_audio_metrics(wav_path: &Path) -> AudioMetrics {
+    let (mono, sr_u32) = load_wav_mono(wav_path).expect("load wav");
+    let sr = sr_u32.max(8_000) as f64;
     let mut sum_sq = 0.0f64;
-    let mut mono = Vec::with_capacity(samples.len() / ch);
-    for frame in samples.chunks_exact(ch) {
-        let mut m = 0.0f32;
-        for &s in frame {
-            if !s.is_finite() {
-                nans += 1;
-            } else {
-                peak = peak.max(s.abs());
-                sum_sq += (s as f64) * (s as f64);
-                m += s;
+    let mut peak = 0.0f32;
+    let mut nans = 0usize;
+    for &s in &mono {
+        if !s.is_finite() {
+            nans += 1;
+            continue;
+        }
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += (s as f64) * (s as f64);
+    }
+    let rms = (sum_sq / mono.len().max(1) as f64).sqrt();
+    let rms_db = if rms > 1e-9 { 20.0 * rms.log10() } else { -120.0 };
+    let peak_db = if peak > 1e-9 { 20.0 * (peak as f64).log10() } else { -120.0 };
+
+    let section_db = |s0: f64, s1: f64| -> f64 {
+        let i0 = (s0 * sr).round() as usize;
+        let i1 = ((s1 * sr).round() as usize).min(mono.len());
+        if i1 <= i0 {
+            return -120.0;
+        }
+        let mut sq = 0.0f64;
+        for &s in &mono[i0..i1] {
+            if s.is_finite() {
+                sq += (s as f64) * (s as f64);
             }
         }
-        mono.push(m / ch as f32);
-    }
-    let rms = (sum_sq / samples.len().max(1) as f64).sqrt();
-    let rms_db = 20.0 * rms.max(1e-9).log10();
-    let peak_db = 20.0 * (peak as f64).max(1e-9).log10();
+        let r = (sq / (i1 - i0) as f64).sqrt();
+        if r > 1e-9 { 20.0 * r.log10() } else { -120.0 }
+    };
 
-    // Band energy breakdown using 1-pole crossovers at 80 Hz, 200 Hz, 800 Hz, 4000 Hz
     let alpha = |fc: f64| -> f64 { 1.0 - (-2.0 * std::f64::consts::PI * fc / sr).exp() };
     let (a80, a200, a800, a4k) = (alpha(80.0), alpha(200.0), alpha(800.0), alpha(4000.0));
     let (mut l80, mut l200, mut l800, mut l4k) = (0.0, 0.0, 0.0, 0.0);
     let (mut e_sub, mut e_low, mut e_lowmid, mut e_mid, mut e_high) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for &x in &mono {
-        let v = x as f64;
+        let v = if x.is_finite() { x as f64 } else { 0.0 };
         l80 += a80 * (v - l80);
         l200 += a200 * (v - l200);
         l800 += a800 * (v - l800);
@@ -201,16 +218,41 @@ fn print_audio_gates(wav_path: &Path, drum_hits_0_15s: usize) {
         e_high += b_high * b_high;
     }
     let e_tot = (e_sub + e_low + e_lowmid + e_mid + e_high).max(1e-12);
+    AudioMetrics {
+        rms_db,
+        peak_db,
+        nans,
+        bands: [
+            100.0 * e_sub / e_tot,
+            100.0 * e_low / e_tot,
+            100.0 * e_lowmid / e_tot,
+            100.0 * e_mid / e_tot,
+            100.0 * e_high / e_tot,
+        ],
+        intro_db: section_db(0.0, 15.0),
+        verse1_db: section_db(16.0, 33.0),
+        drop1_db: section_db(48.0, 78.0),
+    }
+}
+
+fn print_audio_gates(out_wav: &Path, mix_wav: &Path, drum_hits_0_15s: usize) {
+    let orig = compute_audio_metrics(mix_wav);
+    let rend = compute_audio_metrics(out_wav);
     println!(
-        "[GATES] drum_hits_0_15s={drum_hits_0_15s} | RMS={rms_db:.2} dBFS | Peak={peak_db:.2} dBFS | NaNs={nans}"
+        "[GATES] drum_hits_0_15s={drum_hits_0_15s} | RMS={:.2} dBFS (orig {:.2}) | Peak={:.2} dBFS | NaNs={}",
+        rend.rms_db, orig.rms_db, rend.peak_db, rend.nans
     );
     println!(
-        "[BANDS] Sub(0-80Hz)={:.2}% | Low(80-200Hz)={:.2}% | LowMid(200-800Hz)={:.2}% | Mid(0.8-4kHz)={:.2}% | High(>4kHz)={:.2}%",
-        100.0 * e_sub / e_tot,
-        100.0 * e_low / e_tot,
-        100.0 * e_lowmid / e_tot,
-        100.0 * e_mid / e_tot,
-        100.0 * e_high / e_tot,
+        "[BANDS] Rendered: Sub={:.2}% | Low={:.2}% | LowMid={:.2}% | Mid={:.2}% | High={:.2}%",
+        rend.bands[0], rend.bands[1], rend.bands[2], rend.bands[3], rend.bands[4]
+    );
+    println!(
+        "[BANDS] Original: Sub={:.2}% | Low={:.2}% | LowMid={:.2}% | Mid={:.2}% | High={:.2}%",
+        orig.bands[0], orig.bands[1], orig.bands[2], orig.bands[3], orig.bands[4]
+    );
+    println!(
+        "[SECTIONS] Intro(0-15s): rend={:.2} vs orig={:.2} dBFS | Verse1(16-33s): rend={:.2} vs orig={:.2} dBFS | Drop1(48-78s): rend={:.2} vs orig={:.2} dBFS",
+        rend.intro_db, orig.intro_db, rend.verse1_db, orig.verse1_db, rend.drop1_db, orig.drop1_db
     );
 }
 
@@ -365,7 +407,7 @@ fn main() {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
-                source_stem: None,
+                source_stem: Some("drums".to_string()),
                 notes: fused,
                 control_events: Vec::new(),
                 default_volume: 86,
@@ -405,7 +447,7 @@ fn main() {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
-                source_stem: None,
+                source_stem: Some("bass".to_string()),
                 notes: bass_res.notes,
                 control_events: bass_res.control_events,
                 default_volume: 82,
@@ -449,16 +491,25 @@ fn main() {
                 } else if stem_kind == "vocals" {
                     tr.name = format!("Lead / {}", tr.name);
                 }
+                tr.source_stem = Some(stem_kind.to_string());
                 collected_tracks.push(tr);
             }
         }
     }
 
-    // Enhance with audio-guided dynamics, sustain, key-aware cleanup, Solo Violin / Spiccato split
-    let env = AudioDynamicsEnvelope::from_wav_path(&mix_wav).expect("envelope");
-    let mut enhanced = enhance_ai_midi_tracks_with_key(
+    // Enhance with per-stem StemDynamicsMap profiling, bleed gating, cross-stem arbitration & Reference Auto-Mix
+    let stem_paths_owned: Vec<(&str, PathBuf)> = ["drums", "bass", "guitar", "piano", "other", "vocals"]
+        .into_iter()
+        .map(|k| (k, stems_dir.join(format!("{k}.wav"))))
+        .collect();
+    let stem_refs: Vec<(&str, &Path)> = stem_paths_owned
+        .iter()
+        .map(|(k, p)| (*k, p.as_path()))
+        .collect();
+    let stem_map = StemDynamicsMap::from_mix_and_stems(&mix_wav, &stem_refs).expect("stem_map");
+    let mut enhanced = enhance_ai_midi_tracks_with_stems(
         collected_tracks,
-        &env,
+        &stem_map,
         bpm,
         db_sec,
         analysis.key.as_deref(),
@@ -586,7 +637,10 @@ fn main() {
             pan: tr.default_pan as f32,
             muted: false,
             solo: false,
-            fx: fx_from_preset_id(tr.suggested_fx_preset.as_deref()),
+            fx: tr
+                .suggested_fx_params
+                .clone()
+                .unwrap_or_else(|| fx_from_preset_id(tr.suggested_fx_preset.as_deref())),
             sfz_instrument_id: tr.sfz_instrument_id.clone(),
             sidechain_duck: tr.default_sidechain_duck as f32 / 100.0,
             notes,
@@ -618,7 +672,7 @@ fn main() {
     )
     .expect("render_mixdown_to_wav_with_sfz");
 
-    print_audio_gates(&out_wav, drum_hits_0_15s);
+    print_audio_gates(&out_wav, &mix_wav, drum_hits_0_15s);
 
     let summary = BenchSummary {
         bpm,

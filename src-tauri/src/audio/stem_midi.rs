@@ -196,6 +196,70 @@ fn pick_band_onsets(
     hits
 }
 
+/// Adaptive hi-hat onset detector using a 2-second local reference window so steady verse
+/// 8th/16th hats track cleanly across quiet verses and loud drops without snare double-triggers.
+fn pick_hat_onsets_adaptive(
+    rms: &[f32],
+    hop_secs: f64,
+    refractory_secs: f64,
+    min_global_ratio: f32,
+    novelty_mult: f32,
+    novelty_floor: f32,
+) -> Vec<(usize, f32)> {
+    let n = rms.len();
+    if n < 4 {
+        return Vec::new();
+    }
+    let p95 = percentile(rms, 0.95);
+    if p95 < 1e-4 {
+        return Vec::new();
+    }
+    let mut nov = vec![0.0f32; n];
+    for i in 1..n {
+        nov[i] = (rms[i] - rms[i - 1]).max(0.0);
+    }
+    let nov_p95 = percentile(&nov, 0.95).max(1e-5);
+    let fast_radius = ((0.25 / hop_secs).round() as usize).max(4);
+    let slow_radius = ((1.00 / hop_secs).round() as usize).max(16); // ±1s = 2s window
+    let refractory_frames = ((refractory_secs / hop_secs).round() as usize).max(1);
+    let global_floor = p95 * min_global_ratio;
+    let abs_nov_floor = (nov_p95 * novelty_floor).max(1e-5);
+
+    let mut hits: Vec<(usize, f32)> = Vec::new();
+    let mut last_hit: Option<usize> = None;
+
+    for i in 1..n - 1 {
+        let cur_nov = nov[i];
+        if cur_nov < nov[i - 1] || cur_nov < nov[i + 1] || cur_nov <= abs_nov_floor {
+            continue;
+        }
+        let local_nov = local_mean_window(&nov, i, fast_radius);
+        let two_sec_mean = local_mean_window(rms, i, slow_radius);
+        let adaptive_floor = global_floor.min((two_sec_mean * 1.45).max(p95 * 0.14));
+        if cur_nov < local_nov * novelty_mult + abs_nov_floor * 0.45 {
+            continue;
+        }
+        let peak_end = (i + 3).min(n);
+        let peak_rms = rms[i..peak_end].iter().copied().fold(0.0f32, f32::max);
+        if peak_rms < adaptive_floor {
+            continue;
+        }
+        if let Some(prev) = last_hit {
+            if i < prev + refractory_frames {
+                if i >= prev + refractory_frames / 2 && peak_rms > hits.last().unwrap().1 * 1.4 {
+                    hits.pop();
+                    hits.push((i, peak_rms));
+                    last_hit = Some(i);
+                }
+                continue;
+            }
+        }
+        hits.push((i, peak_rms));
+        last_hit = Some(i);
+    }
+    hits
+}
+
 /// Pure-Rust multi-band hybrid drum stem transcriber (Kick, Snare/Clap, Closed/Open Hat).
 pub fn transcribe_drum_stem_hybrid(
     samples: &[f32],
@@ -223,7 +287,7 @@ pub fn transcribe_drum_stem_hybrid(
     let mut kick_lp = Biquad::lowpass(145.0, 0.707, sr);
     let mut snare_body_bp = Biquad::bandpass(750.0, 0.65, sr);
     let mut snare_snap_bp = Biquad::bandpass(4_200.0, 0.85, sr);
-    let mut hat_hp = Biquad::highpass(6_800.0, 0.75, sr);
+    let mut hat_hp = Biquad::highpass(7_600.0, 0.75, sr);
     let mut sub_lp = Biquad::lowpass(72.0, 0.8, sr);
 
     let mut kick_rms = Vec::with_capacity(num_frames);
@@ -265,8 +329,23 @@ pub fn transcribe_drum_stem_hybrid(
     }
 
     let kick_hits = pick_band_onsets(&kick_rms, hop_secs, 0.195, 0.38, 3.00, 0.28);
-    let snare_hits = pick_band_onsets(&snare_comb_rms, hop_secs, 0.260, 0.40, 3.30, 0.30);
-    let hat_hits = pick_band_onsets(&hat_rms, hop_secs, 0.095, 0.28, 2.50, 0.22);
+    let raw_snare_hits = pick_band_onsets(&snare_comb_rms, hop_secs, 0.260, 0.40, 3.30, 0.30);
+    // Reject kick-coupled false snare hits within ±20 ms unless high-band snap exceeds kick * 0.65
+    let kick_reject_frames = ((0.020 / hop_secs).round() as usize).max(1);
+    let snare_hits: Vec<(usize, f32)> = raw_snare_hits
+        .into_iter()
+        .filter(|&(frame, _)| {
+            let near_kick = kick_hits
+                .iter()
+                .find(|&&(kf, _)| kf.abs_diff(frame) <= kick_reject_frames);
+            if let Some(&(kf, _)) = near_kick {
+                snare_snap_rms[frame] > kick_rms[kf] * 0.65
+            } else {
+                true
+            }
+        })
+        .collect();
+    let hat_hits = pick_hat_onsets_adaptive(&hat_rms, hop_secs, 0.095, 0.24, 2.50, 0.20);
 
     let kick_p95 = percentile(&kick_rms, 0.95).max(1e-5);
     let snare_p95 = percentile(&snare_comb_rms, 0.95).max(1e-5);
@@ -910,5 +989,30 @@ mod tests {
         let (start_sec, end_sec) = detect_drum_active_window(&samples, sr).expect("window");
         assert!((14.5..=16.0).contains(&start_sec), "start={start_sec}");
         assert!((34.0..=36.5).contains(&end_sec), "end={end_sec}");
+    }
+
+    #[test]
+    fn kick_transient_alone_does_not_spawn_false_snare() {
+        let sr = 48_000u32;
+        let mut samples = vec![0.0f32; sr as usize * 3];
+        // 4 punchy kicks at 0.5s, 1.0s, 1.5s, 2.0s with 160->50 Hz sweep + tiny 160 Hz click (no 2.5-6 kHz snare snap)
+        for beat in 0..4 {
+            let start = ((beat as f32 + 1.0) * 0.5 * sr as f32) as usize;
+            let len = (sr as f32 * 0.14) as usize;
+            let mut phase = 0.0f32;
+            for j in 0..len {
+                if start + j >= samples.len() {
+                    break;
+                }
+                let t = j as f32 / sr as f32;
+                let freq = 50.0 + 110.0 * (-t / 0.020).exp();
+                phase += TAU * freq / sr as f32;
+                let env = (t / 0.001).min(1.0) * (-t / 0.065).exp();
+                samples[start + j] += phase.sin() * env * 0.75;
+            }
+        }
+        let res = transcribe_drum_stem_hybrid(&samples, sr, 120.0, 0.0);
+        assert!(res.kick_count >= 4, "expected >=4 kicks, got {}", res.kick_count);
+        assert_eq!(res.snare_clap_count, 0, "pure kicks must not spawn false snare hits, got {}", res.snare_clap_count);
     }
 }

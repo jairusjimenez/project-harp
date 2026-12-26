@@ -261,17 +261,17 @@ impl Studio808Synth {
             match note {
                 38 | 40 => {
                     // Tight woody trap snare crack
-                    v.hp_l.set_highpass(2_200.0, 0.85, sr);
+                    v.hp_l.set_highpass(2_600.0, 0.85, sr);
                     v.pan = 0.0;
                 }
                 39 => {
                     // Crisp trap clap mid-high focus
-                    v.hp_l.set_highpass(1_650.0, 1.15, sr);
+                    v.hp_l.set_highpass(2_000.0, 1.15, sr);
                     v.pan = variation * 0.14;
                 }
                 42 | 44 => {
                     // Silky modern closed hat (subtle width + velocity variation)
-                    v.hp_l.set_highpass(8_500.0 + variation * 300.0, 0.85, sr);
+                    v.hp_l.set_highpass(8_800.0 + variation * 350.0, 0.85, sr);
                     v.pan = 0.16 + variation * 0.08;
                 }
                 46 => {
@@ -592,7 +592,7 @@ fn render_trap_drum_sample(v: &mut StudioVoice, sr: f32, noise: f32) -> f32 {
             v.last_env = (-t_sec / 0.042).exp();
             ((body + crack) * 1.15).tanh() * 0.34
         }
-        // Crisp Trap Hand Clap: tight 3-burst micro-delays (0, 8, 16 ms) + airy 1.65 kHz tail
+        // Crisp Trap Hand Clap: tight 3-burst micro-delays (0, 8, 16 ms) + airy 2.0 kHz tail
         39 => {
             let ms = t_sec * 1000.0;
             let env = if ms < 8.0 {
@@ -605,7 +605,7 @@ fn render_trap_drum_sample(v: &mut StudioVoice, sr: f32, noise: f32) -> f32 {
                 (-(ms - 24.0) / 38.0).exp()
             };
             let hp = v.hp_l.process(noise);
-            let shaped = v.lp_l.process(hp, 0.58);
+            let shaped = v.lp_l.process(hp, 0.78);
             v.last_env = env;
             (shaped * env * 1.40).tanh() * 0.30
         }
@@ -614,20 +614,20 @@ fn render_trap_drum_sample(v: &mut StudioVoice, sr: f32, noise: f32) -> f32 {
             let pitch_scale = 1.0 + v.variation * 0.02 + v.velocity * 0.015;
             let src = noise * 0.82 + metal_cluster(v, sr, pitch_scale) * 0.18;
             let hp = v.hp_l.process(src);
-            let silky = v.lp_l.process(hp, 0.65);
-            let decay_sec = 0.012 + v.velocity * 0.010;
+            let silky = v.lp_l.process(hp, 0.85);
+            let decay_sec = 0.014 + v.velocity * 0.022;
             let env = (t_sec / 0.0007).min(1.0) * (-t_sec / decay_sec).exp();
             v.last_env = env;
-            silky * env * 0.11
+            silky * env * 0.16
         }
         // Silky Open Hi-Hat (chokeable by closed hat)
         46 => {
             let src = noise * 0.80 + metal_cluster(v, sr, 0.98) * 0.20;
             let hp = v.hp_l.process(src);
-            let silky = v.lp_l.process(hp, 0.68);
+            let silky = v.lp_l.process(hp, 0.82);
             let env = (t_sec / 0.0012).min(1.0) * (-t_sec / 0.095).exp() * env_choke;
             v.last_env = env;
-            silky * env * 0.12
+            silky * env * 0.17
         }
         // Crash Cymbal
         49 | 57 => {

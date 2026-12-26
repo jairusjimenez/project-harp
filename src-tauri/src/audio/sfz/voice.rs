@@ -681,18 +681,7 @@ impl SfzEngine {
                 * 2.0f64.powf((bend_cents + vibrato_cents) as f64 / 1200.0);
 
             // Block-rate musical low-pass filter from velocity + CC 11 + SFZ opcodes
-            let dyn_drive = (v.velocity_norm * 0.65 + cc_expr * 0.35).clamp(0.0, 1.0);
-            let (min_fc, max_fc) = match v.profile {
-                SfzVoiceProfile::StringsSustain => (2400.0f32, 18000.0f32),
-                SfzVoiceProfile::StringsSpiccato => (3200.0f32, 18000.0f32),
-                SfzVoiceProfile::Brass => (1800.0f32, 14000.0f32),
-                SfzVoiceProfile::PluckedGuitar => (3000.0f32, 16000.0f32),
-                SfzVoiceProfile::Piano => (2200.0f32, 18000.0f32),
-                SfzVoiceProfile::Drums => (5500.0f32, 20000.0f32),
-                SfzVoiceProfile::Generic => (3500.0f32, 18000.0f32),
-            };
-            let mut cutoff = min_fc * (max_fc / min_fc).powf(dyn_drive);
-            if let Some(base_sfz_fc) = v.cutoff_hz {
+            let explicit_sfz_fc = v.cutoff_hz.map(|base_sfz_fc| {
                 let mut cents = v.fil_veltrack * v.velocity_norm;
                 if let Some(region) = inst.regions.get(v.region_idx) {
                     for &(cc_num, cc_cents) in &region.spec.cutoff_oncc {
@@ -701,10 +690,15 @@ impl SfzEngine {
                         }
                     }
                 }
-                let sfz_fc = base_sfz_fc * 2.0f32.powf(cents / 1200.0);
-                cutoff = cutoff.min(sfz_fc);
-            }
-            let cutoff = cutoff.clamp(200.0, sr * 0.45);
+                base_sfz_fc * 2.0f32.powf(cents / 1200.0)
+            });
+            let cutoff = compute_voice_cutoff_hz(
+                v.profile,
+                v.velocity_norm,
+                cc_expr,
+                explicit_sfz_fc,
+                sr,
+            );
             let lp_alpha = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.01, 1.0);
 
             let (cc_mod_gain, cc_mod_pan) = inst
@@ -890,6 +884,36 @@ fn advance_envelope(v: &mut SfzVoice) -> f32 {
             level
         }
     }
+}
+
+/// Computes the per-block musical low-pass filter cutoff frequency for an SFZ voice.
+/// Preserves high-frequency air on strings/guitar and bypasses LP darkening on hard drum hits.
+#[inline]
+pub(crate) fn compute_voice_cutoff_hz(
+    profile: SfzVoiceProfile,
+    velocity_norm: f32,
+    cc_expr: f32,
+    explicit_sfz_cutoff: Option<f32>,
+    sr: f32,
+) -> f32 {
+    if profile == SfzVoiceProfile::Drums && velocity_norm >= 0.75 && explicit_sfz_cutoff.is_none() {
+        return sr * 0.45;
+    }
+    let dyn_drive = (velocity_norm * 0.65 + cc_expr * 0.35).clamp(0.0, 1.0);
+    let (min_fc, max_fc) = match profile {
+        SfzVoiceProfile::StringsSustain => (4_500.0f32, 20_000.0f32),
+        SfzVoiceProfile::StringsSpiccato => (5_500.0f32, 20_000.0f32),
+        SfzVoiceProfile::PluckedGuitar => (5_500.0f32, 20_000.0f32),
+        SfzVoiceProfile::Brass => (3_500.0f32, 18_000.0f32),
+        SfzVoiceProfile::Piano => (4_000.0f32, 20_000.0f32),
+        SfzVoiceProfile::Drums => (8_500.0f32, 20_000.0f32),
+        SfzVoiceProfile::Generic => (5_000.0f32, 20_000.0f32),
+    };
+    let mut cutoff = min_fc * (max_fc / min_fc).powf(dyn_drive);
+    if let Some(sfz_fc) = explicit_sfz_cutoff {
+        cutoff = cutoff.min(sfz_fc);
+    }
+    cutoff.clamp(200.0, sr * 0.45)
 }
 
 #[cfg(test)]
@@ -1184,5 +1208,19 @@ mod tests {
         }
         let drum_vib_phase = engine.voices.iter().find(|v| v.active && v.bus == 1).unwrap().vibrato_phase;
         assert_eq!(drum_vib_phase, 0.0);
+    }
+
+    #[test]
+    fn velocity_filter_preserves_high_frequency_air_and_bypasses_hard_drums() {
+        let sr = 48_000.0;
+        let str_fc = compute_voice_cutoff_hz(SfzVoiceProfile::StringsSustain, 0.5, 0.8, None, sr);
+        assert!(str_fc >= 9_000.0, "mid-vel strings should retain air, got {str_fc}");
+        let gtr_fc = compute_voice_cutoff_hz(SfzVoiceProfile::PluckedGuitar, 0.5, 0.8, None, sr);
+        assert!(gtr_fc >= 10_000.0, "mid-vel guitar should stay sparkling, got {gtr_fc}");
+        let hard_hat_fc = compute_voice_cutoff_hz(SfzVoiceProfile::Drums, 0.85, 1.0, None, sr);
+        assert!(hard_hat_fc >= 20_000.0, "hard drum hit should bypass LP darkening, got {hard_hat_fc}");
+        // Explicit SFZ cutoff opcode must still be honored verbatim
+        let explicit_fc = compute_voice_cutoff_hz(SfzVoiceProfile::Drums, 0.9, 1.0, Some(3_000.0), sr);
+        assert!((explicit_fc - 3_000.0).abs() < 1.0);
     }
 }

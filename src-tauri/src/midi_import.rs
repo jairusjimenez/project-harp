@@ -2507,12 +2507,37 @@ pub fn fuse_hybrid_drums(
         });
     }
 
-    // Gentle 16th-note pocket quantization (pull 70% toward nearest 0.25-beat grid within 0.11 beats)
+    // Soft rhythmic pocket attraction within ±22 ms (pull 65% toward 1/16th, or 1/32nd for rapid hat rolls)
+    let pocket_win_beats = 0.022 * bps;
+    let mut hat_beats: Vec<f64> = merged
+        .iter()
+        .filter(|h| classify_drum_pitch(h.pitch) == DrumClass::Hat)
+        .map(|h| h.start_beat)
+        .collect();
+    hat_beats.sort_by(|a, b| a.total_cmp(b));
+
     for hit in &mut merged {
-        let nearest_16th = (hit.start_beat / 0.25).round() * 0.25;
-        let err = hit.start_beat - nearest_16th;
-        if err.abs() <= 0.11 {
-            hit.start_beat = ((hit.start_beat - err * 0.70).max(0.0) * 1000.0).round() / 1000.0;
+        let is_rapid_hat = if classify_drum_pitch(hit.pitch) == DrumClass::Hat {
+            let pos = hat_beats.partition_point(|&b| b < hit.start_beat - 1e-6);
+            let prev_ioi = if pos > 0 {
+                (hit.start_beat - hat_beats[pos - 1]).abs()
+            } else {
+                1.0
+            };
+            let next_ioi = if pos + 1 < hat_beats.len() {
+                (hat_beats[pos + 1] - hit.start_beat).abs()
+            } else {
+                1.0
+            };
+            prev_ioi.min(next_ioi) < 0.19
+        } else {
+            false
+        };
+        let grid = if is_rapid_hat { 0.125 } else { 0.25 };
+        let nearest = (hit.start_beat / grid).round() * grid;
+        let err = hit.start_beat - nearest;
+        if err.abs() <= pocket_win_beats {
+            hit.start_beat = ((hit.start_beat - err * 0.65).max(0.0) * 1000.0).round() / 1000.0;
         }
     }
 

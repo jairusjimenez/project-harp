@@ -1127,6 +1127,184 @@ fn sort_control_events(events: &mut [TranscribedControlEvent]) {
     });
 }
 
+/// Sanitizes pitch-bend events on a melodic MIDI track so stuck trailing bends never
+/// detune subsequent notes, polyphonic chords never get bent, and coarse Basic Pitch
+/// single-bin jitter is collapsed while wide expressive bends are smoothed.
+pub fn sanitize_track_pitch_bends(
+    notes: &[TranscribedNote],
+    control_events: &mut Vec<TranscribedControlEvent>,
+    bpm: f32,
+    is_basic_pitch_source: bool,
+) {
+    let mut other_events = Vec::with_capacity(control_events.len());
+    let mut raw_bends: Vec<(f64, u16)> = Vec::new();
+    for ev in control_events.drain(..) {
+        match ev.kind {
+            ControlEventKind::PitchBend { value } => raw_bends.push((ev.beat.max(0.0), value.min(16383))),
+            _ => other_events.push(ev),
+        }
+    }
+    if raw_bends.is_empty() {
+        *control_events = other_events;
+        sort_control_events(control_events);
+        return;
+    }
+
+    raw_bends.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let active_note_indices = |beat: f64| -> Vec<usize> {
+        notes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, n)| {
+                if n.start_beat <= beat + 1e-4 && beat < n.start_beat + n.duration_beats - 0.005 {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    // 1. Neutralize bends outside single-note playback (silences or polyphonic overlaps)
+    let mut clean_bends: Vec<(f64, u16, Option<usize>)> = Vec::with_capacity(raw_bends.len());
+    for (beat, val) in raw_bends {
+        let active = active_note_indices(beat);
+        if active.len() == 1 {
+            clean_bends.push((beat, val, Some(active[0])));
+        } else {
+            clean_bends.push((beat, 8192, None));
+        }
+    }
+
+    // 2. Basic Pitch-specific single-bin jitter suppression & 3-point smoothing
+    if is_basic_pitch_source {
+        let safe_bpm = bpm.clamp(40.0, 240.0) as f64;
+        let min_dt_beats = 0.025 * (safe_bpm / 60.0);
+
+        let mut max_dev_by_note: std::collections::HashMap<usize, i32> = std::collections::HashMap::new();
+        for &(_, val, owner) in &clean_bends {
+            if let Some(idx) = owner {
+                let dev = (val as i32 - 8192).abs();
+                let entry = max_dev_by_note.entry(idx).or_insert(0);
+                if dev > *entry {
+                    *entry = dev;
+                }
+            }
+        }
+
+        // Collapse single-bin (~33 cent, <= 1450 ticks) Basic Pitch quantization jitter
+        for item in &mut clean_bends {
+            if let Some(idx) = item.2 {
+                if max_dev_by_note.get(&idx).copied().unwrap_or(0) <= 1450 {
+                    item.1 = 8192;
+                }
+            }
+        }
+
+        // 3-point weighted smoothing (0.25, 0.50, 0.25) per owning note
+        let mut smoothed = clean_bends.clone();
+        for i in 0..clean_bends.len() {
+            let Some(owner) = clean_bends[i].2 else {
+                continue;
+            };
+            if max_dev_by_note.get(&owner).copied().unwrap_or(0) <= 1450 {
+                continue;
+            }
+            let prev_val = if i > 0 && clean_bends[i - 1].2 == Some(owner) {
+                clean_bends[i - 1].1 as f64
+            } else {
+                8192.0
+            };
+            let cur_val = clean_bends[i].1 as f64;
+            let next_val = if i + 1 < clean_bends.len() && clean_bends[i + 1].2 == Some(owner) {
+                clean_bends[i + 1].1 as f64
+            } else {
+                8192.0
+            };
+            let v = (0.25 * prev_val + 0.50 * cur_val + 0.25 * next_val)
+                .round()
+                .clamp(0.0, 16383.0) as u16;
+            smoothed[i].1 = v;
+        }
+
+        // Thin redundant events within 25 ms whose delta < 120
+        let mut thinned: Vec<(f64, u16, Option<usize>)> = Vec::with_capacity(smoothed.len());
+        for ev in smoothed {
+            if ev.1 != 8192 {
+                if let Some(last) = thinned.last() {
+                    if last.2 == ev.2
+                        && (ev.0 - last.0) < min_dt_beats
+                        && (ev.1 as i32 - last.1 as i32).abs() < 120
+                    {
+                        continue;
+                    }
+                }
+            }
+            thinned.push(ev);
+        }
+        clean_bends = thinned;
+    }
+
+    // 3. Inject center reset (8192) strictly before any note ends while bent, and deduplicate
+    #[derive(Clone, Copy)]
+    struct BendStep {
+        beat: f64,
+        value: u16,
+        is_reset: bool,
+    }
+    let mut timeline: Vec<BendStep> = clean_bends
+        .into_iter()
+        .map(|(beat, value, _)| BendStep {
+            beat,
+            value,
+            is_reset: false,
+        })
+        .collect();
+    for n in notes {
+        let reset_beat = (n.start_beat + n.duration_beats - 0.002).max(n.start_beat);
+        if active_note_indices(reset_beat).len() <= 1 {
+            timeline.push(BendStep {
+                beat: reset_beat,
+                value: 8192,
+                is_reset: true,
+            });
+        }
+    }
+    timeline.sort_by(|a, b| {
+        a.beat
+            .total_cmp(&b.beat)
+            .then_with(|| a.is_reset.cmp(&b.is_reset))
+    });
+
+    let mut emitted: Vec<(f64, u16)> = Vec::new();
+    let mut last_val: u16 = 8192;
+    for step in timeline {
+        if step.is_reset {
+            if last_val != 8192 {
+                emitted.push((step.beat, 8192));
+                last_val = 8192;
+            }
+        } else if step.value != last_val {
+            emitted.push((step.beat, step.value));
+            last_val = step.value;
+        }
+    }
+    if last_val != 8192 {
+        let tail_beat = emitted.last().map(|&(b, _)| b + 0.002).unwrap_or(0.0);
+        emitted.push((tail_beat, 8192));
+    }
+
+    *control_events = other_events;
+    for (beat, value) in emitted {
+        control_events.push(TranscribedControlEvent {
+            beat,
+            kind: ControlEventKind::PitchBend { value },
+        });
+    }
+    sort_control_events(control_events);
+}
+
 fn median_note_pitch(notes: &[TranscribedNote]) -> u8 {
     if notes.is_empty() {
         return 60;
@@ -2051,6 +2229,9 @@ pub fn enhance_ai_midi_tracks_with_stems(
         tr.default_pan = pan;
         let is_808 = !tr.is_drum && tr.preset == "bass" && tr.bank == HARP_STUDIO_SYNTH_BANK;
         compute_reference_auto_mix(tr, stem_map, is_808);
+        if !tr.is_drum {
+            sanitize_track_pitch_bends(&tr.notes, &mut tr.control_events, bpm, false);
+        }
     }
 
     out
@@ -2642,7 +2823,7 @@ pub fn fuse_guitar_transcriptions(
                 .total_cmp(&b.start_beat)
                 .then_with(|| a.pitch.cmp(&b.pitch))
         });
-        sort_control_events(&mut tr.control_events);
+        sanitize_track_pitch_bends(&tr.notes, &mut tr.control_events, bpm, true);
         return vec![tr];
     }
 
@@ -2677,7 +2858,7 @@ pub fn fuse_guitar_transcriptions(
                 .total_cmp(&b.start_beat)
                 .then_with(|| a.pitch.cmp(&b.pitch))
         });
-        sort_control_events(&mut tr.control_events);
+        sanitize_track_pitch_bends(&tr.notes, &mut tr.control_events, bpm, true);
         out.push(tr);
         return out;
     };
@@ -2703,11 +2884,17 @@ pub fn fuse_guitar_transcriptions(
             .total_cmp(&b.start_beat)
             .then_with(|| a.pitch.cmp(&b.pitch))
     });
-    out[target_idx].notes = fused_notes;
+    let target = &mut out[target_idx];
+    target.notes = fused_notes;
     if !bp_bends.is_empty() {
-        out[target_idx].control_events.extend(bp_bends);
-        sort_control_events(&mut out[target_idx].control_events);
+        target.control_events.extend(bp_bends);
     }
+    sanitize_track_pitch_bends(
+        &target.notes,
+        &mut target.control_events,
+        bpm,
+        true,
+    );
     if out[target_idx].source_stem.is_none() {
         out[target_idx].source_stem = Some("guitar".to_string());
     }
@@ -4381,7 +4568,7 @@ mod tests {
             ],
             control_events: vec![TranscribedControlEvent {
                 beat: 0.12,
-                kind: ControlEventKind::PitchBend { value: 9200 },
+                kind: ControlEventKind::PitchBend { value: 10923 },
             }],
             default_volume: 80,
             default_pan: 0,
@@ -4394,7 +4581,22 @@ mod tests {
         // 0.00 (BP wins over 0.02 within 42ms), 0.25 (BP new 16th), 2.00 (YM chordal backup kept)
         assert_eq!(fused[0].notes.len(), 3);
         assert!((fused[0].notes[0].start_beat - 0.0).abs() < 1e-3);
-        assert_eq!(fused[0].control_events.len(), 1);
+        assert!(
+            fused[0].control_events.iter().any(|c| matches!(
+                c.kind,
+                ControlEventKind::PitchBend { value } if value > 9000
+            )),
+            "wide Basic Pitch bend must be adopted: {:?}",
+            fused[0].control_events
+        );
+        assert!(
+            fused[0].control_events.iter().any(|c| matches!(
+                c.kind,
+                ControlEventKind::PitchBend { value: 8192 }
+            )),
+            "adopted bend must reset to center (8192): {:?}",
+            fused[0].control_events
+        );
 
         // Empty Basic Pitch -> transparently returns YourMT3+ intact
         let fallback = fuse_guitar_transcriptions(vec![ym_track], &[], 120.0);
@@ -4474,5 +4676,77 @@ mod tests {
         let strings_after = fused.iter().find(|t| t.preset == "strings").unwrap();
         assert_eq!(strings_after.notes.len(), 1, "overlapping guitar note on secondary track must be deduplicated");
         assert_eq!(strings_after.notes[0].pitch, 72);
+    }
+
+    #[test]
+    fn pitch_bend_sanitizer_resets_stuck_bends_strips_poly_overlaps_and_smooths_basic_pitch() {
+        let notes = vec![
+            // Note A (0.0..1.0) followed immediately by Note B (1.0..2.0, zero gap)
+            TranscribedNote { pitch: 67, start_beat: 0.0, duration_beats: 1.0, velocity: 100, label: "G4".into() },
+            TranscribedNote { pitch: 69, start_beat: 1.0, duration_beats: 1.0, velocity: 100, label: "A4".into() },
+            // Polyphonic overlap: Note C (3.0..4.0) + Note D (3.2..4.2)
+            TranscribedNote { pitch: 60, start_beat: 3.0, duration_beats: 1.0, velocity: 90, label: "C4".into() },
+            TranscribedNote { pitch: 64, start_beat: 3.2, duration_beats: 1.0, velocity: 90, label: "E4".into() },
+            // Note E (5.0..6.0) with single-bin Basic Pitch jitter (9557 = +1365 ticks)
+            TranscribedNote { pitch: 71, start_beat: 5.0, duration_beats: 1.0, velocity: 95, label: "B4".into() },
+            // Note F (7.0..8.5) with wide intentional Basic Pitch bend
+            TranscribedNote { pitch: 74, start_beat: 7.0, duration_beats: 1.5, velocity: 105, label: "D5".into() },
+        ];
+        let mut control_events = vec![
+            TranscribedControlEvent { beat: 0.4, kind: ControlEventKind::PitchBend { value: 13653 } },
+            // Polyphonic overlap bend
+            TranscribedControlEvent { beat: 3.5, kind: ControlEventKind::PitchBend { value: 11000 } },
+            // Single-bin Basic Pitch jitter
+            TranscribedControlEvent { beat: 5.3, kind: ControlEventKind::PitchBend { value: 9557 } },
+            // Wide intentional rock bend
+            TranscribedControlEvent { beat: 7.05, kind: ControlEventKind::PitchBend { value: 8192 } },
+            TranscribedControlEvent { beat: 7.20, kind: ControlEventKind::PitchBend { value: 10923 } },
+            TranscribedControlEvent { beat: 7.35, kind: ControlEventKind::PitchBend { value: 13653 } },
+            TranscribedControlEvent { beat: 7.50, kind: ControlEventKind::PitchBend { value: 13653 } },
+            TranscribedControlEvent { beat: 7.65, kind: ControlEventKind::PitchBend { value: 8192 } },
+        ];
+
+        sanitize_track_pitch_bends(&notes, &mut control_events, 120.0, true);
+
+        let bends: Vec<(f64, u16)> = control_events
+            .iter()
+            .filter_map(|e| match e.kind {
+                ControlEventKind::PitchBend { value } => Some((e.beat, value)),
+                _ => None,
+            })
+            .collect();
+
+        // 1. Stuck trailing bend on Note A must reset to 8192 strictly before Note B (1.0)
+        assert!(
+            bends.iter().any(|&(b, v)| b < 1.0 && b >= 0.995 && v == 8192),
+            "expected center reset strictly before Note B at 1.0, got {bends:?}"
+        );
+        // No non-center bend active during Note B (1.0..2.0)
+        assert!(
+            !bends.iter().any(|&(b, v)| b >= 1.0 && b < 2.0 && v != 8192),
+            "Note B must not inherit a non-center bend: {bends:?}"
+        );
+
+        // 2. Polyphonic overlap (3.2..4.0) must have zero non-center bends
+        assert!(
+            !bends.iter().any(|&(b, v)| (3.2..=4.0).contains(&b) && v != 8192),
+            "polyphonic overlap must not contain non-center bends: {bends:?}"
+        );
+
+        // 3. Single-bin Basic Pitch jitter on Note E (5.0..6.0) must be collapsed to center
+        assert!(
+            !bends.iter().any(|&(b, v)| (5.0..=6.0).contains(&b) && v != 8192),
+            "single-bin BP jitter must be collapsed: {bends:?}"
+        );
+
+        // 4. Wide intentional bend on Note F (7.0..8.5) must survive (> 11500) and reset to 8192 before Note F ends
+        assert!(
+            bends.iter().any(|&(b, v)| (7.0..=8.5).contains(&b) && v > 11500),
+            "wide intentional rock bend must survive smoothing: {bends:?}"
+        );
+        assert!(
+            bends.iter().any(|&(b, v)| b >= 7.6 && b <= 8.5 && v == 8192),
+            "wide bend must reset to 8192 before Note F ends: {bends:?}"
+        );
     }
 }

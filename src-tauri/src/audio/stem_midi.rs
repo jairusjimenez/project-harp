@@ -24,11 +24,100 @@ pub struct DrumStemTranscription {
     pub hat_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuitarTimbre {
+    AcousticNylon,
+    CleanElectric,
+    DistortedElectric,
+}
+
+/// Classifies an isolated `guitar.wav` stem into `DistortedElectric`, `CleanElectric`,
+/// or `AcousticNylon` using active-frame crest factor and 1.4–4.8 kHz harmonic density.
+pub fn classify_guitar_stem_timbre(samples: &[f32], sample_rate: u32) -> GuitarTimbre {
+    if samples.len() < 1024 || sample_rate < 8_000 {
+        return GuitarTimbre::AcousticNylon;
+    }
+    let sr = sample_rate as f32;
+    let frame_len = (sample_rate / 10).max(64) as usize; // 100 ms non-overlapping
+    let mut low_bp = Biquad::bandpass(320.0, 0.70, sr);
+    let mut hi_bp = Biquad::bandpass(2600.0, 0.75, sr);
+
+    struct FrameStat {
+        rms: f32,
+        crest_db: f32,
+        low_sq: f64,
+        hi_sq: f64,
+    }
+
+    let mut stats: Vec<FrameStat> = Vec::with_capacity(samples.len() / frame_len + 1);
+    let mut all_rms: Vec<f32> = Vec::with_capacity(samples.len() / frame_len + 1);
+
+    for chunk in samples.chunks_exact(frame_len) {
+        let mut sq = 0.0f64;
+        let mut peak = 0.0f32;
+        let mut low_sq = 0.0f64;
+        let mut hi_sq = 0.0f64;
+        for &raw in chunk {
+            let x = if raw.is_finite() { raw } else { 0.0 };
+            sq += (x * x) as f64;
+            peak = peak.max(x.abs());
+            let l = low_bp.process(x);
+            let h = hi_bp.process(x);
+            low_sq += (l * l) as f64;
+            hi_sq += (h * h) as f64;
+        }
+        let rms = (sq / frame_len as f64).sqrt() as f32;
+        let crest_db = if rms > 1e-6 {
+            20.0 * (peak / rms).max(1.0).log10()
+        } else {
+            20.0
+        };
+        all_rms.push(rms);
+        stats.push(FrameStat {
+            rms,
+            crest_db,
+            low_sq,
+            hi_sq,
+        });
+    }
+
+    let p95_rms = percentile(&all_rms, 0.95);
+    if p95_rms < 1e-4 {
+        return GuitarTimbre::AcousticNylon;
+    }
+
+    let mut active_crests: Vec<f32> = Vec::new();
+    let mut sum_low = 0.0f64;
+    let mut sum_hi = 0.0f64;
+    for st in &stats {
+        if st.rms > 0.20 * p95_rms {
+            active_crests.push(st.crest_db);
+            sum_low += st.low_sq;
+            sum_hi += st.hi_sq;
+        }
+    }
+    if active_crests.len() < 3 {
+        return GuitarTimbre::AcousticNylon;
+    }
+
+    let median_crest_db = percentile(&active_crests, 0.50);
+    let hi_mid_ratio = (sum_hi.sqrt() / sum_low.sqrt().max(1e-6)) as f32;
+
+    if median_crest_db <= 12.5 && hi_mid_ratio >= 0.36 {
+        GuitarTimbre::DistortedElectric
+    } else if median_crest_db <= 15.0 && hi_mid_ratio >= 0.22 {
+        GuitarTimbre::CleanElectric
+    } else {
+        GuitarTimbre::AcousticNylon
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BassStemTranscription {
     pub notes: Vec<TranscribedNote>,
     pub control_events: Vec<TranscribedControlEvent>,
     pub is_808_sub: bool,
+    pub is_picked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -443,15 +532,32 @@ pub fn transcribe_drum_stem_hybrid(
     });
 
     // Heuristic Electronic/Trap kit classifier:
-    // strong sub resonance (<72 Hz vs kick band) + crisp hats or clap transients
+    // strong sub resonance (<72 Hz vs kick band) + crisp tight hats (not 450ms rock crash/ride) or clap transients
     let sub_ratio = sub_p95 / kick_p95;
     let clap_ratio = if snare_hits.is_empty() {
         0.0
     } else {
         clap_count as f32 / snare_hits.len() as f32
     };
-    let is_electronic_trap =
-        !kick_hits.is_empty() && (sub_ratio >= 0.48 || clap_ratio >= 0.35 || hat_hits.len() >= kick_hits.len() * 2);
+    let tight_hat_ratio = if hat_hits.is_empty() {
+        1.0
+    } else {
+        let tight = hat_hits
+            .iter()
+            .filter(|&&(frame, amp)| {
+                (1..=13).any(|j| {
+                    let idx = (frame + j).min(num_frames - 1);
+                    hat_rms[idx] < amp * 0.35
+                })
+            })
+            .count();
+        tight as f32 / hat_hits.len() as f32
+    };
+    let no_long_cymbals = hat_hits.is_empty() || tight_hat_ratio >= 0.45;
+    let is_electronic_trap = !kick_hits.is_empty()
+        && ((clap_ratio >= 0.42 && no_long_cymbals)
+            || (sub_ratio >= 0.55 && (hat_hits.is_empty() || tight_hat_ratio >= 0.60))
+            || (hat_hits.len() >= kick_hits.len() * 2 && tight_hat_ratio >= 0.65));
 
     DrumStemTranscription {
         kick_count: kick_hits.len(),
@@ -561,6 +667,7 @@ pub fn transcribe_bass_stem_808(
             notes: Vec::new(),
             control_events: Vec::new(),
             is_808_sub: false,
+            is_picked: false,
         };
     }
 
@@ -573,17 +680,25 @@ pub fn transcribe_bass_stem_808(
     let mut lp2 = Biquad::lowpass(210.0, 0.707, sr);
     let mut sub_lp = Biquad::lowpass(95.0, 0.707, sr);
     let mut mid_bp = Biquad::bandpass(175.0, 0.75, sr);
+    let mut harm_bp = Biquad::bandpass(420.0, 0.70, sr);
+    let mut pick_bp = Biquad::bandpass(1350.0, 0.85, sr);
 
     let mut filtered = Vec::with_capacity(samples.len() / decim + 1);
     let mut sub_energy = 0.0f64;
     let mut mid_energy = 0.0f64;
+    let mut harm_energy = 0.0f64;
+    let mut pick_energy = 0.0f64;
 
     for (idx, &x) in samples.iter().enumerate() {
         let low = lp2.process(lp1.process(x));
         let s = sub_lp.process(x);
         let m = mid_bp.process(x);
+        let h = harm_bp.process(x);
+        let p = pick_bp.process(x);
         sub_energy += (s * s) as f64;
         mid_energy += (m * m) as f64;
+        harm_energy += (h * h) as f64;
+        pick_energy += (p * p) as f64;
         if idx % decim == 0 {
             filtered.push(low);
         }
@@ -599,6 +714,7 @@ pub fn transcribe_bass_stem_808(
             notes: Vec::new(),
             control_events: Vec::new(),
             is_808_sub: false,
+            is_picked: false,
         };
     }
 
@@ -616,6 +732,7 @@ pub fn transcribe_bass_stem_808(
             notes: Vec::new(),
             control_events: Vec::new(),
             is_808_sub: false,
+            is_picked: false,
         };
     }
     let gate_rms = (p95_rms * 0.18).max(1e-4);
@@ -783,12 +900,22 @@ pub fn transcribe_bass_stem_808(
         });
     }
 
-    let is_808_sub = sub_energy > mid_energy * 1.15 && !notes.is_empty();
+    let n_samp = samples.len().max(1) as f64;
+    let sub_rms = (sub_energy / n_samp).sqrt();
+    let harm_rms = (harm_energy / n_samp).sqrt();
+    let pick_rms = (pick_energy / n_samp).sqrt();
+    let harm_ratio = harm_rms / sub_rms.max(1e-6);
+    let is_808_sub = !notes.is_empty() && sub_energy > mid_energy * 1.45 && harm_ratio < 0.60;
+    let is_picked = !is_808_sub && (pick_rms / (harm_rms + sub_rms).max(1e-6)) >= 0.14;
+    if !is_808_sub {
+        control_events.clear();
+    }
 
     BassStemTranscription {
         notes,
         control_events,
         is_808_sub,
+        is_picked,
     }
 }
 
@@ -1054,5 +1181,150 @@ mod tests {
         let res = transcribe_drum_stem_hybrid(&samples, sr, 120.0, 0.0);
         assert!(res.kick_count >= 4, "expected >=4 kicks, got {}", res.kick_count);
         assert!(res.snare_clap_count >= 3, "simultaneous kick+clap must NOT be suppressed, got {}", res.snare_clap_count);
+    }
+
+    #[test]
+    fn guitar_timbre_classifier_distinguishes_distorted_clean_and_nylon() {
+        let sr = 48_000u32;
+        let total = sr as usize * 2;
+
+        // 1. Distorted electric guitar: sustained clipped harmonics @ 330 Hz, low crest, strong 1.4-4.8 kHz
+        let mut dist = vec![0.0f32; total];
+        for (i, s) in dist.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            if (t % 0.5) < 0.42 {
+                let raw = (TAU * 330.0 * t).sin() * 8.0
+                    + (TAU * 495.0 * t).sin() * 5.0
+                    + (TAU * 990.0 * t).sin() * 3.5;
+                *s = raw.tanh() * 0.45;
+            }
+        }
+        assert_eq!(
+            classify_guitar_stem_timbre(&dist, sr),
+            GuitarTimbre::DistortedElectric
+        );
+
+        // 2. Plucked nylon guitar: warm fundamental + 2nd harmonic, fast 80 ms decay, high crest
+        let mut nylon = vec![0.0f32; total];
+        for (i, s) in nylon.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let local_t = t % 0.5;
+            let env = (-local_t / 0.055).exp();
+            *s = ((TAU * 220.0 * t).sin() * 0.75 + (TAU * 440.0 * t).sin() * 0.25) * env * 0.6;
+        }
+        assert_eq!(
+            classify_guitar_stem_timbre(&nylon, sr),
+            GuitarTimbre::AcousticNylon
+        );
+
+        // 3. Sustained clean electric guitar: moderate sustain, gentle harmonics, low 1.4-4.8 kHz density
+        let mut clean = vec![0.0f32; total];
+        for (i, s) in clean.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let local_t = t % 0.5;
+            let env = (-local_t / 0.28).exp();
+            *s = ((TAU * 293.66 * t).sin() * 0.55
+                + (TAU * 587.33 * t).sin() * 0.28
+                + (TAU * 1468.3 * t).sin() * 0.14)
+                * env
+                * 0.5;
+        }
+        assert_eq!(
+            classify_guitar_stem_timbre(&clean, sr),
+            GuitarTimbre::CleanElectric
+        );
+    }
+
+    #[test]
+    fn drum_classifier_separates_rock_crash_kit_from_electronic_trap() {
+        let sr = 48_000u32;
+        let total = sr as usize * 3;
+        let mut buf = vec![0.0f32; total];
+        let mut rng: u32 = 0x9E37_79B9;
+        let mut next_noise = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            ((rng as i32) as f32) / (i32::MAX as f32)
+        };
+
+        // Acoustic rock kicks at 0.0, 0.5, 1.0, 1.5, 2.0, 2.5s (tighter punch, less sub tail)
+        for beat in 0..6 {
+            let start = (beat as f32 * 0.5 * sr as f32) as usize;
+            let mut phase = 0.0f32;
+            for i in 0..(sr as usize / 8) {
+                if start + i >= total {
+                    break;
+                }
+                let t = i as f32 / sr as f32;
+                let freq = 62.0 + 110.0 * (-t / 0.015).exp();
+                phase += TAU * freq / sr as f32;
+                buf[start + i] += phase.sin() * (-t / 0.045).exp() * 0.70;
+            }
+        }
+        // Acoustic snare with strong 220 Hz body + moderate snap at 0.5, 1.5, 2.5s
+        for beat in [1usize, 3, 5] {
+            let start = (beat as f32 * 0.5 * sr as f32) as usize;
+            for i in 0..(sr as usize / 6) {
+                if start + i >= total {
+                    break;
+                }
+                let t = i as f32 / sr as f32;
+                buf[start + i] += ((TAU * 220.0 * t).sin() * (-t / 0.04).exp() * 0.55)
+                    + (next_noise() * (-t / 0.05).exp() * 0.20);
+            }
+        }
+        // Long 450 ms decaying rock crash/ride wash at 0.0, 1.0, 2.0s (high-passed > 3 kHz)
+        let mut prev = 0.0f32;
+        for beat in [0usize, 2, 4] {
+            let start = (beat as f32 * 0.5 * sr as f32) as usize;
+            for i in 0..(sr as usize * 3 / 4) {
+                if start + i >= total {
+                    break;
+                }
+                let t = i as f32 / sr as f32;
+                let n = next_noise();
+                let hp = n - prev;
+                prev = n;
+                buf[start + i] += hp * (-t / 0.45).exp() * 0.35;
+            }
+        }
+
+        let res = transcribe_drum_stem_hybrid(&buf, sr, 120.0, 0.0);
+        assert!(
+            !res.is_electronic_trap,
+            "rock drum kit with long crash/ride wash must NOT classify as electronic trap"
+        );
+    }
+
+    #[test]
+    fn bass_classifier_keeps_rock_electric_bass_discrete_without_yin_glides() {
+        let sr = 48_000u32;
+        let total = sr as usize * 2;
+        let mut buf = vec![0.0f32; total];
+        // Picked electric bass @ 110 Hz (A2) with strong 220/330/440/550 Hz harmonics + slight vibrato
+        let mut phase = 0.0f32;
+        for (i, s) in buf.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            if (0.1..=1.4).contains(&t) {
+                let local_t = t - 0.1;
+                let hz = 110.0 * 2.0f32.powf(((t * TAU * 5.0).sin() * 0.85) / 12.0);
+                phase += TAU * hz / sr as f32;
+                let env = (local_t / 0.005).min(1.0) * (-local_t / 0.55).exp();
+                *s = (phase.sin() * 0.45
+                    + (phase * 2.0).sin() * 0.40
+                    + (phase * 3.0).sin() * 0.32
+                    + (phase * 4.0).sin() * 0.22
+                    + (phase * 5.0).sin() * 0.14)
+                    * env;
+            }
+        }
+        let res = transcribe_bass_stem_808(&buf, sr, 120.0, 0.0);
+        assert!(!res.is_808_sub, "harmonic rock electric bass must not classify as 808 sub");
+        assert!(
+            res.control_events.is_empty(),
+            "non-808 electric bass must emit discrete notes with zero noisy YIN pitch bends: {:?}",
+            res.control_events
+        );
     }
 }

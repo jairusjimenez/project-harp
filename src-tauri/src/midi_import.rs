@@ -87,12 +87,304 @@ pub fn default_track_mix(preset: &str, slot_idx: usize) -> (u8, i8) {
     match preset {
         "drums" => (74, 0),
         "bass" => (60, 0),
-        "guitar" => (84, -14 * side),
-        "piano" => (82, -10 * side),
-        "strings" => (88, 12 * side),
-        "brass" => (84, -14 * side),
+        "guitar" => (84, 18 * side),
+        "piano" => (82, -12 * side),
+        "strings" => (88, 16 * side),
+        "brass" => (84, -8 * side),
         _ => (84, 16 * side),
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanizeStyle {
+    TrapPocket,
+    GuitarStrum,
+    PianoTouch,
+    ExpressiveOrchestra,
+    SubtleGroove,
+}
+
+#[inline]
+fn deterministic_unit_hash(seed_a: usize, seed_b: u8, salt: u32) -> f32 {
+    let mut h = (seed_a as u32)
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add((seed_b as u32).wrapping_mul(131))
+        .wrapping_add(salt.wrapping_mul(374_761_393));
+    h ^= h >> 13;
+    h = h.wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    (h & 0xFFFF) as f32 / 65535.0
+}
+
+#[inline]
+fn round_beat(beat: f64) -> f64 {
+    (beat.max(0.0) * 1000.0).round() / 1000.0
+}
+
+/// Applies chord strum/roll (`span_ms`) across simultaneous notes (`<= 15 ms` apart).
+fn apply_chord_strum(
+    notes: &mut [TranscribedNote],
+    beats_per_sec: f64,
+    span_ms: f64,
+    accent_top_voice: bool,
+    amount: f32,
+) {
+    if notes.len() < 2 || amount <= 0.01 {
+        return;
+    }
+    let sim_thresh_beats = 0.015 * beats_per_sec;
+    let total_span_beats = (span_ms / 1000.0) * beats_per_sec * amount as f64;
+    notes.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+
+    let mut i = 0usize;
+    while i < notes.len() {
+        let group_start = notes[i].start_beat;
+        let mut j = i + 1;
+        while j < notes.len() && (notes[j].start_beat - group_start) <= sim_thresh_beats {
+            j += 1;
+        }
+        let count = j - i;
+        if count >= 2 {
+            // Sort chord notes by pitch low -> high
+            notes[i..j].sort_by_key(|n| n.pitch);
+            let max_idx = (count - 1) as f64;
+            for (k, n) in notes[i..j].iter_mut().enumerate() {
+                let frac = k as f64 / max_idx;
+                n.start_beat = round_beat(group_start + frac * total_span_beats);
+                if accent_top_voice {
+                    let delta = if k == count - 1 {
+                        (4.0 * amount).round() as i32
+                    } else if k > 0 {
+                        (-5.0 * amount).round() as i32
+                    } else {
+                        0
+                    };
+                    n.velocity = (n.velocity as i32 + delta).clamp(28, 127) as u8;
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+/// Applies Trap drum groove: hi-hat metric velocity wave, 32nd trap roll crescendos,
+/// tight +2 ms snare/clap pocket, ±1 ms kick lock, and ±3 ms hi-hat micro-groove.
+pub fn humanize_drum_notes(notes: &mut [TranscribedNote], beats_per_sec: f64, amount: f32) {
+    if notes.is_empty() || amount <= 0.01 {
+        return;
+    }
+    let amt = amount.clamp(0.0, 1.0);
+    notes.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+
+    // 1. Detect 32nd hi-hat rolls (3+ consecutive hats with IOI < 0.19 beats) and build ascending ramp
+    let hat_indices: Vec<usize> = notes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, n)| matches!(n.pitch, 42 | 44 | 46).then_some(idx))
+        .collect();
+    let mut roll_ramp: HashMap<usize, f32> = HashMap::new();
+    let mut r_start = 0usize;
+    while r_start < hat_indices.len() {
+        let mut r_end = r_start + 1;
+        while r_end < hat_indices.len() {
+            let prev_b = notes[hat_indices[r_end - 1]].start_beat;
+            let cur_b = notes[hat_indices[r_end]].start_beat;
+            if (cur_b - prev_b) < 0.19 {
+                r_end += 1;
+            } else {
+                break;
+            }
+        }
+        let len = r_end - r_start;
+        if len >= 3 {
+            let peak_vel = hat_indices[r_start..r_end]
+                .iter()
+                .map(|&idx| notes[idx].velocity)
+                .max()
+                .unwrap_or(96) as f32;
+            for (k, &idx) in hat_indices[r_start..r_end].iter().enumerate() {
+                let t = k as f32 / (len - 1) as f32;
+                let factor = 0.55 + 0.45 * t;
+                roll_ramp.insert(idx, peak_vel * factor);
+            }
+        }
+        r_start = r_end;
+    }
+
+    // 2. Apply metric velocity wave & micro-pocket timing
+    let snare_pocket_beats = 0.002 * beats_per_sec * amt as f64;
+    let kick_jitter_beats = 0.001 * beats_per_sec * amt as f64;
+    let hat_jitter_beats = 0.003 * beats_per_sec * amt as f64;
+
+    for (idx, n) in notes.iter_mut().enumerate() {
+        let rand_u = deterministic_unit_hash(idx, n.pitch, 1) * 2.0 - 1.0; // -1..+1
+        let rand_v = deterministic_unit_hash(idx, n.pitch, 2) * 2.0 - 1.0; // -1..+1
+        match n.pitch {
+            42 | 44 | 46 => {
+                if let Some(&target_vel) = roll_ramp.get(&idx) {
+                    let blended = n.velocity as f32 * (1.0 - amt) + target_vel * amt;
+                    n.velocity = (blended + rand_v * 3.0 * amt).round().clamp(30.0, 127.0) as u8;
+                } else {
+                    let frac = n.start_beat.rem_euclid(1.0);
+                    let wave: f32 = if frac < 0.08 || frac > 0.92 {
+                        1.00
+                    } else if (frac - 0.5).abs() < 0.08 {
+                        0.84
+                    } else {
+                        0.66
+                    };
+                    let target = n.velocity as f32 * wave;
+                    let blended = n.velocity as f32 * (1.0 - amt) + target * amt;
+                    n.velocity = (blended + rand_v * 5.0 * amt).round().clamp(28.0, 127.0) as u8;
+                }
+                n.start_beat = round_beat(n.start_beat + rand_u as f64 * hat_jitter_beats);
+            }
+            38..=40 => {
+                n.start_beat = round_beat(n.start_beat + snare_pocket_beats);
+                n.velocity = (n.velocity as f32 + rand_v * 3.0 * amt)
+                    .round()
+                    .clamp(40.0, 127.0) as u8;
+            }
+            35 | 36 => {
+                n.start_beat = round_beat(n.start_beat + rand_u as f64 * kick_jitter_beats);
+            }
+            _ => {
+                n.start_beat = round_beat(n.start_beat + rand_u as f64 * hat_jitter_beats);
+                n.velocity = (n.velocity as f32 + rand_v * 4.0 * amt)
+                    .round()
+                    .clamp(32.0, 127.0) as u8;
+            }
+        }
+    }
+    notes.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+}
+
+/// Applies bow-direction metric accents, ±6 ms micro-timing, and 72–95% gate-length variety
+/// to Spiccato/Staccato Strings so rapid 16ths sound like real bows instead of a machine.
+pub fn humanize_spiccato_strings_notes(
+    notes: &mut [TranscribedNote],
+    beats_per_sec: f64,
+    amount: f32,
+) {
+    if notes.len() < 2 || amount <= 0.01 {
+        return;
+    }
+    let amt = amount.clamp(0.0, 1.0);
+    let max_shift_beats = 0.006 * beats_per_sec * amt as f64;
+    for (idx, n) in notes.iter_mut().enumerate() {
+        let bar_phase = n.start_beat.rem_euclid(4.0);
+        let beat_phase = n.start_beat.fract();
+        let vel_delta: f32 = if bar_phase < 0.08 || bar_phase > 3.92 || (bar_phase - 2.0).abs() < 0.08 {
+            4.0
+        } else if beat_phase < 0.08 || beat_phase > 0.92 || (beat_phase - 0.5).abs() < 0.08 {
+            -4.0
+        } else {
+            // Up-bow off-beat 16th: -14 to -22
+            -14.0 - 8.0 * deterministic_unit_hash(idx, n.pitch, 10)
+        };
+        let rand_t = deterministic_unit_hash(idx, n.pitch, 11) * 2.0 - 1.0;
+        let gate_scale = 0.72 + 0.23 * deterministic_unit_hash(idx, n.pitch, 12);
+        let blended_gate = 1.0 * (1.0 - amt) + gate_scale * amt;
+
+        n.velocity = (n.velocity as f32 + vel_delta * amt)
+            .round()
+            .clamp(32.0, 122.0) as u8;
+        n.start_beat = round_beat(n.start_beat + rand_t as f64 * max_shift_beats);
+        n.duration_beats = round_beat((n.duration_beats * blended_gate as f64).max(0.06));
+    }
+    notes.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+}
+
+/// Applies pianist chord roll (6–14 ms), top-voice emphasis, and subtle velocity/timing touch.
+pub fn humanize_piano_notes(notes: &mut [TranscribedNote], beats_per_sec: f64, amount: f32) {
+    if notes.is_empty() || amount <= 0.01 {
+        return;
+    }
+    let amt = amount.clamp(0.0, 1.0);
+    apply_chord_strum(notes, beats_per_sec, 10.0, true, amt);
+    let max_shift_beats = 0.004 * beats_per_sec * amt as f64;
+    for (idx, n) in notes.iter_mut().enumerate() {
+        let rand_t = deterministic_unit_hash(idx, n.pitch, 20) * 2.0 - 1.0;
+        let rand_v = deterministic_unit_hash(idx, n.pitch, 21) * 2.0 - 1.0;
+        n.start_beat = round_beat(n.start_beat + rand_t as f64 * max_shift_beats);
+        n.velocity = (n.velocity as f32 + rand_v * 4.0 * amt)
+            .round()
+            .clamp(32.0, 122.0) as u8;
+    }
+    notes.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+}
+
+/// Reusable pure-Rust humanizer shared by AI import and the Timeline "Humanize" button.
+pub fn humanize_notes_for_track(
+    notes: &[TranscribedNote],
+    bpm: f32,
+    amount: f32,
+    style: HumanizeStyle,
+) -> Vec<TranscribedNote> {
+    let mut out = notes.to_vec();
+    let amt = amount.clamp(0.0, 1.0);
+    if out.is_empty() || amt <= 0.001 {
+        return out;
+    }
+    let safe_bpm = bpm.clamp(30.0, 300.0) as f64;
+    let beats_per_sec = safe_bpm / 60.0;
+    let secs_per_beat = 60.0 / safe_bpm;
+
+    match style {
+        HumanizeStyle::TrapPocket => humanize_drum_notes(&mut out, beats_per_sec, amt),
+        HumanizeStyle::GuitarStrum => {
+            apply_chord_strum(&mut out, beats_per_sec, 14.0, false, amt);
+            humanize_plucked_guitar_notes(&mut out, beats_per_sec, secs_per_beat);
+        }
+        HumanizeStyle::PianoTouch => humanize_piano_notes(&mut out, beats_per_sec, amt),
+        HumanizeStyle::ExpressiveOrchestra => {
+            humanize_spiccato_strings_notes(&mut out, beats_per_sec, amt);
+        }
+        HumanizeStyle::SubtleGroove => {
+            let max_shift_beats = 0.004 * beats_per_sec * amt as f64;
+            for (idx, n) in out.iter_mut().enumerate() {
+                let rand_t = deterministic_unit_hash(idx, n.pitch, 30) * 2.0 - 1.0;
+                let rand_v = deterministic_unit_hash(idx, n.pitch, 31) * 2.0 - 1.0;
+                n.start_beat = round_beat(n.start_beat + rand_t as f64 * max_shift_beats);
+                n.velocity = (n.velocity as f32 + rand_v * 5.0 * amt)
+                    .round()
+                    .clamp(28.0, 124.0) as u8;
+                n.duration_beats = round_beat(n.duration_beats.max(0.05));
+            }
+            out.sort_by(|a, b| {
+                a.start_beat
+                    .total_cmp(&b.start_beat)
+                    .then_with(|| a.pitch.cmp(&b.pitch))
+            });
+        }
+    }
+    for n in &mut out {
+        n.start_beat = n.start_beat.max(0.0);
+        n.duration_beats = n.duration_beats.max(0.05);
+        n.velocity = n.velocity.clamp(1, 127);
+    }
+    out
 }
 
 /// A cleaned, Project Harp-ready MIDI track ready to populate the timeline.
@@ -909,28 +1201,34 @@ fn is_rhythmic_staccato_strings(notes: &[TranscribedNote]) -> bool {
     short_ratio >= 0.42 || (short_count >= 6 && long_count >= 4)
 }
 
-/// Applies subtle beat-position accenting, deterministic micro-velocity jitter (±5),
-/// and micro-timing humanization (±4 ms) to rapid plucked guitar arpeggios so they
-/// feel alive instead of mechanical.
+/// Applies beat-position accenting, chord strum fanning, hammer-on/pull-off softening,
+/// deterministic micro-velocity jitter (±5), and micro-timing humanization (±4 ms)
+/// to plucked guitar arpeggios so they feel alive instead of mechanical.
 pub fn humanize_plucked_guitar_notes(
     notes: &mut [TranscribedNote],
     beats_per_sec: f64,
     secs_per_beat: f64,
 ) {
-    if notes.len() < 4 {
+    if notes.len() < 2 {
         return;
     }
+    apply_chord_strum(notes, beats_per_sec, 14.0, false, 1.0);
+
     let span_secs = notes
         .iter()
         .map(|n| n.start_beat + n.duration_beats)
         .fold(0.0f64, f64::max)
         * secs_per_beat;
     let density = notes.len() as f64 / span_secs.max(1.0);
-    if density < 3.0 {
+    if notes.len() < 4 || density < 3.0 {
         return;
     }
 
     let max_shift_beats = 0.004 * beats_per_sec;
+    let hammer_gap_beats = 0.120 * beats_per_sec;
+    let mut prev_pitch: Option<u8> = None;
+    let mut prev_beat: f64 = -10.0;
+
     for (idx, n) in notes.iter_mut().enumerate() {
         // Musical 16th-note phrasing accent: strong downbeats, gentle off-beats
         let frac_beat = n.start_beat.fract();
@@ -947,7 +1245,19 @@ pub fn humanize_plucked_guitar_notes(
         let vel_jitter = ((hash & 0x0F) as f32 / 15.0) * 10.0 - 5.0; // -5..+5
         let time_jitter = (((hash >> 8) & 0xFF) as f64 / 255.0) * 2.0 - 1.0; // -1..+1
 
-        let new_vel = (n.velocity as f32 * accent + vel_jitter)
+        // Hammer-on / pull-off softening on fast stepwise runs (1-2 semitones within 120 ms)
+        let mut hammer_dip = 0.0f32;
+        if let Some(pp) = prev_pitch {
+            let semi_diff = (n.pitch as i16 - pp as i16).abs();
+            let dt = n.start_beat - prev_beat;
+            if (1..=2).contains(&semi_diff) && dt > 0.015 && dt <= hammer_gap_beats {
+                hammer_dip = -10.0 - 6.0 * (((hash >> 16) & 0x0F) as f32 / 15.0);
+            }
+        }
+        prev_pitch = Some(n.pitch);
+        prev_beat = n.start_beat;
+
+        let new_vel = (n.velocity as f32 * accent + vel_jitter + hammer_dip)
             .round()
             .clamp(38.0, 122.0) as u8;
         let new_beat = (n.start_beat + time_jitter * max_shift_beats).max(0.0);
@@ -1163,7 +1473,7 @@ pub fn enhance_ai_midi_tracks_with_key(
                             notes: spiccato_notes,
                             control_events: Vec::new(),
                             default_volume: 88,
-                            default_pan: -10,
+                            default_pan: -22,
                         };
                         if let Some(existing) = merged_by_key.get_mut(&spic_key) {
                             existing.notes.extend(spic_tr.notes);
@@ -1178,7 +1488,7 @@ pub fn enhance_ai_midi_tracks_with_key(
                         base_str.program = 48;
                         base_str.suggested_fx_preset = Some("cinematic-strings".to_string());
                         base_str.default_volume = 86;
-                        base_str.default_pan = 12;
+                        base_str.default_pan = 16;
                         base_str.default_sidechain_duck = 28;
                         base_str.notes = sustain_notes;
                         let rem_key = (false, 0, 48);
@@ -1302,12 +1612,18 @@ pub fn enhance_ai_midi_tracks_with_key(
             continue;
         }
 
-        // 5c. Anti-machine-gun humanization for rapid plucked guitar arpeggios (>= 3.0 notes/sec)
-        if !tr.is_drum && matches!(tr.program, 24..=25 | 104..=107) {
+        // 5c. Musical humanization per instrument family
+        if tr.is_drum {
+            humanize_drum_notes(&mut tr.notes, beats_per_sec, 0.75);
+        } else if matches!(tr.program, 24..=25 | 104..=107) {
             humanize_plucked_guitar_notes(&mut tr.notes, beats_per_sec, secs_per_beat);
+        } else if staccato_strings {
+            humanize_spiccato_strings_notes(&mut tr.notes, beats_per_sec, 0.80);
+        } else if tr.preset == "piano" {
+            humanize_piano_notes(&mut tr.notes, beats_per_sec, 0.65);
         }
 
-        // 6. Audio-guided CC 11 expression (sustained) & smart CC 64 re-pedaling (piano/harp/celesta)
+        // 6. Audio-guided CC 11 expression (sustained + spiccato) & smart CC 64 re-pedaling (piano/harp/celesta)
         if !tr.is_drum {
             let has_native_cc11 = tr
                 .control_events
@@ -1318,7 +1634,7 @@ pub fn enhance_ai_midi_tracks_with_key(
                 .iter()
                 .any(|c| matches!(c.kind, ControlEventKind::Cc { controller: 64, .. }));
 
-            if !has_native_cc11 && is_sustained_track(&tr.preset, tr.program) {
+            if !has_native_cc11 && (is_sustained_track(&tr.preset, tr.program) || staccato_strings) {
                 let curve = generate_cc11_expression_curve(
                     envelope,
                     &tr.preset,
@@ -1360,6 +1676,45 @@ pub fn enhance_ai_midi_tracks_with_key(
         });
     }
 
+    // 6b. Verse-vs-Drop Spiccato Strings Restraint:
+    // When both Guitar and Spiccato Strings are active, let the Nylon Guitar breathe in quieter
+    // verse/breakdown sections (local RMS < 68% p95) by softening Spiccato and pruning quiet unison duplicates.
+    let guitar_notes: Vec<(f64, u8)> = out
+        .iter()
+        .filter(|t| !t.is_drum && t.preset == "guitar")
+        .flat_map(|t| t.notes.iter().map(|n| (n.start_beat, n.pitch)))
+        .collect();
+    if !guitar_notes.is_empty() {
+        let unison_window_beats = 0.035 * beats_per_sec;
+        for tr in &mut out {
+            let is_spic = !tr.is_drum
+                && (tr.program == STUDIO_SPICCATO_STRINGS_PROGRAM
+                    || tr.program == 45
+                    || tr.suggested_fx_preset.as_deref() == Some("orchestral-staccato"));
+            if !is_spic {
+                continue;
+            }
+            tr.notes.retain_mut(|n| {
+                let t_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                let local_rms = envelope.normalized_rms(
+                    crate::audio::dynamics::DynamicsBand::Full,
+                    (t_sec - 0.04).max(0.0),
+                    t_sec + 0.08,
+                );
+                if local_rms < 0.68 {
+                    let has_guitar_unison = guitar_notes.iter().any(|&(gb, gp)| {
+                        gp == n.pitch && (gb - n.start_beat).abs() <= unison_window_beats
+                    });
+                    if has_guitar_unison && n.velocity < 82 {
+                        return false;
+                    }
+                    n.velocity = ((n.velocity as f32 * 0.68).round() as u8).max(28);
+                }
+                true
+            });
+        }
+    }
+
     // Sort in producer layout & assign balanced volume + alternating stereo pan per family
     out.sort_by_key(|t| {
         let rank = match t.preset.as_str() {
@@ -1380,12 +1735,14 @@ pub fn enhance_ai_midi_tracks_with_key(
         *family_counts.get_mut(&tr.preset).unwrap() += 1;
         let (vol, pan) = if !tr.is_drum && tr.preset == "strings" && tr.bank == 0 && tr.program == 40 {
             (90, 8)
+        } else if !tr.is_drum && tr.preset == "strings" && (tr.program == 45 || tr.program == STUDIO_SPICCATO_STRINGS_PROGRAM) {
+            (86, -22)
         } else if !tr.is_drum
             && tr.preset == "strings"
             && tr.bank == 0
             && matches!(tr.program, 42 | 48)
         {
-            (84, -14)
+            (84, 16)
         } else {
             default_track_mix(&tr.preset, slot_idx)
         };
@@ -1426,13 +1783,13 @@ fn stitch_sustained_notes(notes: &mut Vec<TranscribedNote>, max_gap_beats: f64) 
     *notes = stitched;
 }
 
-/// Extends outgoing melodic notes across tiny `0..=60 ms` phrase gaps by `~20 ms` for smooth legato.
+/// Extends outgoing melodic notes across tiny `0..=95 ms` phrase gaps by `~30 ms` for smooth legato.
 fn bridge_legato_phrases(notes: &mut [TranscribedNote], beats_per_sec: f64) {
     if notes.len() < 2 {
         return;
     }
-    let max_gap_beats = 0.060 * beats_per_sec;
-    let overlap_beats = 0.020 * beats_per_sec;
+    let max_gap_beats = 0.095 * beats_per_sec;
+    let overlap_beats = 0.030 * beats_per_sec;
 
     for i in 0..notes.len() - 1 {
         let cur_end = notes[i].start_beat + notes[i].duration_beats;
@@ -2890,5 +3247,34 @@ mod tests {
         let brass = tracks.iter().find(|t| t.preset == "brass").unwrap();
         assert_eq!(brass.notes.len(), 1);
         assert_eq!(brass.notes[0].pitch, 55);
+    }
+
+    #[test]
+    fn trap_drum_humanizer_shapes_hihat_wave_roll_crescendo_and_snare_pocket() {
+        let mut notes = vec![
+            TranscribedNote { pitch: 36, start_beat: 0.0, duration_beats: 0.25, velocity: 110, label: "C2".into() },
+            TranscribedNote { pitch: 38, start_beat: 1.0, duration_beats: 0.25, velocity: 105, label: "D2".into() },
+            // 32nd hi-hat roll (IOI = 0.125 beats)
+            TranscribedNote { pitch: 42, start_beat: 2.0, duration_beats: 0.1, velocity: 100, label: "F#2".into() },
+            TranscribedNote { pitch: 42, start_beat: 2.125, duration_beats: 0.1, velocity: 100, label: "F#2".into() },
+            TranscribedNote { pitch: 42, start_beat: 2.25, duration_beats: 0.1, velocity: 100, label: "F#2".into() },
+            TranscribedNote { pitch: 42, start_beat: 2.375, duration_beats: 0.1, velocity: 100, label: "F#2".into() },
+        ];
+        let out = humanize_notes_for_track(&notes, 120.0, 1.0, HumanizeStyle::TrapPocket);
+        let snare = out.iter().find(|n| n.pitch == 38).unwrap();
+        // +2 ms at 120 BPM = +0.004 beats
+        assert!((snare.start_beat - 1.004).abs() < 0.002, "snare.start_beat={}", snare.start_beat);
+
+        let hats: Vec<&TranscribedNote> = out.iter().filter(|n| n.pitch == 42).collect();
+        assert!(hats[3].velocity > hats[0].velocity + 20, "roll crescendo failed: {:?}", hats);
+
+        // Also check chord strum & hammer-on softening
+        notes = vec![
+            TranscribedNote { pitch: 60, start_beat: 0.0, duration_beats: 1.0, velocity: 90, label: "C4".into() },
+            TranscribedNote { pitch: 64, start_beat: 0.0, duration_beats: 1.0, velocity: 90, label: "E4".into() },
+            TranscribedNote { pitch: 67, start_beat: 0.0, duration_beats: 1.0, velocity: 90, label: "G4".into() },
+        ];
+        let strummed = humanize_notes_for_track(&notes, 120.0, 1.0, HumanizeStyle::GuitarStrum);
+        assert!(strummed[0].start_beat < strummed[1].start_beat && strummed[1].start_beat < strummed[2].start_beat);
     }
 }

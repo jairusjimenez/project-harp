@@ -143,6 +143,7 @@ pub fn run() {
             commands::keybinds_import_file,
             commands::midi_import_file,
             commands::midi_export_file,
+            commands::humanize_track_notes,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Project Harp");

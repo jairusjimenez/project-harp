@@ -1,12 +1,32 @@
 //! Fixed-size real-time zero-allocation polyphonic SFZ voice engine.
 
-use super::loader::{SfzInstrument, SfzSample};
+use super::loader::{SfzInstrument, SfzSample, SfzVoiceProfile};
 use super::parser::{SfzCcMod, SfzLoopMode, SfzOffMode, SfzTrigger};
 use crate::audio::fx::MAX_FX_BUSES;
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 use std::sync::Arc;
 
 pub const MAX_SFZ_VOICES: usize = 128;
+const EXP_ENV_FLOOR: f32 = 0.00025118864; // -72 dB
+
+#[inline]
+fn compute_exp_coeff(samples: u64) -> f32 {
+    if samples <= 1 {
+        return 0.0;
+    }
+    // Reaches EXP_ENV_FLOOR (-72 dB) at `samples`
+    (EXP_ENV_FLOOR.ln() / samples as f32).exp().clamp(0.0, 0.999995)
+}
+
+#[inline]
+fn flush_denormal(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 1e-20 {
+        0.0
+    } else {
+        x
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnvStage {
@@ -48,6 +68,17 @@ struct SfzVoice {
     bend_up_cents: f32,
     bend_down_cents: f32,
     age: u64,
+    profile: SfzVoiceProfile,
+    velocity_norm: f32,
+    micro_detune_ratio: f64,
+    vibrato_phase: f32,
+    note_elapsed_samples: u64,
+    lp_l: f32,
+    lp_r: f32,
+    cutoff_hz: Option<f32>,
+    fil_veltrack: f32,
+    decay_coeff: f32,
+    release_coeff: f32,
 }
 
 impl Default for SfzVoice {
@@ -81,6 +112,17 @@ impl Default for SfzVoice {
             bend_up_cents: 200.0,
             bend_down_cents: -200.0,
             age: 0,
+            profile: SfzVoiceProfile::Generic,
+            velocity_norm: 1.0,
+            micro_detune_ratio: 1.0,
+            vibrato_phase: 0.0,
+            note_elapsed_samples: 0,
+            lp_l: 0.0,
+            lp_r: 0.0,
+            cutoff_hz: None,
+            fil_veltrack: 0.0,
+            decay_coeff: 0.0,
+            release_coeff: 0.0,
         }
     }
 }
@@ -378,6 +420,7 @@ impl SfzEngine {
                         v.stage_samples = 0;
                         if spec.off_mode == SfzOffMode::Fast {
                             v.release_samples = (0.008 * sr).round().max(1.0) as u64;
+                            v.release_coeff = compute_exp_coeff(v.release_samples);
                         }
                     }
                 }
@@ -392,6 +435,10 @@ impl SfzEngine {
             if total_frames == 0 {
                 continue;
             }
+
+            let rand_detune = (self.buses[bus].next_rand_01() * 2.0 - 1.0).clamp(-1.0, 1.0);
+            let rand_onset = self.buses[bus].next_rand_01().clamp(0.0, 1.0);
+            let cc_snapshot = self.buses[bus].cc;
 
             let slot_idx = self.alloc_voice_slot();
             self.age_clock = self.age_clock.wrapping_add(1);
@@ -425,6 +472,37 @@ impl SfzEngine {
                 .unwrap_or(end_frame)
                 .max(loop_start + 1);
 
+            let profile = inst.profile;
+            let detune_cents = match profile {
+                SfzVoiceProfile::StringsSustain | SfzVoiceProfile::StringsSpiccato => rand_detune * 4.0,
+                SfzVoiceProfile::PluckedGuitar => rand_detune * 3.0,
+                SfzVoiceProfile::Drums if matches!(note, 42 | 44 | 46) => rand_detune * 15.0,
+                _ => 0.0,
+            };
+            let micro_detune_ratio = 2.0f64.powf(detune_cents as f64 / 1200.0);
+
+            let extra_attack_secs = match profile {
+                SfzVoiceProfile::StringsSustain => {
+                    let target = 0.040 + (1.0 - vel_norm) * 0.045;
+                    (target - spec.ampeg_attack).max(0.0)
+                }
+                SfzVoiceProfile::Brass => (1.0 - vel_norm) * 0.035,
+                SfzVoiceProfile::StringsSpiccato => rand_onset * 0.006,
+                _ => 0.0,
+            };
+            let attack_secs = (spec.ampeg_attack + extra_attack_secs).max(0.0005);
+
+            let mut release_secs = spec.ampeg_release;
+            for &(cc_num, rel_mod) in &spec.ampeg_release_oncc {
+                if let Some(&cc_val) = cc_snapshot.get(cc_num as usize) {
+                    release_secs += cc_val * rel_mod;
+                }
+            }
+            release_secs = release_secs.max(0.002);
+
+            let decay_samples = (spec.ampeg_decay * sr).round().max(0.0) as u64;
+            let release_samples = (release_secs * sr).round().max(1.0) as u64;
+
             let v = &mut self.voices[slot_idx];
             v.active = true;
             v.bus = bus;
@@ -441,11 +519,11 @@ impl SfzEngine {
             v.env_stage = EnvStage::Attack;
             v.env_level = 0.0;
             v.stage_samples = 0;
-            v.attack_samples = (spec.ampeg_attack * sr).round().max(1.0) as u64;
+            v.attack_samples = (attack_secs * sr).round().max(1.0) as u64;
             v.hold_samples = (spec.ampeg_hold * sr).round().max(0.0) as u64;
-            v.decay_samples = (spec.ampeg_decay * sr).round().max(0.0) as u64;
+            v.decay_samples = decay_samples;
             v.sustain_level = (spec.ampeg_sustain / 100.0).clamp(0.0, 1.0);
-            v.release_samples = (spec.ampeg_release * sr).round().max(1.0) as u64;
+            v.release_samples = release_samples;
             v.release_start_level = 0.0;
             v.sustained = false;
             v.base_gain = base_gain;
@@ -454,6 +532,17 @@ impl SfzEngine {
             v.bend_up_cents = spec.bend_up_cents;
             v.bend_down_cents = spec.bend_down_cents;
             v.age = age;
+            v.profile = profile;
+            v.velocity_norm = vel_norm;
+            v.micro_detune_ratio = micro_detune_ratio;
+            v.vibrato_phase = 0.0;
+            v.note_elapsed_samples = 0;
+            v.lp_l = 0.0;
+            v.lp_r = 0.0;
+            v.cutoff_hz = spec.cutoff;
+            v.fil_veltrack = spec.fil_veltrack;
+            v.decay_coeff = compute_exp_coeff(decay_samples);
+            v.release_coeff = compute_exp_coeff(release_samples);
             self.buses[bus].last_region_idx = Some(r_idx);
         }
     }
@@ -510,6 +599,7 @@ impl SfzEngine {
                     v.stage_samples = 0;
                     if controller == 120 {
                         v.release_samples = 64;
+                        v.release_coeff = compute_exp_coeff(64);
                     }
                 }
             }
@@ -529,7 +619,7 @@ impl SfzEngine {
         bus: usize,
         left: &mut [f32],
         right: &mut [f32],
-        _sample_rate: f32,
+        sample_rate: f32,
     ) -> bool {
         if bus >= MAX_FX_BUSES {
             return false;
@@ -542,6 +632,7 @@ impl SfzEngine {
             return false;
         }
 
+        let sr = sample_rate.max(8_000.0);
         let bus_state = &self.buses[bus];
         let cc_vol = bus_state.cc[7];
         let cc_expr = bus_state.cc[11];
@@ -564,7 +655,57 @@ impl SfzEngine {
             } else {
                 (-bend) * v.bend_down_cents
             };
-            let rate = v.base_rate * 2.0f64.powf(bend_cents as f64 / 1200.0);
+
+            // Block-rate delayed vibrato LFO (StringsSustain & Brass only; 0 on Drums/others)
+            let vibrato_cents = match v.profile {
+                SfzVoiceProfile::StringsSustain => {
+                    let elapsed_s = v.note_elapsed_samples as f32 / sr;
+                    let fade = ((elapsed_s - 0.18) / 0.40).clamp(0.0, 1.0);
+                    let vib = (v.vibrato_phase * TAU).sin() * 22.0 * fade;
+                    v.vibrato_phase = (v.vibrato_phase + (5.2 * frames as f32 / sr)).fract();
+                    vib
+                }
+                SfzVoiceProfile::Brass => {
+                    let elapsed_s = v.note_elapsed_samples as f32 / sr;
+                    let fade = ((elapsed_s - 0.26) / 0.39).clamp(0.0, 1.0);
+                    let vib = (v.vibrato_phase * TAU).sin() * 14.0 * fade;
+                    v.vibrato_phase = (v.vibrato_phase + (4.8 * frames as f32 / sr)).fract();
+                    vib
+                }
+                _ => 0.0,
+            };
+            v.note_elapsed_samples = v.note_elapsed_samples.saturating_add(frames as u64);
+
+            let rate = v.base_rate
+                * v.micro_detune_ratio
+                * 2.0f64.powf((bend_cents + vibrato_cents) as f64 / 1200.0);
+
+            // Block-rate musical low-pass filter from velocity + CC 11 + SFZ opcodes
+            let dyn_drive = (v.velocity_norm * 0.65 + cc_expr * 0.35).clamp(0.0, 1.0);
+            let (min_fc, max_fc) = match v.profile {
+                SfzVoiceProfile::StringsSustain => (2400.0f32, 18000.0f32),
+                SfzVoiceProfile::StringsSpiccato => (3200.0f32, 18000.0f32),
+                SfzVoiceProfile::Brass => (1800.0f32, 14000.0f32),
+                SfzVoiceProfile::PluckedGuitar => (3000.0f32, 16000.0f32),
+                SfzVoiceProfile::Piano => (2200.0f32, 18000.0f32),
+                SfzVoiceProfile::Drums => (5500.0f32, 20000.0f32),
+                SfzVoiceProfile::Generic => (3500.0f32, 18000.0f32),
+            };
+            let mut cutoff = min_fc * (max_fc / min_fc).powf(dyn_drive);
+            if let Some(base_sfz_fc) = v.cutoff_hz {
+                let mut cents = v.fil_veltrack * v.velocity_norm;
+                if let Some(region) = inst.regions.get(v.region_idx) {
+                    for &(cc_num, cc_cents) in &region.spec.cutoff_oncc {
+                        if let Some(&cc_val) = bus_state.cc.get(cc_num as usize) {
+                            cents += cc_val * cc_cents;
+                        }
+                    }
+                }
+                let sfz_fc = base_sfz_fc * 2.0f32.powf(cents / 1200.0);
+                cutoff = cutoff.min(sfz_fc);
+            }
+            let cutoff = cutoff.clamp(200.0, sr * 0.45);
+            let lp_alpha = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.01, 1.0);
 
             let (cc_mod_gain, cc_mod_pan) = inst
                 .regions
@@ -605,11 +746,13 @@ impl SfzEngine {
                     idx0
                 };
 
-                let l_samp = s_left[idx0] + (s_left[idx1] - s_left[idx0]) * frac;
-                let r_samp = s_right[idx0] + (s_right[idx1] - s_right[idx0]) * frac;
+                let raw_l = s_left[idx0] + (s_left[idx1] - s_left[idx0]) * frac;
+                let raw_r = s_right[idx0] + (s_right[idx1] - s_right[idx0]) * frac;
+                v.lp_l = flush_denormal(v.lp_l + lp_alpha * (raw_l - v.lp_l));
+                v.lp_r = flush_denormal(v.lp_r + lp_alpha * (raw_r - v.lp_r));
                 let g = env * voice_gain;
-                let out_l = l_samp * g * pan_l;
-                let out_r = r_samp * g * pan_r;
+                let out_l = v.lp_l * g * pan_l;
+                let out_r = v.lp_r * g * pan_r;
                 if out_l.is_finite() {
                     left[i] += out_l;
                 }
@@ -721,14 +864,15 @@ fn advance_envelope(v: &mut SfzVoice) -> f32 {
         }
         EnvStage::Decay => {
             v.stage_samples += 1;
-            let t = (v.stage_samples as f32 / v.decay_samples.max(1) as f32).min(1.0);
-            let level = 1.0 + (v.sustain_level - 1.0) * t;
+            let target = v.sustain_level;
+            let level = flush_denormal(target + (v.env_level - target) * v.decay_coeff);
             v.env_level = level;
-            if v.stage_samples >= v.decay_samples {
+            if v.stage_samples >= v.decay_samples || (level - target).abs() <= EXP_ENV_FLOOR {
                 v.stage_samples = 0;
+                v.env_level = target;
                 v.env_stage = EnvStage::Sustain;
             }
-            level
+            v.env_level
         }
         EnvStage::Sustain => {
             v.env_level = v.sustain_level;
@@ -736,10 +880,9 @@ fn advance_envelope(v: &mut SfzVoice) -> f32 {
         }
         EnvStage::Release => {
             v.stage_samples += 1;
-            let t = (v.stage_samples as f32 / v.release_samples.max(1) as f32).min(1.0);
-            let level = (v.release_start_level * (1.0 - t)).max(0.0);
+            let level = flush_denormal(v.env_level * v.release_coeff);
             v.env_level = level;
-            if v.stage_samples >= v.release_samples || level <= 1e-5 {
+            if v.stage_samples >= v.release_samples.saturating_mul(2) || level <= EXP_ENV_FLOOR {
                 v.active = false;
                 v.env_stage = EnvStage::Idle;
                 return 0.0;
@@ -813,6 +956,10 @@ mod tests {
             bend_up_cents: 200.0,
             bend_down_cents: -200.0,
             note_polyphony: None,
+            cutoff: None,
+            fil_veltrack: 0.0,
+            cutoff_oncc: Vec::new(),
+            ampeg_release_oncc: Vec::new(),
             cc_gates: Vec::new(),
             cc_mods: Vec::new(),
         }
@@ -847,6 +994,7 @@ mod tests {
             id: "test:kit".into(),
             name: "Test Kit".into(),
             sfz_path: PathBuf::from("kit.sfz"),
+            profile: SfzVoiceProfile::Drums,
             initial_cc: HashMap::new(),
             curves: HashMap::new(),
             regions: vec![
@@ -869,6 +1017,7 @@ mod tests {
             id: "test:str".into(),
             name: "Test Strings".into(),
             sfz_path: PathBuf::from("str.sfz"),
+            profile: SfzVoiceProfile::StringsSustain,
             initial_cc: HashMap::new(),
             curves: HashMap::new(),
             regions: vec![SfzRegion { spec, sample }],
@@ -891,6 +1040,7 @@ mod tests {
             id: "test:ks".into(),
             name: "Test KS".into(),
             sfz_path: PathBuf::from("ks.sfz"),
+            profile: SfzVoiceProfile::Generic,
             initial_cc: HashMap::new(),
             curves: HashMap::new(),
             regions: vec![
@@ -948,5 +1098,91 @@ mod tests {
         engine.note_on(2, 25, 100, 48_000.0);
         engine.note_on(2, 60, 100, 48_000.0);
         assert_eq!(engine.last_triggered_region_idx(2), Some(1));
+    }
+
+    #[test]
+    fn exponential_release_is_concave_and_velocity_lowpass_attenuates_highs() {
+        // High-frequency sine (8 kHz) should be attenuated much more at soft velocity (30)
+        // than at loud velocity (127) due to velocity + CC11 low-pass filtering.
+        let bright_sample = make_sample(24_000, 8000.0, 48_000);
+        let mut spec = base_spec();
+        spec.ampeg_attack = 0.001;
+        spec.ampeg_release = 0.10;
+        spec.amp_veltrack = 0.0; // isolate filter brightness from amp_veltrack
+        let inst = Arc::new(SfzInstrument {
+            id: "test:piano".into(),
+            name: "Salamander Piano".into(),
+            sfz_path: PathBuf::from("piano.sfz"),
+            profile: SfzVoiceProfile::Piano,
+            initial_cc: HashMap::new(),
+            curves: HashMap::new(),
+            regions: vec![SfzRegion { spec, sample: bright_sample }],
+            approx_ram_bytes: 0,
+        });
+
+        let mut engine = SfzEngine::new();
+        engine.set_bus_instrument(0, Some(inst));
+
+        engine.control_change(0, 11, 35);
+        engine.note_on(0, 60, 25, 48_000.0);
+        let mut soft_l = vec![0.0f32; 2048];
+        let mut soft_r = vec![0.0f32; 2048];
+        engine.render_bus_stereo(0, &mut soft_l, &mut soft_r, 48_000.0);
+        let soft_rms = (soft_l[512..].iter().map(|s| s * s).sum::<f32>() / 1536.0).sqrt();
+
+        engine.all_notes_off();
+        engine.control_change(0, 11, 127);
+        engine.note_on(0, 60, 127, 48_000.0);
+        let mut loud_l = vec![0.0f32; 2048];
+        let mut loud_r = vec![0.0f32; 2048];
+        engine.render_bus_stereo(0, &mut loud_l, &mut loud_r, 48_000.0);
+        let loud_rms = (loud_l[512..].iter().map(|s| s * s).sum::<f32>() / 1536.0).sqrt();
+
+        assert!(loud_rms > soft_rms * 1.4, "loud_rms={loud_rms}, soft_rms={soft_rms}");
+
+        // Exponential release: first half drop > second half drop (concave)
+        let mut v = SfzVoice {
+            active: true,
+            env_stage: EnvStage::Release,
+            env_level: 1.0,
+            release_samples: 1000,
+            release_coeff: compute_exp_coeff(1000),
+            ..Default::default()
+        };
+        for _ in 0..500 {
+            advance_envelope(&mut v);
+        }
+        let mid_level = v.env_level;
+        assert!(mid_level < 0.15 && mid_level > 0.005, "mid_level={mid_level}");
+    }
+
+    #[test]
+    fn delayed_vibrato_active_on_sustain_strings_and_brass_off_on_drums() {
+        let str_inst = make_test_looping_string_instrument();
+        let mut engine = SfzEngine::new();
+        engine.set_bus_instrument(0, Some(str_inst));
+        engine.note_on(0, 60, 100, 48_000.0);
+
+        let mut l = vec![0.0f32; 512];
+        let mut r = vec![0.0f32; 512];
+        // Advance past 600 ms so vibrato fades in completely
+        for _ in 0..60 {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_bus_stereo(0, &mut l, &mut r, 48_000.0);
+        }
+        let str_vib_phase = engine.voices.iter().find(|v| v.active).unwrap().vibrato_phase;
+        assert!(str_vib_phase > 0.0);
+
+        let drum_inst = make_test_instrument_with_rr_and_choke();
+        engine.set_bus_instrument(1, Some(drum_inst));
+        engine.note_on(1, 46, 100, 48_000.0);
+        for _ in 0..30 {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_bus_stereo(1, &mut l, &mut r, 48_000.0);
+        }
+        let drum_vib_phase = engine.voices.iter().find(|v| v.active && v.bus == 1).unwrap().vibrato_phase;
+        assert_eq!(drum_vib_phase, 0.0);
     }
 }

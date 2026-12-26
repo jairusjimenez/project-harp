@@ -33,6 +33,7 @@ import type {
   FxLibraryItem,
   FxParams,
   FxSlot,
+  HumanizeStyle,
   ImportedSongResult,
   LiveRecordingClip,
   MicLivePeaksEvent,
@@ -256,6 +257,11 @@ interface DawState {
   pushHistoryCheckpoint: () => void;
   deleteNote: (trackId: string, noteId: string) => void;
   clearTrackNotes: (trackId: string) => void;
+  humanizeTrack: (
+    trackId: string,
+    amount: number,
+    style: HumanizeStyle
+  ) => Promise<void>;
 
   undo: () => void;
   redo: () => void;
@@ -2127,6 +2133,26 @@ export const useDawStore = create<DawState>((set, get) => ({
 
   commitSequencerSync: () => {
     syncSequencer(get().tracks);
+  },
+
+  humanizeTrack: async (trackId, amount, style) => {
+    const track = get().tracks.find((t) => t.id === trackId);
+    if (!track || track.notes.length === 0) return;
+    const humanized = await audioApi.humanizeTrackNotes(
+      track.notes,
+      get().bpm,
+      amount,
+      style
+    );
+    get().pushHistoryCheckpoint();
+    set((state) => ({
+      tracks: state.tracks.map((t) =>
+        t.id === trackId ? { ...t, notes: humanized } : t
+      ),
+      isDirty: true,
+    }));
+    get().commitSequencerSync();
+    get().showToast(`Humanized "${track.name}"`);
   },
 
   moveNote: (

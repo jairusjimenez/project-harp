@@ -4,7 +4,7 @@ pub mod loader;
 pub mod parser;
 pub mod voice;
 
-pub use loader::{SfzInstrument, SfzRegion, SfzRegistry, SfzSample};
+pub use loader::{SfzInstrument, SfzRegion, SfzRegistry, SfzSample, SfzVoiceProfile};
 pub use voice::{SfzEngine, MAX_SFZ_VOICES};
 
 use std::sync::Arc;

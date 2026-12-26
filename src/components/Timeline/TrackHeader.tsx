@@ -1,10 +1,41 @@
-import { memo, useState } from "react";
-import { Eraser, Pencil, Trash2 } from "lucide-react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Eraser, Pencil, Sparkles, Trash2 } from "lucide-react";
 import { normalizeFxParams } from "../../lib/fxCatalog";
 import { PresetIcon } from "./AddTrackMenu";
 import { InstrumentPicker } from "./InstrumentPicker";
 import { formatPan, PanKnob } from "./PanKnob";
-import type { AudioInputDevice, Track } from "../../types/daw";
+import type { AudioInputDevice, HumanizeStyle, Track } from "../../types/daw";
+
+const HUMANIZE_STYLE_OPTIONS: Array<{ value: HumanizeStyle; label: string }> = [
+  { value: "trap_pocket", label: "Trap Pocket" },
+  { value: "guitar_strum", label: "Guitar Strum" },
+  { value: "piano_touch", label: "Piano Touch" },
+  { value: "expressive_orchestra", label: "Expressive Orchestra" },
+  { value: "subtle_groove", label: "Subtle Groove" },
+];
+
+function defaultHumanizeStyleForTrack(track: Track): HumanizeStyle {
+  const lower = `${track.preset} ${track.name}`.toLowerCase();
+  if (track.preset === "drums" || lower.includes("drum") || lower.includes("808")) {
+    return "trap_pocket";
+  }
+  if (track.preset === "guitar" || lower.includes("guitar")) {
+    return "guitar_strum";
+  }
+  if (track.preset === "piano" || lower.includes("piano")) {
+    return "piano_touch";
+  }
+  if (
+    track.preset === "strings" ||
+    track.preset === "brass" ||
+    lower.includes("string") ||
+    lower.includes("brass")
+  ) {
+    return "expressive_orchestra";
+  }
+  return "subtle_groove";
+}
 
 interface TrackHeaderProps {
   track: Track;
@@ -21,6 +52,7 @@ interface TrackHeaderProps {
   onVolumeChange: (id: string, volume: number) => void;
   onPanChange: (id: string, pan: number) => void;
   onOpenFx: (id: string) => void;
+  onHumanize: (id: string, amount: number, style: HumanizeStyle) => void;
   onClearNotes: (id: string) => void;
   onRemove: (id: string) => void;
 }
@@ -40,11 +72,61 @@ export const TrackHeader = memo(function TrackHeader({
   onVolumeChange,
   onPanChange,
   onOpenFx,
+  onHumanize,
   onClearNotes,
   onRemove,
 }: TrackHeaderProps) {
   const [editing, setEditing] = useState(false);
   const [nameDraft, setNameDraft] = useState(track.name);
+  const [humanizeOpen, setHumanizeOpen] = useState(false);
+  const [humanizeStyle, setHumanizeStyle] = useState<HumanizeStyle>(() =>
+    defaultHumanizeStyleForTrack(track)
+  );
+  const [humanizeAmount, setHumanizeAmount] = useState(55);
+  const humanizeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const humanizePopoverRef = useRef<HTMLDivElement | null>(null);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number }>({
+    top: 100,
+    left: 280,
+  });
+
+  useLayoutEffect(() => {
+    if (!humanizeOpen || !humanizeBtnRef.current) return;
+    const updatePos = () => {
+      const rect = humanizeBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const width = 260;
+      const left = Math.min(rect.right + 8, window.innerWidth - width - 12);
+      const top = Math.min(Math.max(12, rect.top - 10), window.innerHeight - 230);
+      setPopoverPos({ top, left });
+    };
+    updatePos();
+    window.addEventListener("resize", updatePos);
+    return () => window.removeEventListener("resize", updatePos);
+  }, [humanizeOpen]);
+
+  useEffect(() => {
+    if (!humanizeOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        humanizePopoverRef.current?.contains(target) ||
+        humanizeBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setHumanizeOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHumanizeOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [humanizeOpen]);
 
   const isInstrumentTrack = track.preset !== "mic" && track.preset !== "fx";
   const normalizedFx = normalizeFxParams(track.fx);
@@ -204,6 +286,32 @@ export const TrackHeader = memo(function TrackHeader({
             S
           </button>
 
+          {isInstrumentTrack && track.notes.length > 0 && (
+            <button
+              ref={humanizeBtnRef}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!humanizeOpen) {
+                  setHumanizeStyle(defaultHumanizeStyleForTrack(track));
+                }
+                setHumanizeOpen((v) => !v);
+              }}
+              title="Humanize MIDI feel"
+              aria-label={`Humanize ${track.name}`}
+              aria-expanded={humanizeOpen}
+              className={`touch-action-reveal p-1.5 rounded transition-opacity cursor-pointer ${
+                humanizeOpen
+                  ? "bg-[#38BDF8]/20 text-[#7DD3FC] opacity-100"
+                  : selected
+                  ? "text-[#8F99AB] hover:text-[#7DD3FC] hover:bg-[#121418] opacity-100"
+                  : "text-[#8F99AB] hover:text-[#7DD3FC] hover:bg-[#121418] opacity-0 group-hover:opacity-100 focus:opacity-100"
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           {(track.notes.length > 0 || track.audioClips.length > 0) && (
             <button
               type="button"
@@ -306,6 +414,75 @@ export const TrackHeader = memo(function TrackHeader({
           </span>
         </div>
       </div>
+
+      {humanizeOpen &&
+        createPortal(
+          <div
+            ref={humanizePopoverRef}
+            role="dialog"
+            aria-label={`Humanize ${track.name}`}
+            style={{ top: `${popoverPos.top}px`, left: `${popoverPos.left}px` }}
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="fixed z-50 w-[260px] rounded-xl bg-[#1A1D24] border border-[#3D4557] shadow-2xl p-3 flex flex-col gap-2.5 text-[#F1F4F9]"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Sparkles className="w-3.5 h-3.5 text-[#38BDF8]" />
+                <span>Humanize MIDI Feel</span>
+              </div>
+              <span className="text-[10px] text-[#8F99AB] tabular-nums">
+                {humanizeAmount}%
+              </span>
+            </div>
+
+            <label className="flex flex-col gap-1 text-[11px] text-[#C9D1DF]">
+              <span>Feel Style</span>
+              <select
+                value={humanizeStyle}
+                onChange={(e) =>
+                  setHumanizeStyle(e.target.value as HumanizeStyle)
+                }
+                className="h-7 rounded bg-[#121418] border border-[#2E3442] px-2 text-xs text-[#F1F4F9] focus:outline-none focus:border-[#38BDF8] cursor-pointer"
+              >
+                {HUMANIZE_STYLE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-[#C9D1DF]">
+              <span>Amount</span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={humanizeAmount}
+                onChange={(e) => setHumanizeAmount(Number(e.target.value))}
+                className="studio-slider w-full"
+              />
+            </label>
+
+            <p className="text-[10px] leading-relaxed text-[#8F99AB]">
+              Adds subtle timing, loudness &amp; strum variations so MIDI feels
+              played by a real musician.
+            </p>
+
+            <button
+              type="button"
+              onClick={() => {
+                onHumanize(track.id, humanizeAmount / 100, humanizeStyle);
+                setHumanizeOpen(false);
+              }}
+              className="h-8 rounded-lg bg-[#2563EB] hover:bg-[#3B82F6] text-xs font-semibold text-white transition-colors cursor-pointer"
+            >
+              Apply Humanize
+            </button>
+          </div>,
+          document.body
+        )}
     </div>
   );
 });

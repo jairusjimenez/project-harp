@@ -2,7 +2,7 @@
 //! and the in-app SoundPack plugin installer.
 
 use crate::audio::{
-    analysis::{analyze_audio_file, SongAnalysisResult},
+    analysis::{analyze_audio_file, SongAnalysisResult, TranscribedNote},
     clips::ScheduledAudioClipInput,
     export::{export_project_to_mp3, ExportResult, MixdownRequest},
     fx::FxParams,
@@ -21,8 +21,8 @@ use crate::media::{
     list_fx_library, save_trimmed_clip, ExtractedAudioClip, FxLibraryItem,
 };
 use crate::midi_import::{
-    export_midi_file, parse_midi_file, MidiExportRequest, MidiExportResult,
-    MidiPostProcessOptions, ParsedMidiFile,
+    export_midi_file, humanize_notes_for_track, parse_midi_file, HumanizeStyle,
+    MidiExportRequest, MidiExportResult, MidiPostProcessOptions, ParsedMidiFile,
 };
 use crate::project::{
     load_project_folder, save_project_folder, ProjectFile, ProjectLoadResult, ProjectSaveResult,
@@ -755,4 +755,14 @@ pub async fn midi_export_file(
     tokio::task::spawn_blocking(move || export_midi_file(&target, &request))
         .await
         .map_err(|e| format!("MIDI export worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn humanize_track_notes(
+    notes: Vec<TranscribedNote>,
+    bpm: f32,
+    amount: f32,
+    style: HumanizeStyle,
+) -> Result<Vec<TranscribedNote>, String> {
+    Ok(humanize_notes_for_track(&notes, bpm, amount, style))
 }

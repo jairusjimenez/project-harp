@@ -12,6 +12,7 @@ import type {
   ExtractedAudioClip,
   FxLibraryItem,
   FxParams,
+  HumanizeStyle,
   ImportedSongResult,
   MasterMeterSnapshot,
   MicLivePeaksEvent,
@@ -40,6 +41,7 @@ import type {
   SfzPackProgressEvent,
   SfzPackQuality,
   PackStorageInfo,
+  TrackNote,
   TransportSnapshot,
 } from "../types/daw";
 
@@ -1023,5 +1025,47 @@ export const audioApi = {
       });
     }
     return () => {};
+  },
+
+  async humanizeTrackNotes(
+    notes: TrackNote[],
+    bpm: number,
+    amount: number,
+    style: HumanizeStyle
+  ): Promise<TrackNote[]> {
+    if (!isTauriRuntime() || notes.length === 0) {
+      return notes;
+    }
+    const payloadNotes = notes.map(
+      ({ pitch, startBeat, durationBeats, velocity, label }) => ({
+        pitch,
+        startBeat,
+        durationBeats,
+        velocity,
+        label,
+      })
+    );
+    const updated = await invoke<
+      Array<{
+        pitch: number;
+        startBeat: number;
+        durationBeats: number;
+        velocity: number;
+        label: string;
+      }>
+    >("humanize_track_notes", {
+      notes: payloadNotes,
+      bpm,
+      amount,
+      style,
+    });
+    return updated.map((n, idx) => ({
+      id: notes[idx]?.id ?? `hum-${idx}-${n.pitch}`,
+      pitch: n.pitch,
+      startBeat: n.startBeat,
+      durationBeats: n.durationBeats,
+      velocity: n.velocity,
+      label: n.label,
+    }));
   },
 };

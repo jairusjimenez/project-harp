@@ -98,6 +98,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const pushHistoryCheckpoint = useDawStore((s) => s.pushHistoryCheckpoint);
   const deleteNote = useDawStore((s) => s.deleteNote);
   const clearTrackNotes = useDawStore((s) => s.clearTrackNotes);
+  const humanizeTrack = useDawStore((s) => s.humanizeTrack);
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const addTrackButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -491,6 +492,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     onVolumeChange={setTrackVolume}
                     onPanChange={setTrackPan}
                     onOpenFx={handleOpenFx}
+                    onHumanize={(id, amt, style) => void humanizeTrack(id, amt, style)}
                     onClearNotes={clearTrackNotes}
                     onRemove={removeTrack}
                   />

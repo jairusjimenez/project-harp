@@ -75,6 +75,10 @@ pub struct SfzRegionSpec {
     pub bend_up_cents: f32,
     pub bend_down_cents: f32,
     pub note_polyphony: Option<u8>,
+    pub cutoff: Option<f32>,
+    pub fil_veltrack: f32,
+    pub cutoff_oncc: Vec<(u8, f32)>,
+    pub ampeg_release_oncc: Vec<(u8, f32)>,
     pub cc_gates: Vec<(u8, f32, f32)>,
     pub cc_mods: Vec<SfzCcMod>,
 }
@@ -127,6 +131,10 @@ struct RegionDraft {
     bend_up_cents: f32,
     bend_down_cents: f32,
     note_polyphony: Option<u8>,
+    cutoff: Option<f32>,
+    fil_veltrack: f32,
+    cutoff_oncc: Vec<(u8, f32)>,
+    ampeg_release_oncc: Vec<(u8, f32)>,
     locc: HashMap<u8, f32>,
     hicc: HashMap<u8, f32>,
     cc_mods: Vec<SfzCcMod>,
@@ -173,6 +181,10 @@ impl Default for RegionDraft {
             bend_up_cents: 200.0,
             bend_down_cents: -200.0,
             note_polyphony: None,
+            cutoff: None,
+            fil_veltrack: 0.0,
+            cutoff_oncc: Vec::new(),
+            ampeg_release_oncc: Vec::new(),
             locc: HashMap::new(),
             hicc: HashMap::new(),
             cc_mods: Vec::new(),
@@ -501,10 +513,19 @@ fn parse_cc_suffix(key: &str, prefix: &str) -> Option<u8> {
 }
 
 fn parse_oncc_opcode(key: &str) -> Option<(&str, u8)> {
-    let idx = key.find("_oncc")?;
-    let base = &key[..idx];
-    let cc = key[idx + 5..].parse::<u8>().ok().filter(|&c| c <= 127)?;
-    Some((base, cc))
+    if let Some(idx) = key.find("_oncc") {
+        let base = &key[..idx];
+        let cc = key[idx + 5..].parse::<u8>().ok().filter(|&c| c <= 127)?;
+        return Some((base, cc));
+    }
+    if let Some(idx) = key.find("_cc") {
+        let base = &key[..idx];
+        if !base.is_empty() {
+            let cc = key[idx + 3..].parse::<u8>().ok().filter(|&c| c <= 127)?;
+            return Some((base, cc));
+        }
+    }
+    None
 }
 
 fn parse_curvecc_opcode(key: &str) -> Option<(&str, u8)> {
@@ -701,6 +722,20 @@ fn apply_region_opcode(draft: &mut RegionDraft, key: &str, val: &str, ignored_op
                 draft.note_polyphony = Some(v);
             }
         }
+        "cutoff" => {
+            if let Ok(v) = val.parse::<f32>() {
+                if v.is_finite() && v > 0.0 {
+                    draft.cutoff = Some(v.clamp(20.0, 22_000.0));
+                }
+            }
+        }
+        "fil_veltrack" => {
+            if let Ok(v) = val.parse::<f32>() {
+                if v.is_finite() {
+                    draft.fil_veltrack = v.clamp(-9600.0, 9600.0);
+                }
+            }
+        }
         _ => {
             if let Some(cc) = parse_cc_suffix(key, "locc") {
                 if let Ok(v) = val.parse::<f32>() {
@@ -712,12 +747,18 @@ fn apply_region_opcode(draft: &mut RegionDraft, key: &str, val: &str, ignored_op
                 }
             } else if let Some((base, cc)) = parse_oncc_opcode(key) {
                 if let Ok(v) = val.parse::<f32>() {
-                    draft.cc_mods.push(SfzCcMod {
-                        opcode: base.to_string(),
-                        cc,
-                        value: v,
-                        curve_idx: draft.cc_curves.get(&(base.to_string(), cc)).copied(),
-                    });
+                    if base == "cutoff" {
+                        draft.cutoff_oncc.push((cc, v));
+                    } else if base == "ampeg_release" {
+                        draft.ampeg_release_oncc.push((cc, v));
+                    } else {
+                        draft.cc_mods.push(SfzCcMod {
+                            opcode: base.to_string(),
+                            cc,
+                            value: v,
+                            curve_idx: draft.cc_curves.get(&(base.to_string(), cc)).copied(),
+                        });
+                    }
                 }
             } else if let Some((base, cc)) = parse_curvecc_opcode(key) {
                 if let Ok(cidx) = val.parse::<u16>() {
@@ -808,6 +849,10 @@ fn finalize_region(
         bend_up_cents: draft.bend_up_cents,
         bend_down_cents: draft.bend_down_cents,
         note_polyphony: draft.note_polyphony,
+        cutoff: draft.cutoff,
+        fil_veltrack: draft.fil_veltrack,
+        cutoff_oncc: draft.cutoff_oncc.clone(),
+        ampeg_release_oncc: draft.ampeg_release_oncc.clone(),
         cc_gates,
         cc_mods: draft.cc_mods.clone(),
     }))
@@ -1076,6 +1121,25 @@ mod tests {
         assert_eq!(parsed.regions.len(), 1);
         assert!(parsed.regions[0].sample.ends_with(Path::new("sub").join("hit.wav")));
         assert_eq!(parsed.regions[0].volume_db, 0.0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_filter_cutoff_veltrack_and_release_oncc_opcodes() {
+        let tmp = tempfile_dir("sfz_filter");
+        let main = tmp.join("strings.sfz");
+        std::fs::write(
+            &main,
+            "<region> key=60 sample=str.wav cutoff=2400 fil_veltrack=3600 cutoff_oncc11=2400 ampeg_release_oncc64=0.45\n",
+        )
+        .unwrap();
+        let parsed = parse_sfz_file(&main, &tmp).expect("parse ok");
+        let r = &parsed.regions[0];
+        assert_eq!(r.cutoff, Some(2400.0));
+        assert_eq!(r.fil_veltrack, 3600.0);
+        assert_eq!(r.cutoff_oncc, vec![(11, 2400.0)]);
+        assert_eq!(r.ampeg_release_oncc, vec![(64, 0.45)]);
+        assert_eq!(parsed.ignored_opcodes, 0);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

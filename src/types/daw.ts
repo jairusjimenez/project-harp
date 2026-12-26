@@ -21,6 +21,13 @@ export type InstrumentCategory =
 
 export type ChordMode = "auto" | "major" | "minor";
 
+export type HumanizeStyle =
+  | "trap_pocket"
+  | "guitar_strum"
+  | "piano_touch"
+  | "expressive_orchestra"
+  | "subtle_groove";
+
 export interface TrackNote {
   id: string;
   pitch: number; // MIDI note number (GM percussion 35..81 for drums, 24..108 for melodic)

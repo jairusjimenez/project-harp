@@ -27,11 +27,77 @@ pub struct SfzRegion {
     pub sample: Arc<SfzSample>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SfzVoiceProfile {
+    StringsSustain,
+    StringsSpiccato,
+    Brass,
+    PluckedGuitar,
+    Piano,
+    Drums,
+    Generic,
+}
+
+pub fn infer_voice_profile(
+    id: &str,
+    name: &str,
+    sfz_path: &Path,
+    _regions: &[SfzRegion],
+) -> SfzVoiceProfile {
+    let fname = sfz_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let combined = format!("{id} {name} {fname}").to_ascii_lowercase();
+    if combined.contains("drum")
+        || combined.contains("808")
+        || combined.contains("kit")
+        || combined.contains("perc")
+    {
+        SfzVoiceProfile::Drums
+    } else if combined.contains("spicc")
+        || combined.contains("pizz")
+        || combined.contains("stacc")
+    {
+        SfzVoiceProfile::StringsSpiccato
+    } else if combined.contains("string")
+        || combined.contains("violin")
+        || combined.contains("viola")
+        || combined.contains("cello")
+        || combined.contains("contrabass")
+        || combined.contains("ensemble")
+    {
+        SfzVoiceProfile::StringsSustain
+    } else if combined.contains("brass")
+        || combined.contains("horn")
+        || combined.contains("trumpet")
+        || combined.contains("trombone")
+        || combined.contains("tuba")
+    {
+        SfzVoiceProfile::Brass
+    } else if combined.contains("guitar")
+        || combined.contains("nylon")
+        || combined.contains("harp")
+        || combined.contains("pluck")
+    {
+        SfzVoiceProfile::PluckedGuitar
+    } else if combined.contains("piano")
+        || combined.contains("grand")
+        || combined.contains("keys")
+        || combined.contains("epiano")
+    {
+        SfzVoiceProfile::Piano
+    } else {
+        SfzVoiceProfile::Generic
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SfzInstrument {
     pub id: String,
     pub name: String,
     pub sfz_path: PathBuf,
+    pub profile: SfzVoiceProfile,
     pub initial_cc: HashMap<u8, f32>,
     pub curves: HashMap<u16, Vec<(f32, f32)>>,
     pub regions: Vec<SfzRegion>,
@@ -327,10 +393,13 @@ pub fn load_sfz_instrument(
         regions.push(SfzRegion { spec, sample });
     }
 
+    let profile = infer_voice_profile(id, name, sfz_path, &regions);
+
     Ok(Arc::new(SfzInstrument {
         id: id.to_string(),
         name: name.to_string(),
         sfz_path: sfz_path.to_path_buf(),
+        profile,
         initial_cc: parsed.initial_cc,
         curves: parsed.curves,
         regions,

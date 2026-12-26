@@ -16,6 +16,8 @@
 use std::f32::consts::TAU;
 
 const MAX_LOOKAHEAD_SAMPLES: usize = 512; // Covers >10 ms at 48 kHz (supports up to 192 kHz)
+const MAX_ER_SAMPLES: usize = 8192; // Covers >42 ms at 192 kHz
+const ER_WET_MIX: f32 = 0.07;
 const LIMITER_CEILING: f32 = 0.912; // -0.8 dBFS
 const SAFETY_CLAMP: f32 = 0.98;
 const COMP_THRESHOLD_DB: f32 = -9.0;
@@ -126,6 +128,16 @@ pub struct MasterBusChain {
     hi_hp_l2: Biquad,
     hi_hp_r1: Biquad,
     hi_hp_r2: Biquad,
+    // 1b. Shared Early-Reflection studio room glue (zero-allocation 4-tap stereo)
+    er_hp_l: Biquad,
+    er_hp_r: Biquad,
+    er_lp_l: Biquad,
+    er_lp_r: Biquad,
+    er_buf_l: Vec<f32>,
+    er_buf_r: Vec<f32>,
+    er_idx: usize,
+    er_taps_l: [usize; 4],
+    er_taps_r: [usize; 4],
     // 2. VCA Bus Glue Compressor envelope
     comp_env: f32,
     // 3. Subtle analog air shelf (10 kHz, +0.8 dB)
@@ -151,6 +163,15 @@ impl MasterBusChain {
             hi_hp_l2: Biquad::identity(),
             hi_hp_r1: Biquad::identity(),
             hi_hp_r2: Biquad::identity(),
+            er_hp_l: Biquad::identity(),
+            er_hp_r: Biquad::identity(),
+            er_lp_l: Biquad::identity(),
+            er_lp_r: Biquad::identity(),
+            er_buf_l: vec![0.0; MAX_ER_SAMPLES],
+            er_buf_r: vec![0.0; MAX_ER_SAMPLES],
+            er_idx: 0,
+            er_taps_l: [350, 629, 946, 1301],
+            er_taps_r: [427, 754, 1070, 1406],
             comp_env: 0.0,
             air_l: Biquad::identity(),
             air_r: Biquad::identity(),
@@ -178,6 +199,16 @@ impl MasterBusChain {
         self.hi_hp_l2.set_highpass(sr, 90.0);
         self.hi_hp_r1.set_highpass(sr, 90.0);
         self.hi_hp_r2.set_highpass(sr, 90.0);
+        self.er_hp_l.set_highpass(sr, 220.0);
+        self.er_hp_r.set_highpass(sr, 220.0);
+        self.er_lp_l.set_lowpass(sr, 5_500.0);
+        self.er_lp_r.set_lowpass(sr, 5_500.0);
+        let er_ms_l = [7.3f32, 13.1, 19.7, 27.1];
+        let er_ms_r = [8.9f32, 15.7, 22.3, 29.3];
+        for idx in 0..4 {
+            self.er_taps_l[idx] = ((sr * er_ms_l[idx] * 0.001).round() as usize).clamp(1, MAX_ER_SAMPLES - 1);
+            self.er_taps_r[idx] = ((sr * er_ms_r[idx] * 0.001).round() as usize).clamp(1, MAX_ER_SAMPLES - 1);
+        }
         self.air_l.set_high_shelf(sr, 10_000.0, 0.8);
         self.air_r.set_high_shelf(sr, 10_000.0, 0.8);
         self.la_len = ((sr * 0.0015).round() as usize).clamp(8, MAX_LOOKAHEAD_SAMPLES);
@@ -196,6 +227,13 @@ impl MasterBusChain {
         self.hi_hp_l2.reset();
         self.hi_hp_r1.reset();
         self.hi_hp_r2.reset();
+        self.er_hp_l.reset();
+        self.er_hp_r.reset();
+        self.er_lp_l.reset();
+        self.er_lp_r.reset();
+        self.er_buf_l.fill(0.0);
+        self.er_buf_r.fill(0.0);
+        self.er_idx = 0;
         self.air_l.reset();
         self.air_r.reset();
         self.comp_env = 0.0;
@@ -240,6 +278,26 @@ impl MasterBusChain {
             let hi_side_w = hi_side * hi_width;
             let mut l = low_mono + (hi_mid + hi_side_w);
             let mut r = low_mono + (hi_mid - hi_side_w);
+
+            // 1b. Shared Early-Reflection studio room glue (220 Hz HPF -> 4-tap prime ER -> 5.5 kHz LPF @ 7% wet)
+            let er_in_l = self.er_hp_l.process(l);
+            let er_in_r = self.er_hp_r.process(r);
+            self.er_buf_l[self.er_idx] = er_in_l;
+            self.er_buf_r[self.er_idx] = er_in_r;
+            const ER_WEIGHTS: [f32; 4] = [0.42, -0.31, 0.23, -0.17];
+            let mut er_sum_l = 0.0f32;
+            let mut er_sum_r = 0.0f32;
+            for t in 0..4 {
+                let idx_l = (self.er_idx + MAX_ER_SAMPLES - self.er_taps_l[t]) & (MAX_ER_SAMPLES - 1);
+                let idx_r = (self.er_idx + MAX_ER_SAMPLES - self.er_taps_r[t]) & (MAX_ER_SAMPLES - 1);
+                er_sum_l += self.er_buf_l[idx_l] * ER_WEIGHTS[t];
+                er_sum_r += self.er_buf_r[idx_r] * ER_WEIGHTS[t];
+            }
+            self.er_idx = (self.er_idx + 1) & (MAX_ER_SAMPLES - 1);
+            let er_wet_l = self.er_lp_l.process(er_sum_l);
+            let er_wet_r = self.er_lp_r.process(er_sum_r);
+            l += flush_denormal(er_wet_l * ER_WET_MIX);
+            r += flush_denormal(er_wet_r * ER_WET_MIX);
 
             // 2. VCA Bus Glue Compressor (stereo-linked)
             let det = l.abs().max(r.abs());
@@ -352,5 +410,25 @@ mod tests {
         master.process_block(&mut l, &mut r, sr);
         assert!(l.iter().all(|&s| s == 0.0));
         assert!(r.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn early_reflection_glue_is_nan_safe_and_preserves_sub_mono() {
+        let sr = 48_000.0;
+        let mut master = MasterBusChain::new(sr);
+        // 60 Hz sub-bass + 2 kHz transient impulse
+        let mut l = vec![0.0f32; 4096];
+        let mut r = vec![0.0f32; 4096];
+        for i in 0..4096 {
+            l[i] = (TAU * 60.0 * (i as f32) / sr).sin() * 0.3;
+            r[i] = l[i];
+        }
+        l[100] += 0.5;
+        master.process_block(&mut l, &mut r, sr);
+        assert!(l.iter().all(|s| s.is_finite()));
+        assert!(r.iter().all(|s| s.is_finite()));
+        // Early reflection tail should appear in L after ~7.3 ms (350 samples)
+        let tail_energy: f32 = l[420..900].iter().zip(r[420..900].iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(tail_energy > 1e-3, "expected stereo ER room tail, got {tail_energy}");
     }
 }

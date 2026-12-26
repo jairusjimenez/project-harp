@@ -2601,74 +2601,103 @@ pub fn apply_installed_sfz_routing(
     is_electronic_trap: bool,
 ) {
     for tr in tracks.iter_mut() {
-        let candidate: Option<&str> = match tr.preset.as_str() {
-            "drums" => {
-                if is_electronic_trap && installed_sfz_ids.contains("studio-drums:trap-808") {
-                    Some("studio-drums:trap-808")
-                } else if installed_sfz_ids.contains("studio-drums:acoustic-kit") {
-                    Some("studio-drums:acoustic-kit")
-                } else if installed_sfz_ids.contains("studio-drums:trap-808") {
-                    Some("studio-drums:trap-808")
-                } else {
-                    None
-                }
-            }
-            "strings" => {
-                let is_spiccato = tr.program == 45
-                    || tr.name.to_ascii_lowercase().contains("spiccato")
-                    || tr.suggested_fx_preset.as_deref() == Some("orchestral-staccato");
-                if is_spiccato && installed_sfz_ids.contains("vsco2-orchestra:strings-spiccato") {
-                    tr.default_volume = tr.default_volume.min(78);
-                    Some("vsco2-orchestra:strings-spiccato")
-                } else if installed_sfz_ids.contains("vsco2-orchestra:strings-sustain") {
-                    tr.default_volume = tr.default_volume.min(80);
-                    tr.default_sidechain_duck = tr.default_sidechain_duck.max(28);
-                    Some("vsco2-orchestra:strings-sustain")
-                } else {
-                    None
-                }
-            }
-            "brass" => {
-                if installed_sfz_ids.contains("vsco2-orchestra:brass-section") {
-                    tr.default_volume = tr.default_volume.min(76);
-                    Some("vsco2-orchestra:brass-section")
-                } else {
-                    None
-                }
-            }
-            "guitar" => {
-                if tr.program == 25
-                    && installed_sfz_ids.contains("meta-guitars-piano:steel-guitar")
-                {
-                    tr.default_volume = tr.default_volume.min(80);
-                    Some("meta-guitars-piano:steel-guitar")
-                } else if installed_sfz_ids.contains("meta-guitars-piano:nylon-guitar") {
-                    tr.default_volume = tr.default_volume.min(80);
-                    Some("meta-guitars-piano:nylon-guitar")
-                } else if installed_sfz_ids.contains("meta-guitars-piano:steel-guitar") {
-                    tr.default_volume = tr.default_volume.min(80);
-                    Some("meta-guitars-piano:steel-guitar")
-                } else {
-                    None
-                }
-            }
-            "piano" => {
-                if installed_sfz_ids.contains("salamander-grand:grand-piano") {
-                    Some("salamander-grand:grand-piano")
-                } else if installed_sfz_ids.contains("meta-guitars-piano:upright-piano") {
-                    Some("meta-guitars-piano:upright-piano")
-                } else {
-                    None
-                }
-            }
-            "synth" => {
-                let lower = tr.name.to_ascii_lowercase();
-                if lower.contains("pad") || lower.contains("choir") || lower.contains("strings") {
-                    tr.default_sidechain_duck = tr.default_sidechain_duck.max(28);
-                }
+        let candidate: Option<&str> = if tr.is_drum {
+            if is_electronic_trap && installed_sfz_ids.contains("studio-drums:hard-trap") {
+                Some("studio-drums:hard-trap")
+            } else if is_electronic_trap && installed_sfz_ids.contains("studio-drums:trap-808") {
+                Some("studio-drums:trap-808")
+            } else if installed_sfz_ids.contains("studio-drums:acoustic-kit") {
+                Some("studio-drums:acoustic-kit")
+            } else if installed_sfz_ids.contains("studio-drums:hard-trap") {
+                Some("studio-drums:hard-trap")
+            } else if installed_sfz_ids.contains("studio-drums:trap-808") {
+                Some("studio-drums:trap-808")
+            } else {
                 None
             }
-            _ => None,
+        } else if tr.program == 47 {
+            if installed_sfz_ids.contains("vpo3-orchestra:timpani") {
+                tr.default_volume = tr.default_volume.min(82);
+                Some("vpo3-orchestra:timpani")
+            } else {
+                None
+            }
+        } else {
+            match tr.preset.as_str() {
+                "strings" => {
+                    let is_spiccato = tr.program == 45
+                        || tr.name.to_ascii_lowercase().contains("spiccato")
+                        || tr.suggested_fx_preset.as_deref() == Some("orchestral-staccato");
+                    if is_spiccato {
+                        if installed_sfz_ids.contains("vpo3-orchestra:strings-spiccato") {
+                            tr.default_volume = tr.default_volume.min(82);
+                            Some("vpo3-orchestra:strings-spiccato")
+                        } else if installed_sfz_ids.contains("vsco2-orchestra:strings-spiccato") {
+                            tr.default_volume = tr.default_volume.min(78);
+                            Some("vsco2-orchestra:strings-spiccato")
+                        } else {
+                            None
+                        }
+                    } else if installed_sfz_ids.contains("vpo3-orchestra:strings-sustain") {
+                        tr.default_volume = tr.default_volume.min(84);
+                        tr.default_sidechain_duck = tr.default_sidechain_duck.max(28);
+                        Some("vpo3-orchestra:strings-sustain")
+                    } else if installed_sfz_ids.contains("vsco2-orchestra:strings-sustain") {
+                        tr.default_volume = tr.default_volume.min(80);
+                        tr.default_sidechain_duck = tr.default_sidechain_duck.max(28);
+                        Some("vsco2-orchestra:strings-sustain")
+                    } else {
+                        None
+                    }
+                }
+                "brass" => {
+                    if installed_sfz_ids.contains("vpo3-orchestra:brass-section") {
+                        tr.default_volume = tr.default_volume.min(80);
+                        Some("vpo3-orchestra:brass-section")
+                    } else if installed_sfz_ids.contains("vsco2-orchestra:brass-section") {
+                        tr.default_volume = tr.default_volume.min(76);
+                        Some("vsco2-orchestra:brass-section")
+                    } else {
+                        None
+                    }
+                }
+                "guitar" => {
+                    if tr.program == 25
+                        && installed_sfz_ids.contains("meta-guitars-piano:steel-guitar")
+                    {
+                        tr.default_volume = tr.default_volume.min(80);
+                        Some("meta-guitars-piano:steel-guitar")
+                    } else if installed_sfz_ids.contains("meta-guitars-piano:spanish-nylon") {
+                        tr.default_volume = tr.default_volume.min(82);
+                        Some("meta-guitars-piano:spanish-nylon")
+                    } else if installed_sfz_ids.contains("meta-guitars-piano:nylon-guitar") {
+                        tr.default_volume = tr.default_volume.min(80);
+                        Some("meta-guitars-piano:nylon-guitar")
+                    } else if installed_sfz_ids.contains("meta-guitars-piano:steel-guitar") {
+                        tr.default_volume = tr.default_volume.min(80);
+                        Some("meta-guitars-piano:steel-guitar")
+                    } else {
+                        None
+                    }
+                }
+                "piano" => {
+                    if installed_sfz_ids.contains("salamander-grand:grand-piano") {
+                        Some("salamander-grand:grand-piano")
+                    } else if installed_sfz_ids.contains("meta-guitars-piano:upright-piano") {
+                        Some("meta-guitars-piano:upright-piano")
+                    } else {
+                        None
+                    }
+                }
+                "synth" => {
+                    let lower = tr.name.to_ascii_lowercase();
+                    if lower.contains("pad") || lower.contains("choir") || lower.contains("strings") {
+                        tr.default_sidechain_duck = tr.default_sidechain_duck.max(28);
+                    }
+                    None
+                }
+                _ => None,
+            }
         };
 
         if let Some(sfz_id) = candidate {
@@ -4143,5 +4172,42 @@ mod tests {
         let out = enhance_ai_midi_tracks_with_stems(vec![gtr_str, other_str], &map, 120.0, 0.0, None);
         let sus = out.iter().find(|t| t.name == "Sustain Strings").expect("Sustain Strings must survive");
         assert!(sus.notes.len() >= 12, "Drop Sustain Strings from other stem must not be pruned by silent guitar stem, got {}", sus.notes.len());
+    }
+
+    #[test]
+    fn sfz_routing_prioritizes_vpo3_hard_trap_spanish_nylon_and_never_hijacks_pitched_timpani() {
+        let mut installed = std::collections::HashSet::new();
+        for id in [
+            "studio-drums:hard-trap",
+            "studio-drums:trap-808",
+            "vpo3-orchestra:strings-sustain",
+            "vpo3-orchestra:strings-spiccato",
+            "vpo3-orchestra:brass-section",
+            "vpo3-orchestra:timpani",
+            "vsco2-orchestra:strings-sustain",
+            "meta-guitars-piano:spanish-nylon",
+            "meta-guitars-piano:nylon-guitar",
+        ] {
+            installed.insert(id.to_string());
+        }
+
+        let mut tracks = vec![
+            make_test_track("Trap / 808 Drums", "drums", true, 129, 25, Some("drums"), Some("trap-808-drums")),
+            make_test_track("Timpani", "drums", false, 0, 47, Some("other"), Some("cinematic-drums")),
+            make_test_track("Sustain Strings", "strings", false, 0, 48, Some("other"), Some("cinematic-strings")),
+            make_test_track("Spiccato Strings", "strings", false, 0, 45, Some("other"), Some("orchestral-staccato")),
+            make_test_track("Brass Section", "brass", false, 0, 61, Some("other"), Some("epic-brass")),
+            make_test_track("Nylon Guitar", "guitar", false, 0, 24, Some("guitar"), Some("nylon-oud-pluck")),
+        ];
+
+        apply_installed_sfz_routing(&mut tracks, &installed, true);
+
+        assert_eq!(tracks[0].sfz_instrument_id.as_deref(), Some("studio-drums:hard-trap"));
+        // Review Focus #5: pitched GM 47 Timpani (is_drum=false, preset="drums") MUST route to vpo3-orchestra:timpani!
+        assert_eq!(tracks[1].sfz_instrument_id.as_deref(), Some("vpo3-orchestra:timpani"));
+        assert_eq!(tracks[2].sfz_instrument_id.as_deref(), Some("vpo3-orchestra:strings-sustain"));
+        assert_eq!(tracks[3].sfz_instrument_id.as_deref(), Some("vpo3-orchestra:strings-spiccato"));
+        assert_eq!(tracks[4].sfz_instrument_id.as_deref(), Some("vpo3-orchestra:brass-section"));
+        assert_eq!(tracks[5].sfz_instrument_id.as_deref(), Some("meta-guitars-piano:spanish-nylon"));
     }
 }

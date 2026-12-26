@@ -131,6 +131,17 @@ struct CuratedPackDef {
 
 const CURATED_PACKS: &[CuratedPackDef] = &[
     CuratedPackDef {
+        id: "vpo3-orchestra",
+        name: "Virtual Playing Orchestra 3",
+        author: "Paul Battersby / StudioRack (CC0 / Free)",
+        license: "CC0 / Free",
+        description: "Full symphonic Strings (Sustain & Spiccato), Epic Brass Section, and Orchestral Timpani.",
+        homepage_url: "https://github.com/studiorack/virtual-playing-orchestra",
+        lean_approx_bytes: 165 * 1024 * 1024,
+        full_approx_bytes: 1_100 * 1024 * 1024,
+        current_schema_version: 1,
+    },
+    CuratedPackDef {
         id: "vsco2-orchestra",
         name: "VSCO 2 CE Orchestra",
         author: "Versilian Studios (CC0)",
@@ -143,13 +154,13 @@ const CURATED_PACKS: &[CuratedPackDef] = &[
     },
     CuratedPackDef {
         id: "meta-guitars-piano",
-        name: "Meta Open Sound (Guitars & Piano)",
-        author: "Meta Open Sound (CC0)",
+        name: "Meta Open Sound + Spanish Nylon",
+        author: "Meta Open Sound & FreePats (CC0)",
         license: "CC0 1.0",
-        description: "Expressive Nylon Guitar, Steel Guitar, and Upright Piano multi-samples.",
-        homepage_url: "https://github.com/facebookincubator/Meta-open-sound",
-        lean_approx_bytes: 90 * 1024 * 1024,
-        full_approx_bytes: 1_830 * 1024 * 1024,
+        description: "Spanish Classical Nylon Guitar, Meta Nylon & Steel Guitars, and Upright Piano.",
+        homepage_url: "https://github.com/freepats/spanish-classical-guitar",
+        lean_approx_bytes: 98 * 1024 * 1024,
+        full_approx_bytes: 1_840 * 1024 * 1024,
         current_schema_version: 2,
     },
     CuratedPackDef {
@@ -165,13 +176,13 @@ const CURATED_PACKS: &[CuratedPackDef] = &[
     },
     CuratedPackDef {
         id: "studio-drums",
-        name: "Studio Trap / 808 & Acoustic Drums",
-        author: "0x808 & Virtuosity Drums (CC0)",
+        name: "Studio Trap / 808 & Hard Trap Drums",
+        author: "Boochi44, 0x808 & Virtuosity (CC0)",
         license: "CC0 1.0",
-        description: "Punchy 0x808 trap kit with open/closed hat choke, plus full acoustic kit in Full.",
-        homepage_url: "https://github.com/averagenative/0x808",
-        lean_approx_bytes: 12 * 1024 * 1024,
-        full_approx_bytes: 420 * 1024 * 1024,
+        description: "Modern Hard Trap kit + punchy 0x808 trap kit with hat choke, plus full acoustic kit in Full.",
+        homepage_url: "https://github.com/Boochi44/free-drum-samples",
+        lean_approx_bytes: 14 * 1024 * 1024,
+        full_approx_bytes: 425 * 1024 * 1024,
         current_schema_version: 2,
     },
 ];
@@ -470,6 +481,30 @@ fn scan_sfz_files_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 fn curated_instruments_for_dir(pack_id: &str, pack_dir: &Path) -> Vec<SfzInstrumentEntry> {
     let mut entries = Vec::new();
     match pack_id {
+        "vpo3-orchestra" => {
+            let defs = [
+                ("vpo3-orchestra:strings-sustain", "Strings Sustain (VPO 3)", "strings", "harp_vpo3_strings_sustain.sfz", 48u8),
+                ("vpo3-orchestra:strings-spiccato", "Strings Spiccato (VPO 3)", "strings", "harp_vpo3_strings_spiccato.sfz", 45u8),
+                ("vpo3-orchestra:brass-section", "Brass Section (VPO 3)", "brass", "harp_vpo3_brass_section.sfz", 61u8),
+                ("vpo3-orchestra:timpani", "Orchestral Timpani (VPO 3)", "orchestral", "harp_vpo3_timpani.sfz", 47u8),
+            ];
+            for (id, name, cat, rel, fb) in defs {
+                let sfz = pack_dir.join(rel);
+                if sfz.is_file() {
+                    entries.push(SfzInstrumentEntry {
+                        id: id.into(),
+                        pack_id: pack_id.into(),
+                        name: name.into(),
+                        category: cat.into(),
+                        sfz_path: sfz,
+                        pack_root: pack_dir.to_path_buf(),
+                        fallback_bank: 0,
+                        fallback_program: fb,
+                        is_drum: false,
+                    });
+                }
+            }
+        }
         "vsco2-orchestra" => {
             let defs = [
                 ("vsco2-orchestra:strings-spiccato", "Strings Spiccato (VSCO 2)", "strings", "harp_strings_spiccato.sfz", 45u8),
@@ -518,6 +553,22 @@ fn curated_instruments_for_dir(pack_id: &str, pack_dir: &Path) -> Vec<SfzInstrum
                     });
                 }
             }
+            let spanish_sfz = pack_dir
+                .join("spanish-nylon")
+                .join("SpanishClassicalGuitar-20190618.sfz");
+            if spanish_sfz.is_file() {
+                entries.push(SfzInstrumentEntry {
+                    id: "meta-guitars-piano:spanish-nylon".into(),
+                    pack_id: pack_id.into(),
+                    name: "Spanish Classical Nylon (FreePats)".into(),
+                    category: "guitar".into(),
+                    sfz_path: spanish_sfz,
+                    pack_root: pack_dir.to_path_buf(),
+                    fallback_bank: 0,
+                    fallback_program: 24,
+                    is_drum: false,
+                });
+            }
         }
         "salamander-grand" => {
             let lean = pack_dir.join("harp_salamander_lean.sfz");
@@ -538,6 +589,20 @@ fn curated_instruments_for_dir(pack_id: &str, pack_dir: &Path) -> Vec<SfzInstrum
             }
         }
         "studio-drums" => {
+            let hard_trap = pack_dir.join("harp_hard_trap.sfz");
+            if hard_trap.is_file() {
+                entries.push(SfzInstrumentEntry {
+                    id: "studio-drums:hard-trap".into(),
+                    pack_id: pack_id.into(),
+                    name: "Modern Hard Trap Kit".into(),
+                    category: "drums".into(),
+                    sfz_path: hard_trap,
+                    pack_root: pack_dir.to_path_buf(),
+                    fallback_bank: 128,
+                    fallback_program: 25,
+                    is_drum: true,
+                });
+            }
             let trap = pack_dir.join("harp_trap_808.sfz");
             if trap.is_file() {
                 entries.push(SfzInstrumentEntry {
@@ -956,6 +1021,39 @@ fn extract_zip_file_to_dir(zip_path: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn generate_hard_trap_sfz(files: &HashMap<String, String>) -> Result<String, String> {
+    let kick = files.get("kick").ok_or("missing kick sample")?;
+    let snare = files.get("snare").ok_or("missing snare sample")?;
+    let clap = files.get("clap").ok_or("missing clap sample")?;
+    let ch = files.get("ch").ok_or("missing closed hat sample")?;
+    let oh = files.get("oh").ok_or("missing open hat sample")?;
+    let rim = files.get("rim").unwrap_or(snare);
+    let tom = files.get("tom").unwrap_or(kick);
+    let crash = files.get("crash").unwrap_or(oh);
+
+    Ok(format!(
+        "<global>\n\
+         loop_mode=one_shot\n\
+         ampeg_attack=0.001\n\
+         ampeg_release=0.22\n\
+         <region> key=35 sample={kick} volume=2\n\
+         <region> key=36 sample={kick} volume=3\n\
+         <region> key=37 sample={rim} volume=0\n\
+         <region> key=38 sample={snare} volume=2\n\
+         <region> key=39 sample={clap} volume=2\n\
+         <region> key=40 sample={snare} volume=1\n\
+         <region> key=41 sample={tom} tune=-200\n\
+         <region> key=45 sample={tom}\n\
+         <region> key=47 sample={tom} tune=200\n\
+         <region> key=50 sample={tom} tune=400\n\
+         <region> key=42 sample={ch} group=1 off_by=1 off_mode=fast volume=1\n\
+         <region> key=44 sample={ch} group=1 off_by=1 off_mode=fast volume=-1\n\
+         <region> key=46 sample={oh} group=1 off_by=1 off_mode=fast ampeg_release=0.35 volume=0\n\
+         <region> key=49 sample={crash} ampeg_release=1.2 volume=-2\n\
+         <region> key=51 sample={crash} tune=200 ampeg_release=0.9 volume=-3\n"
+    ))
+}
+
 pub fn generate_trap_808_sfz(_dir: &Path, files: &HashMap<String, String>) -> Result<String, String> {
     let kick = files.get("kick").ok_or("missing kick sample")?;
     let snare = files.get("snare").ok_or("missing snare sample")?;
@@ -1222,6 +1320,87 @@ async fn download_raw_manifest(
     Ok(())
 }
 
+fn normalize_lexical_rel(base_dir: &Path, sample_path: &Path) -> Option<String> {
+    let rel = sample_path.strip_prefix(base_dir).ok()?;
+    let mut parts: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(s) => {
+                parts.push(s.to_string_lossy().to_string());
+            }
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::CurDir => {}
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+async fn download_hard_trap_delta(
+    client: &reqwest::Client,
+    target_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_msg: RawManifestProgressCb<'_>,
+) -> Result<(), String> {
+    let base = "https://raw.githubusercontent.com/Boochi44/free-drum-samples/main/drum-samples/01-hard-trap";
+    let items = [
+        ("kick", "kicks/hard-kick-01.wav", "samples/hard-trap/kick.wav"),
+        ("snare", "snares/hard-snare-01.wav", "samples/hard-trap/snare.wav"),
+        ("clap", "claps/clap-01.wav", "samples/hard-trap/clap.wav"),
+        ("ch", "hi-hats/hi-hat-closed-01.wav", "samples/hard-trap/ch.wav"),
+        ("oh", "open-hats/open-hat-01.wav", "samples/hard-trap/oh.wav"),
+        ("rim", "percs/perc-rimshot.wav", "samples/hard-trap/rim.wav"),
+        ("tom", "percs/perc-low-tom.wav", "samples/hard-trap/tom.wav"),
+    ];
+    let mut file_map = HashMap::new();
+    let pairs: Vec<(String, PathBuf)> = items
+        .iter()
+        .map(|(k, up_rel, local_rel)| {
+            file_map.insert((*k).to_string(), (*local_rel).to_string());
+            (format!("{base}/{up_rel}"), target_dir.join(local_rel))
+        })
+        .collect();
+    download_raw_manifest(client, target_dir, pairs, cancel, on_msg).await?;
+    let sfz_text = generate_hard_trap_sfz(&file_map)?;
+    std::fs::write(target_dir.join("harp_hard_trap.sfz"), sfz_text).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn download_spanish_nylon_delta(
+    client: &reqwest::Client,
+    target_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_msg: RawManifestProgressCb<'_>,
+) -> Result<(), String> {
+    let base = "https://raw.githubusercontent.com/freepats/spanish-classical-guitar/master";
+    let sub_dir = target_dir.join("spanish-nylon");
+    std::fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
+    let sfz_name = "SpanishClassicalGuitar-20190618.sfz";
+    let sfz_bytes = download_bytes_with_retry(client, &format!("{base}/{sfz_name}"), cancel).await?;
+    let sfz_path = sub_dir.join(sfz_name);
+    std::fs::write(&sfz_path, &sfz_bytes).map_err(|e| e.to_string())?;
+
+    let parsed = parse_sfz_file(&sfz_path, &sub_dir)?;
+    let mut sample_rels: HashSet<String> = HashSet::new();
+    for r in parsed.regions {
+        if let Some(norm) = normalize_lexical_rel(&sub_dir, &r.sample) {
+            sample_rels.insert(norm);
+        }
+    }
+    let pairs: Vec<(String, PathBuf)> = sample_rels
+        .into_iter()
+        .map(|rel| (format!("{base}/{}", url_encode_path(&rel)), sub_dir.join(&rel)))
+        .collect();
+    download_raw_manifest(client, &sub_dir, pairs, cancel, on_msg).await?;
+    Ok(())
+}
+
 pub async fn install_sfz_pack_to_dir(
     storage: &Path,
     pack_id: &str,
@@ -1268,33 +1447,117 @@ pub async fn install_sfz_pack_to_dir(
         Some(format!("Starting {pack_id} ({quality:?}) install...")),
     );
 
+    let target_schema = CURATED_PACKS
+        .iter()
+        .find(|p| p.id == pack_id)
+        .map(|p| p.current_schema_version)
+        .unwrap_or(1);
+    let final_dir = storage.join(pack_id);
+    let is_delta_update = can_apply_delta_update(&final_dir, quality, target_schema).is_some()
+        && matches!(pack_id, "studio-drums" | "meta-guitars-piano");
+
     let res: Result<Vec<(String, u64)>, String> = match (pack_id, quality) {
-        ("meta-guitars-piano", q) => {
-            let suffix = if q == SfzPackQuality::Lean { "ogg" } else { "wav" };
-            let urls = [
-                ("nylon-guitar", format!("https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-nylon-guitar-v1.0.1/meta-open-sound-meta-nylon-guitar-{suffix}.zip")),
-                ("steel-guitar", format!("https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-steel-guitar-v1.0.1/meta-open-sound-meta-steel-guitar-{suffix}.zip")),
-                ("upright-piano", format!("https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-piano-v1.0.1/meta-open-sound-meta-piano-{suffix}.zip")),
+        ("vpo3-orchestra", SfzPackQuality::Lean) => {
+            let sfz_rels = [
+                "Strings/all-strings-SEC-sustain.sfz",
+                "Strings/all-strings-SEC-staccato.sfz",
+                "Brass/all-brass-SEC-sustain.sfz",
+                "Percussion/timpani-hit.sfz",
             ];
-            for (idx, (sub, url)) in urls.iter().enumerate() {
-                let zip_dst = stage_dir.join(format!("{sub}.zip"));
-                download_file_streaming(&client, url, &zip_dst, &cancel, &|dl, tot, _| {
-                    let base = (idx as u8) * 30;
-                    let sub_pct = tot.map(|t| ((dl * 25) / t.max(1)) as u8).unwrap_or(10);
-                    notify(
-                        "downloading",
-                        (base + sub_pct).min(90),
-                        dl,
-                        tot,
-                        format!("Downloading {sub} ({:.1} MB)...", dl as f64 / 1_048_576.0),
-                        None,
-                    );
-                })
-                .await?;
-                notify("extracting", (idx as u8 + 1) * 30, 0, None, format!("Extracting {sub}..."), Some(format!("Extracting {sub}...")));
-                extract_zip_file_to_dir(&zip_dst, &stage_dir.join(sub))?;
-                let _ = std::fs::remove_file(&zip_dst);
+            let base = "https://raw.githubusercontent.com/studiorack/virtual-playing-orchestra/master";
+            for rel in sfz_rels {
+                let dst = stage_dir.join(rel);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let bytes = download_bytes_with_retry(&client, &format!("{base}/{}", url_encode_path(rel)), &cancel).await?;
+                std::fs::write(&dst, &bytes).map_err(|e| e.to_string())?;
             }
+            let mut sample_rels: HashSet<String> = HashSet::new();
+            for rel in sfz_rels {
+                let parsed = parse_sfz_file(&stage_dir.join(rel), &stage_dir)?;
+                for r in parsed.regions {
+                    if let Some(norm) = normalize_lexical_rel(&stage_dir, &r.sample) {
+                        sample_rels.insert(norm);
+                    }
+                }
+            }
+            let pairs: Vec<(String, PathBuf)> = sample_rels
+                .into_iter()
+                .map(|rel| (format!("{base}/{}", url_encode_path(&rel)), stage_dir.join(&rel)))
+                .collect();
+            download_raw_manifest(&client, &stage_dir, pairs, &cancel, &|pct, dl, tot, msg| {
+                notify("downloading", pct, dl, tot, msg.to_string(), Some(msg.to_string()));
+            })
+            .await?;
+
+            let sus = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-sustain.sfz", 0, 0.0)], 0.04, 0.65)?;
+            let spic = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-staccato.sfz", 0, 0.0)], 0.001, 0.35)?;
+            let brass = build_vsco2_wrapper_sfz(&stage_dir, &[("Brass/all-brass-SEC-sustain.sfz", 0, 0.0)], 0.015, 0.35)?;
+            let timp = build_vsco2_wrapper_sfz(&stage_dir, &[("Percussion/timpani-hit.sfz", 0, 0.0)], 0.002, 0.85)?;
+            std::fs::write(stage_dir.join("harp_vpo3_strings_sustain.sfz"), sus).map_err(|e| e.to_string())?;
+            std::fs::write(stage_dir.join("harp_vpo3_strings_spiccato.sfz"), spic).map_err(|e| e.to_string())?;
+            std::fs::write(stage_dir.join("harp_vpo3_brass_section.sfz"), brass).map_err(|e| e.to_string())?;
+            std::fs::write(stage_dir.join("harp_vpo3_timpani.sfz"), timp).map_err(|e| e.to_string())?;
+            Ok(vec![("harp_vpo3_strings_sustain.sfz".into(), 0)])
+        }
+        ("vpo3-orchestra", SfzPackQuality::Full) => {
+            let zip_dst = stage_dir.join("vpo3_full.zip");
+            let url = "https://github.com/studiorack/virtual-playing-orchestra/archive/refs/heads/master.zip";
+            download_file_streaming(&client, url, &zip_dst, &cancel, &|dl, tot, _| {
+                notify("downloading", 45, dl, tot, format!("Downloading VPO 3 Full ({:.1} MB)...", dl as f64 / 1_048_576.0), None);
+            })
+            .await?;
+            notify("extracting", 80, 0, None, "Extracting VPO 3 Full...".into(), Some("Extracting VPO 3 Full...".into()));
+            extract_zip_file_to_dir(&zip_dst, &stage_dir)?;
+            let _ = std::fs::remove_file(&zip_dst);
+            let inner = stage_dir.join("virtual-playing-orchestra-master");
+            if inner.is_dir() {
+                copy_dir_recursive(&inner, &stage_dir)?;
+                let _ = std::fs::remove_dir_all(&inner);
+            }
+            let sus = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-sustain.sfz", 0, 0.0)], 0.04, 0.65)?;
+            let spic = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-staccato.sfz", 0, 0.0)], 0.001, 0.35)?;
+            let brass = build_vsco2_wrapper_sfz(&stage_dir, &[("Brass/all-brass-SEC-sustain.sfz", 0, 0.0)], 0.015, 0.35)?;
+            let timp = build_vsco2_wrapper_sfz(&stage_dir, &[("Percussion/timpani-hit.sfz", 0, 0.0)], 0.002, 0.85)?;
+            std::fs::write(stage_dir.join("harp_vpo3_strings_sustain.sfz"), sus).map_err(|e| e.to_string())?;
+            std::fs::write(stage_dir.join("harp_vpo3_strings_spiccato.sfz"), spic).map_err(|e| e.to_string())?;
+            std::fs::write(stage_dir.join("harp_vpo3_brass_section.sfz"), brass).map_err(|e| e.to_string())?;
+            std::fs::write(stage_dir.join("harp_vpo3_timpani.sfz"), timp).map_err(|e| e.to_string())?;
+            Ok(vec![("harp_vpo3_strings_sustain.sfz".into(), 0)])
+        }
+        ("meta-guitars-piano", q) => {
+            if !is_delta_update {
+                let suffix = if q == SfzPackQuality::Lean { "ogg" } else { "wav" };
+                let urls = [
+                    ("nylon-guitar", format!("https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-nylon-guitar-v1.0.1/meta-open-sound-meta-nylon-guitar-{suffix}.zip")),
+                    ("steel-guitar", format!("https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-steel-guitar-v1.0.1/meta-open-sound-meta-steel-guitar-{suffix}.zip")),
+                    ("upright-piano", format!("https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-piano-v1.0.1/meta-open-sound-meta-piano-{suffix}.zip")),
+                ];
+                for (idx, (sub, url)) in urls.iter().enumerate() {
+                    let zip_dst = stage_dir.join(format!("{sub}.zip"));
+                    download_file_streaming(&client, url, &zip_dst, &cancel, &|dl, tot, _| {
+                        let base = (idx as u8) * 26;
+                        let sub_pct = tot.map(|t| ((dl * 22) / t.max(1)) as u8).unwrap_or(10);
+                        notify(
+                            "downloading",
+                            (base + sub_pct).min(80),
+                            dl,
+                            tot,
+                            format!("Downloading {sub} ({:.1} MB)...", dl as f64 / 1_048_576.0),
+                            None,
+                        );
+                    })
+                    .await?;
+                    notify("extracting", (idx as u8 + 1) * 26, 0, None, format!("Extracting {sub}..."), Some(format!("Extracting {sub}...")));
+                    extract_zip_file_to_dir(&zip_dst, &stage_dir.join(sub))?;
+                    let _ = std::fs::remove_file(&zip_dst);
+                }
+            }
+            download_spanish_nylon_delta(&client, &stage_dir, &cancel, &|pct, dl, tot, msg| {
+                notify("downloading", pct, dl, tot, msg.to_string(), Some(msg.to_string()));
+            })
+            .await?;
             Ok(Vec::new())
         }
         ("vsco2-orchestra", SfzPackQuality::Lean) => {
@@ -1406,48 +1669,54 @@ pub async fn install_sfz_pack_to_dir(
             Ok(vec![("Salamander Grand Piano V3.sfz".into(), 0)])
         }
         ("studio-drums", q) => {
-            let base = "https://raw.githubusercontent.com/averagenative/0x808/main";
-            let mut file_map = HashMap::new();
-            let raw_files = [
-                ("kick", "samples/trap-808/kick.wav"),
-                ("snare", "samples/trap-808/snare.wav"),
-                ("clap", "samples/trap-808/clap.wav"),
-                ("ch", "samples/trap-808/hihat-closed.wav"),
-                ("oh", "samples/trap-808/hihat-open.wav"),
-                ("rim", "samples/trap-808/rim.wav"),
-                ("tom", "samples/trap-808/tom-sub.wav"),
-                ("crash", "samples/808/01.CY.808.wav"),
-            ];
-            let pairs: Vec<(String, PathBuf)> = raw_files
-                .iter()
-                .map(|(k, rel)| {
-                    file_map.insert((*k).to_string(), (*rel).to_string());
-                    (format!("{base}/{rel}"), stage_dir.join(rel))
+            if !is_delta_update {
+                let base = "https://raw.githubusercontent.com/averagenative/0x808/main";
+                let mut file_map = HashMap::new();
+                let raw_files = [
+                    ("kick", "samples/trap-808/kick.wav"),
+                    ("snare", "samples/trap-808/snare.wav"),
+                    ("clap", "samples/trap-808/clap.wav"),
+                    ("ch", "samples/trap-808/hihat-closed.wav"),
+                    ("oh", "samples/trap-808/hihat-open.wav"),
+                    ("rim", "samples/trap-808/rim.wav"),
+                    ("tom", "samples/trap-808/tom-sub.wav"),
+                    ("crash", "samples/808/01.CY.808.wav"),
+                ];
+                let pairs: Vec<(String, PathBuf)> = raw_files
+                    .iter()
+                    .map(|(k, rel)| {
+                        file_map.insert((*k).to_string(), (*rel).to_string());
+                        (format!("{base}/{rel}"), stage_dir.join(rel))
+                    })
+                    .collect();
+                download_raw_manifest(&client, &stage_dir, pairs, &cancel, &|pct, dl, tot, msg| {
+                    notify("downloading", pct, dl, tot, msg.to_string(), Some(msg.to_string()));
                 })
-                .collect();
-            download_raw_manifest(&client, &stage_dir, pairs, &cancel, &|pct, dl, tot, msg| {
+                .await?;
+                let sfz_text = generate_trap_808_sfz(&stage_dir, &file_map)?;
+                std::fs::write(stage_dir.join("harp_trap_808.sfz"), sfz_text).map_err(|e| e.to_string())?;
+
+                if q == SfzPackQuality::Full {
+                    let zip_dst = stage_dir.join("virtuosity.zip");
+                    let url = "https://github.com/sfzinstruments/virtuosity_drums/archive/refs/heads/master.zip";
+                    download_file_streaming(&client, url, &zip_dst, &cancel, &|dl, tot, _| {
+                        notify("downloading", 70, dl, tot, format!("Downloading Virtuosity Acoustic Drums ({:.1} MB)...", dl as f64 / 1_048_576.0), None);
+                    })
+                    .await?;
+                    extract_zip_file_to_dir(&zip_dst, &stage_dir.join("virtuosity"))?;
+                    let _ = std::fs::remove_file(&zip_dst);
+                    let inner = stage_dir.join("virtuosity").join("virtuosity_drums-master");
+                    if inner.is_dir() {
+                        copy_dir_recursive(&inner, &stage_dir.join("virtuosity"))?;
+                        let _ = std::fs::remove_dir_all(&inner);
+                    }
+                }
+            }
+            download_hard_trap_delta(&client, &stage_dir, &cancel, &|pct, dl, tot, msg| {
                 notify("downloading", pct, dl, tot, msg.to_string(), Some(msg.to_string()));
             })
             .await?;
-            let sfz_text = generate_trap_808_sfz(&stage_dir, &file_map)?;
-            std::fs::write(stage_dir.join("harp_trap_808.sfz"), sfz_text).map_err(|e| e.to_string())?;
-
-            if q == SfzPackQuality::Full {
-                let zip_dst = stage_dir.join("virtuosity.zip");
-                let url = "https://github.com/sfzinstruments/virtuosity_drums/archive/refs/heads/master.zip";
-                download_file_streaming(&client, url, &zip_dst, &cancel, &|dl, tot, _| {
-                    notify("downloading", 70, dl, tot, format!("Downloading Virtuosity Acoustic Drums ({:.1} MB)...", dl as f64 / 1_048_576.0), None);
-                })
-                .await?;
-                extract_zip_file_to_dir(&zip_dst, &stage_dir.join("virtuosity"))?;
-                let _ = std::fs::remove_file(&zip_dst);
-                let inner = stage_dir.join("virtuosity").join("virtuosity_drums-master");
-                if inner.is_dir() {
-                    copy_dir_recursive(&inner, &stage_dir.join("virtuosity"))?;
-                    let _ = std::fs::remove_dir_all(&inner);
-                }
-            }
-            Ok(vec![("harp_trap_808.sfz".into(), 0)])
+            Ok(vec![("harp_hard_trap.sfz".into(), 0)])
         }
         _ => Err(format!("Unsupported pack '{pack_id}'")),
     };
@@ -1461,15 +1730,19 @@ pub async fn install_sfz_pack_to_dir(
         }
     };
 
-    let mut manifest_files = Vec::new();
-    collect_dir_manifest_files(&stage_dir, &stage_dir, &mut manifest_files);
-    manifest_files.sort_by(|a, b| a.0.cmp(&b.0));
+    if is_delta_update {
+        copy_dir_recursive(&stage_dir, &final_dir)?;
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    } else {
+        if final_dir.exists() {
+            std::fs::remove_dir_all(&final_dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&stage_dir, &final_dir).map_err(|e| e.to_string())?;
+    }
 
-    let target_schema = CURATED_PACKS
-        .iter()
-        .find(|p| p.id == pack_id)
-        .map(|p| p.current_schema_version)
-        .unwrap_or(1);
+    let mut manifest_files = Vec::new();
+    collect_dir_manifest_files(&final_dir, &final_dir, &mut manifest_files);
+    manifest_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let manifest = InstalledManifest {
         pack_id: pack_id.to_string(),
@@ -1478,14 +1751,8 @@ pub async fn install_sfz_pack_to_dir(
         files: manifest_files,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(stage_dir.join("pack_manifest.json"), manifest_json)
+    std::fs::write(final_dir.join("pack_manifest.json"), manifest_json)
         .map_err(|e| e.to_string())?;
-
-    let final_dir = storage.join(pack_id);
-    if final_dir.exists() {
-        std::fs::remove_dir_all(&final_dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::rename(&stage_dir, &final_dir).map_err(|e| e.to_string())?;
 
     notify(
         "done",
@@ -1690,5 +1957,33 @@ mod tests {
         let drums_after = listed_after.iter().find(|p| p.id == "studio-drums").unwrap();
         assert_eq!(drums_after.status, SfzPackStatus::Corrupt);
         let _ = std::fs::remove_dir_all(&storage);
+    }
+
+    #[test]
+    fn curated_packs_has_five_cards_hard_trap_sfz_and_vpo3_timpani_is_melodic() {
+        assert_eq!(CURATED_PACKS.len(), 5);
+        assert!(CURATED_PACKS.iter().any(|p| p.id == "vpo3-orchestra"));
+
+        let mut files = HashMap::new();
+        files.insert("kick".into(), "samples/hard-trap/kick.wav".into());
+        files.insert("snare".into(), "samples/hard-trap/snare.wav".into());
+        files.insert("clap".into(), "samples/hard-trap/clap.wav".into());
+        files.insert("ch".into(), "samples/hard-trap/ch.wav".into());
+        files.insert("oh".into(), "samples/hard-trap/oh.wav".into());
+        let hard_sfz = generate_hard_trap_sfz(&files).expect("hard trap sfz");
+        assert!(hard_sfz.contains("off_by=1"));
+        assert!(hard_sfz.contains("key=36"));
+        assert!(hard_sfz.contains("key=39"));
+        assert!(hard_sfz.contains("key=42"));
+        assert!(hard_sfz.contains("key=46"));
+
+        let vpo_dir = tempfile_dir("vpo3_curated");
+        std::fs::write(vpo_dir.join("harp_vpo3_timpani.sfz"), "<region> key=48 sample=t.wav\n").unwrap();
+        let insts = curated_instruments_for_dir("vpo3-orchestra", &vpo_dir);
+        let timp = insts.iter().find(|i| i.id == "vpo3-orchestra:timpani").expect("timpani entry");
+        assert!(!timp.is_drum);
+        assert_eq!(timp.category, "orchestral");
+        assert_eq!(timp.fallback_program, 47);
+        let _ = std::fs::remove_dir_all(&vpo_dir);
     }
 }

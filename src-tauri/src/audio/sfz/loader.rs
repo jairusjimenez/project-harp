@@ -511,4 +511,15 @@ mod tests {
         assert!(reg.get_cached("vsco2-orchestra:strings-sustain").is_some());
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn vpo3_timpani_is_never_classified_as_drums() {
+        let prof = infer_voice_profile(
+            "vpo3-orchestra:timpani",
+            "Orchestral Timpani (VPO 3)",
+            Path::new("harp_vpo3_timpani.sfz"),
+            &[],
+        );
+        assert_ne!(prof, crate::audio::sfz::SfzVoiceProfile::Drums);
+    }
 }

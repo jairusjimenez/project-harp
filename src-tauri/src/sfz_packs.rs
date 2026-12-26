@@ -1321,7 +1321,11 @@ async fn download_raw_manifest(
 }
 
 fn normalize_lexical_rel(base_dir: &Path, sample_path: &Path) -> Option<String> {
-    let rel = sample_path.strip_prefix(base_dir).ok()?;
+    let base_canon = base_dir.canonicalize().unwrap_or_else(|_| base_dir.to_path_buf());
+    let rel = sample_path
+        .strip_prefix(&base_canon)
+        .or_else(|_| sample_path.strip_prefix(base_dir))
+        .ok()?;
     let mut parts: Vec<String> = Vec::new();
     for comp in rel.components() {
         match comp {
@@ -1985,5 +1989,11 @@ mod tests {
         assert_eq!(timp.category, "orchestral");
         assert_eq!(timp.fallback_program, 47);
         let _ = std::fs::remove_dir_all(&vpo_dir);
+
+        let base = tempfile_dir("norm_lex");
+        let canon = base.canonicalize().unwrap_or_else(|_| base.clone());
+        let sample = canon.join("Strings").join("..").join("libs").join("SSO").join("a.flac");
+        assert_eq!(normalize_lexical_rel(&base, &sample).as_deref(), Some("libs/SSO/a.flac"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

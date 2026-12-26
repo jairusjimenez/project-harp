@@ -2391,6 +2391,7 @@ async fn run_yourmt3_transcribe(
 }
 
 #[cfg(desktop)]
+#[allow(clippy::too_many_arguments)]
 async fn invoke_basic_pitch_guitar(
     app: &AppHandle,
     manager: &SongImportManager,
@@ -3089,8 +3090,8 @@ async fn run_stem_guided_full_midi_pipeline(
         {
             let mut stem_tracks: Vec<ParsedMidiTrack> = Vec::new();
             for mut tr in parsed.tracks {
-                // Drop stray drum bleed from melodic stems
-                if tr.is_drum {
+                // Drop stray drum bleed from melodic stems, and bass bleed from guitar stem
+                if tr.is_drum || (stem_kind == "guitar" && tr.preset == "bass") {
                     continue;
                 }
                 if stem_kind == "guitar" && matches!(tr.program, 0..=7 | 24..=25) {

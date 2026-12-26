@@ -1542,13 +1542,9 @@ pub fn enhance_ai_midi_tracks_with_stems(
                             }
                             return true;
                         }
-                        if stem_local < stem_profile.p95_rms * 0.22
+                        !(stem_local < stem_profile.p95_rms * 0.22
                             && stem_local < mix_p95 * 0.14
-                            && mix_local >= mix_p95 * 0.30
-                        {
-                            return false;
-                        }
-                        true
+                            && mix_local >= mix_p95 * 0.30)
                     });
                 }
             }
@@ -1651,11 +1647,10 @@ pub fn enhance_ai_midi_tracks_with_stems(
             let mut rescued_notes: Vec<TranscribedNote> = Vec::new();
             let chord_win_beats = 0.03f64;
 
-            for idx in 0..stage_tracks.len() {
+            for (idx, tr) in stage_tracks.iter_mut().enumerate() {
                 if idx == g_idx {
                     continue;
                 }
-                let tr = &mut stage_tracks[idx];
                 if tr.is_drum || tr.source_stem.as_deref() != Some("other") {
                     continue;
                 }
@@ -1747,16 +1742,14 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 .collect();
             let mut drop_from_guitar: Vec<(f64, u8)> = Vec::new();
 
-            for idx in 0..stage_tracks.len() {
+            for (idx, tr) in stage_tracks.iter_mut().enumerate() {
                 if idx == g_idx {
                     continue;
                 }
-                if stage_tracks[idx].is_drum
-                    || stage_tracks[idx].source_stem.as_deref() != Some("other")
-                {
+                if tr.is_drum || tr.source_stem.as_deref() != Some("other") {
                     continue;
                 }
-                stage_tracks[idx].notes.retain(|on| {
+                tr.notes.retain(|on| {
                     let match_gtr = gtr_snapshot.iter().find(|&&(gb, gp)| {
                         (gb - on.start_beat).abs() <= overlap_win_beats
                             && (gp == on.pitch || gp % 12 == on.pitch % 12)
@@ -2647,8 +2640,12 @@ pub fn fuse_guitar_transcriptions(
     let win_beats = 0.042 * bps;
 
     let mut out = yourmt3_tracks;
+    let target_idx = out
+        .iter()
+        .position(|t| !t.is_drum && t.preset == "guitar")
+        .unwrap_or(0);
     let mut fused_notes = bp_notes;
-    for ym_n in out[0].notes.drain(..) {
+    for ym_n in out[target_idx].notes.drain(..) {
         let covered = fused_notes.iter().any(|bp_n| {
             bp_n.pitch == ym_n.pitch && (bp_n.start_beat - ym_n.start_beat).abs() <= win_beats
         });
@@ -2661,13 +2658,13 @@ pub fn fuse_guitar_transcriptions(
             .total_cmp(&b.start_beat)
             .then_with(|| a.pitch.cmp(&b.pitch))
     });
-    out[0].notes = fused_notes;
+    out[target_idx].notes = fused_notes;
     if !bp_bends.is_empty() {
-        out[0].control_events.extend(bp_bends);
-        sort_control_events(&mut out[0].control_events);
+        out[target_idx].control_events.extend(bp_bends);
+        sort_control_events(&mut out[target_idx].control_events);
     }
-    if out[0].source_stem.is_none() {
-        out[0].source_stem = Some("guitar".to_string());
+    if out[target_idx].source_stem.is_none() {
+        out[target_idx].source_stem = Some("guitar".to_string());
     }
     out
 }

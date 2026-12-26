@@ -27,8 +27,8 @@ use project_harp_lib::audio::studio_synth::{
     HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, STUDIO_TRAP_DRUMS_PROGRAM,
 };
 use project_harp_lib::midi_import::{
-    apply_installed_sfz_routing, enhance_ai_midi_tracks_with_stems, fuse_hybrid_drums,
-    parse_midi_file, MidiPostProcessOptions, ParsedMidiTrack,
+    apply_installed_sfz_routing, enhance_ai_midi_tracks_with_stems, fuse_guitar_transcriptions,
+    fuse_hybrid_drums, parse_midi_file, MidiPostProcessOptions, ParsedMidiTrack,
 };
 use project_harp_lib::sfz_packs::{
     install_sfz_pack_to_dir, list_installed_sfz_instrument_ids, list_sfz_packs_in_dir,
@@ -293,6 +293,7 @@ fn main() {
         rt.block_on(async {
             let existing = list_sfz_packs_in_dir(&target_dir);
             for pack_id in [
+                "vpo3-orchestra",
                 "vsco2-orchestra",
                 "meta-guitars-piano",
                 "studio-drums",
@@ -478,7 +479,7 @@ fn main() {
         };
         if let Ok(parsed) = parse_midi_file(&mid_path, &parse_opts) {
             for mut tr in parsed.tracks {
-                if tr.is_drum {
+                if tr.is_drum || (stem_kind == "guitar" && tr.preset == "bass") {
                     continue;
                 }
                 if stem_kind == "guitar" && matches!(tr.program, 0..=7 | 24..=25) {
@@ -493,6 +494,37 @@ fn main() {
                 }
                 tr.source_stem = Some(stem_kind.to_string());
                 collected_tracks.push(tr);
+            }
+        }
+    }
+
+    // Optional Basic Pitch guitar fusion if basic_pitch_guitar.mid exists in stems_dir
+    let bp_mid = stems_dir.join("basic_pitch_guitar.mid");
+    if bp_mid.is_file() {
+        let bp_opts = MidiPostProcessOptions {
+            target_bpm: Some(bpm.clamp(40.0, 240.0)),
+            first_downbeat_sec: db_sec.max(0.0),
+            min_note_duration_ms: 30.0,
+            dedup_window_ms: 20.0,
+            min_track_notes: 4,
+            smart_bass_split: false,
+            quantize_grid_beats: None,
+        };
+        if let Ok(bp_parsed) = parse_midi_file(&bp_mid, &bp_opts) {
+            if bp_parsed.tracks.iter().any(|t| !t.is_drum && !t.notes.is_empty()) {
+                let mut ym_guitar = Vec::new();
+                let mut others = Vec::new();
+                for t in collected_tracks {
+                    if !t.is_drum && t.source_stem.as_deref() == Some("guitar") {
+                        ym_guitar.push(t);
+                    } else {
+                        others.push(t);
+                    }
+                }
+                let fused_guitar = fuse_guitar_transcriptions(ym_guitar, &bp_parsed.tracks, bpm);
+                println!("[bench] Fused Basic Pitch guitar -> {} track(s)", fused_guitar.len());
+                collected_tracks = others;
+                collected_tracks.extend(fused_guitar);
             }
         }
     }

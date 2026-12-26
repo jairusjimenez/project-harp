@@ -2037,9 +2037,172 @@ pub fn enhance_ai_midi_tracks_with_stems(
         };
         tr.default_volume = vol;
         tr.default_pan = pan;
+        let is_808 = !tr.is_drum && tr.preset == "bass" && tr.bank == HARP_STUDIO_SYNTH_BANK;
+        compute_reference_auto_mix(tr, stem_map, is_808);
     }
 
     out
+}
+
+/// Builds a curated `FxParams` chain matching `src/lib/fxCatalog.ts` preset definitions.
+pub fn build_base_fx_params(preset_id: &str) -> crate::audio::fx::FxParams {
+    use crate::audio::fx::{FxEffectType, FxParams, FxSlot};
+    let mk = |idx: usize, effect: FxEffectType, mix: u8, p1: u8, p2: u8, p3: u8| FxSlot {
+        id: format!("auto-{preset_id}-{idx}"),
+        effect,
+        enabled: true,
+        mix,
+        param1: p1,
+        param2: p2,
+        param3: p3,
+    };
+    let slots = match preset_id {
+        "trap-808-drums" => vec![
+            mk(0, FxEffectType::Saturator, 70, 32, 48, 54),
+            mk(1, FxEffectType::Compressor, 100, 58, 50, 50),
+            mk(2, FxEffectType::Reverb, 16, 28, 46, 50),
+        ],
+        "cinematic-drums" => vec![
+            mk(0, FxEffectType::Saturator, 85, 40, 54, 56),
+            mk(1, FxEffectType::Compressor, 100, 64, 50, 50),
+            mk(2, FxEffectType::Reverb, 22, 46, 50, 50),
+        ],
+        "sub-bass-glue" => vec![
+            mk(0, FxEffectType::Saturator, 100, 44, 62, 36),
+            mk(1, FxEffectType::Filter, 100, 44, 18, 15),
+            mk(2, FxEffectType::Compressor, 100, 58, 50, 50),
+        ],
+        "nylon-oud-pluck" => vec![
+            mk(0, FxEffectType::Eq3, 100, 44, 54, 60),
+            mk(1, FxEffectType::PingPongDelay, 8, 38, 24, 50),
+            mk(2, FxEffectType::Reverb, 16, 40, 62, 50),
+        ],
+        "orchestral-staccato" => vec![
+            mk(0, FxEffectType::Eq3, 100, 48, 58, 60),
+            mk(1, FxEffectType::Compressor, 100, 42, 50, 50),
+            mk(2, FxEffectType::Reverb, 30, 68, 56, 50),
+            mk(3, FxEffectType::StereoWidener, 100, 74, 50, 50),
+        ],
+        "cinematic-strings" => vec![
+            mk(0, FxEffectType::Chorus, 28, 42, 24, 50),
+            mk(1, FxEffectType::Reverb, 42, 74, 58, 50),
+            mk(2, FxEffectType::StereoWidener, 100, 72, 50, 50),
+        ],
+        "epic-brass" => vec![
+            mk(0, FxEffectType::Saturator, 80, 35, 32, 58),
+            mk(1, FxEffectType::Compressor, 100, 50, 50, 50),
+            mk(2, FxEffectType::Reverb, 38, 68, 52, 50),
+        ],
+        "warm-piano-hall" => vec![
+            mk(0, FxEffectType::Eq3, 100, 54, 50, 46),
+            mk(1, FxEffectType::Reverb, 32, 48, 38, 50),
+        ],
+        "lush-synth-space" => vec![
+            mk(0, FxEffectType::Filter, 100, 78, 12, 15),
+            mk(1, FxEffectType::Chorus, 30, 45, 28, 50),
+            mk(2, FxEffectType::Reverb, 36, 58, 44, 50),
+        ],
+        _ => vec![mk(0, FxEffectType::Eq3, 100, 50, 50, 50)],
+    };
+    FxParams {
+        bypassed: false,
+        slots: Some(slots),
+        ..Default::default()
+    }
+}
+
+/// Computes reference-matched, user-editable volume & modular FX (`Eq3` + role-bounded `Reverb`)
+/// from the isolated stem's active RMS and 3-band spectral balance.
+pub fn compute_reference_auto_mix(
+    track: &mut ParsedMidiTrack,
+    stem_map: &crate::audio::dynamics::StemDynamicsMap,
+    is_808_sub: bool,
+) {
+    use crate::audio::fx::{FxEffectType, FxSlot};
+    let preset_id = track.suggested_fx_preset.as_deref().unwrap_or("");
+    let mut fx = build_base_fx_params(preset_id);
+    let slots = fx.slots.get_or_insert_with(Vec::new);
+
+    if !slots.iter().any(|s| s.effect == FxEffectType::Eq3) {
+        slots.insert(
+            0,
+            FxSlot {
+                id: "auto-eq3".to_string(),
+                effect: FxEffectType::Eq3,
+                enabled: true,
+                mix: 100,
+                param1: 50,
+                param2: 50,
+                param3: 50,
+            },
+        );
+    }
+
+    let mix_active = stem_map.mix.active_rms();
+    if let Some(stem) = stem_map.stem_profile(track.source_stem.as_deref()) {
+        if mix_active > 1e-5 && stem.active_rms > 1e-5 {
+            let ratio = (stem.active_rms / mix_active).clamp(0.15, 1.4);
+            if is_808_sub {
+                let target = (58.0 + (ratio - 0.5) * 18.0).round() as u8;
+                track.default_volume = target.clamp(52, 72);
+            } else {
+                let blended = ((track.default_volume as f32) * 0.60
+                    + (62.0 + ratio * 24.0) * 0.40)
+                    .round() as u8;
+                track.default_volume = blended.clamp(52, 92);
+            }
+        } else if is_808_sub {
+            track.default_volume = track.default_volume.clamp(52, 72);
+        }
+
+        let baseline: [f32; 3] = match track.preset.as_str() {
+            "guitar" => [0.12, 0.58, 0.30],
+            "strings" => [0.16, 0.60, 0.24],
+            "brass" => [0.22, 0.62, 0.16],
+            "drums" => [0.42, 0.34, 0.24],
+            "piano" => [0.20, 0.58, 0.22],
+            "bass" => [0.72, 0.22, 0.06],
+            _ => [0.25, 0.50, 0.25],
+        };
+
+        if let Some(eq) = slots.iter_mut().find(|s| s.effect == FxEffectType::Eq3) {
+            if is_808_sub {
+                eq.param1 = (eq.param1.min(48)).clamp(42, 48);
+                eq.param2 = 56;
+                eq.param3 = eq.param3.clamp(44, 54);
+            } else {
+                let d_low = ((stem.band_shares[0] - baseline[0]) * 36.0).round() as i16;
+                let d_mid = ((stem.band_shares[1] - baseline[1]) * 28.0).round() as i16;
+                let d_high = ((stem.band_shares[2] - baseline[2]) * 40.0).round() as i16;
+                eq.param1 = (eq.param1 as i16 + d_low).clamp(32, 68) as u8;
+                eq.param2 = (eq.param2 as i16 + d_mid).clamp(32, 68) as u8;
+                eq.param3 = (eq.param3 as i16 + d_high).clamp(32, 68) as u8;
+            }
+        }
+    } else if is_808_sub {
+        track.default_volume = track.default_volume.clamp(52, 72);
+    }
+
+    // Role-bounded Reverb mix
+    let is_spiccato = !track.is_drum
+        && (track.program == 45
+            || track.program == STUDIO_SPICCATO_STRINGS_PROGRAM
+            || preset_id == "orchestral-staccato");
+    if let Some(rev) = slots.iter_mut().find(|s| s.effect == FxEffectType::Reverb) {
+        rev.mix = if track.preset == "guitar" {
+            rev.mix.clamp(12, 18)
+        } else if is_spiccato {
+            rev.mix.clamp(26, 34)
+        } else if track.preset == "strings" || track.preset == "brass" {
+            rev.mix.clamp(36, 46)
+        } else if track.is_drum && preset_id == "trap-808-drums" {
+            rev.mix.clamp(16, 22)
+        } else {
+            rev.mix.clamp(14, 42)
+        };
+    }
+
+    track.suggested_fx_params = Some(fx);
 }
 
 /// Merges fragmented adjacent notes of the same pitch separated by `<= max_gap_beats`.
@@ -3819,5 +3982,80 @@ mod tests {
         assert!(gtr.notes.len() >= 7, "guitar should have 2 verse notes + 5 rescued intro notes, got {}", gtr.notes.len());
         let other_remaining: usize = out.iter().filter(|t| t.preset == "strings").map(|t| t.notes.len()).sum();
         assert_eq!(other_remaining, 0, "other track duplicates and rescued intro notes should be gone, got {other_remaining}");
+    }
+
+    fn make_test_track(
+        name: &str,
+        preset: &str,
+        is_drum: bool,
+        bank: u16,
+        program: u8,
+        source_stem: Option<&str>,
+        fx_preset: Option<&str>,
+    ) -> ParsedMidiTrack {
+        ParsedMidiTrack {
+            name: name.into(),
+            preset: preset.into(),
+            is_drum,
+            bank,
+            program,
+            suggested_fx_preset: fx_preset.map(str::to_string),
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            source_stem: source_stem.map(str::to_string),
+            notes: vec![TranscribedNote {
+                pitch: 60,
+                start_beat: 0.0,
+                duration_beats: 1.0,
+                velocity: 90,
+                label: "C4".into(),
+            }],
+            control_events: Vec::new(),
+            default_volume: 82,
+            default_pan: 0,
+        }
+    }
+
+    #[test]
+    fn reference_auto_mix_populates_bounded_eq3_reverb_and_caps_808_sub() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        use crate::audio::fx::FxEffectType;
+        let sr = 48_000u32;
+        let n = sr as usize;
+        let mix: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (std::f32::consts::TAU * 300.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let bright_gtr: Vec<f32> = (0..n)
+            .map(|i| 0.25 * (std::f32::consts::TAU * 4_500.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let loud_sub: Vec<f32> = (0..n)
+            .map(|i| 0.65 * (std::f32::consts::TAU * 50.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+
+        let mut map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&mix, sr));
+        map.stems.insert(
+            "guitar".into(),
+            StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&bright_gtr, sr)),
+        );
+        map.stems.insert(
+            "bass".into(),
+            StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&loud_sub, sr)),
+        );
+
+        let mut gtr = make_test_track("Nylon Guitar", "guitar", false, 0, 24, Some("guitar"), Some("nylon-oud-pluck"));
+        compute_reference_auto_mix(&mut gtr, &map, false);
+        assert!((52..=92).contains(&gtr.default_volume));
+        let gtr_fx = gtr.suggested_fx_params.as_ref().expect("guitar fx populated");
+        let eq = gtr_fx.slots.as_ref().unwrap().iter().find(|s| s.effect == FxEffectType::Eq3).expect("eq3 slot");
+        assert!(eq.param3 > 56 && eq.param3 <= 68, "bright guitar stem should lift treble within 32..=68, got {}", eq.param3);
+        let rev = gtr_fx.slots.as_ref().unwrap().iter().find(|s| s.effect == FxEffectType::Reverb).expect("reverb slot");
+        assert!((12..=18).contains(&rev.mix), "guitar reverb mix={}, expected 12..=18", rev.mix);
+
+        let mut bass = make_test_track("808 Sub Bass", "bass", false, HARP_STUDIO_SYNTH_BANK, 38, Some("bass"), Some("sub-bass-glue"));
+        compute_reference_auto_mix(&mut bass, &map, true);
+        assert!(bass.default_volume <= 72, "808 sub volume must be capped <= 72, got {}", bass.default_volume);
+        let bass_fx = bass.suggested_fx_params.as_ref().expect("bass fx populated");
+        assert!(bass_fx.slots.as_ref().unwrap().iter().any(|s| s.effect == FxEffectType::Eq3));
     }
 }

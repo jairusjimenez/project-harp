@@ -459,6 +459,7 @@ export interface ParsedMidiTrack {
   bank: number;
   program: number;
   suggestedFxPreset: string | null;
+  suggestedFxParams?: FxParams | null;
   sfzInstrumentId?: string | null;
   defaultSidechainDuck?: number;
   notes: TranscribedNote[];

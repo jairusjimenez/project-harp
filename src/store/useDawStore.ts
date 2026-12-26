@@ -1662,12 +1662,12 @@ export const useDawStore = create<DawState>((set, get) => ({
         const midiChannel = parsedTrack.isDrum
           ? pickDrumChannel(nextTracks)
           : pickNextChannel(nextTracks);
-        const fx =
-          autoApplyFx && parsedTrack.suggestedFxPreset
-            ? buildFxParamsFromPreset(parsedTrack.suggestedFxPreset) ?? {
-                ...DEFAULT_FX,
-              }
-            : { ...DEFAULT_FX };
+        const fx = autoApplyFx
+          ? (parsedTrack.suggestedFxParams ??
+            (parsedTrack.suggestedFxPreset
+              ? buildFxParamsFromPreset(parsedTrack.suggestedFxPreset)
+              : null) ?? { ...DEFAULT_FX })
+          : { ...DEFAULT_FX };
 
         const midiTrack: Track = {
           id: makeId(`track-aimidi-${resolvedPreset}`),
@@ -1802,12 +1802,12 @@ export const useDawStore = create<DawState>((set, get) => ({
         const midiChannel = parsedTrack.isDrum
           ? pickDrumChannel(nextTracks)
           : pickNextChannel(nextTracks);
-        const fx =
-          autoApplyFx && parsedTrack.suggestedFxPreset
-            ? buildFxParamsFromPreset(parsedTrack.suggestedFxPreset) ?? {
-                ...DEFAULT_FX,
-              }
-            : { ...DEFAULT_FX };
+        const fx = autoApplyFx
+          ? (parsedTrack.suggestedFxParams ??
+            (parsedTrack.suggestedFxPreset
+              ? buildFxParamsFromPreset(parsedTrack.suggestedFxPreset)
+              : null) ?? { ...DEFAULT_FX })
+          : { ...DEFAULT_FX };
 
         const track: Track = {
           id: makeId(`track-mid-${resolvedPreset}`),

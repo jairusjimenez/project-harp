@@ -131,15 +131,26 @@ struct CuratedPackDef {
 
 const CURATED_PACKS: &[CuratedPackDef] = &[
     CuratedPackDef {
+        id: "rock-band",
+        name: "Rock Band Essentials (Guitars & Bass)",
+        author: "FreePats (CC0)",
+        license: "CC0 1.0",
+        description: "Distorted & Clean Electric Guitars (FSBS) plus Fingered & Picked Electric Bass (YR).",
+        homepage_url: "https://github.com/freepats/electric-guitar-FSBS-dist2",
+        lean_approx_bytes: 53 * 1024 * 1024,
+        full_approx_bytes: 263 * 1024 * 1024,
+        current_schema_version: 1,
+    },
+    CuratedPackDef {
         id: "vpo3-orchestra",
         name: "Virtual Playing Orchestra 3",
-        author: "Paul Battersby / StudioRack (CC0 / Free)",
-        license: "CC0 / Free",
-        description: "Full symphonic Strings (Sustain & Spiccato), Epic Brass Section, and Orchestral Timpani.",
+        author: "Paul Battersby / StudioRack (Mixed Open)",
+        license: "Mixed Open (CC0 / CC-BY / Sampling+)",
+        description: "Symphonic Strings, Epic Brass, Mixed Choir, Celesta, Timpani & Orchestral Percussion.",
         homepage_url: "https://github.com/studiorack/virtual-playing-orchestra",
-        lean_approx_bytes: 165 * 1024 * 1024,
+        lean_approx_bytes: 205 * 1024 * 1024,
         full_approx_bytes: 1_100 * 1024 * 1024,
-        current_schema_version: 1,
+        current_schema_version: 2,
     },
     CuratedPackDef {
         id: "vsco2-orchestra",
@@ -176,14 +187,14 @@ const CURATED_PACKS: &[CuratedPackDef] = &[
     },
     CuratedPackDef {
         id: "studio-drums",
-        name: "Studio Trap / 808 & Hard Trap Drums",
+        name: "Studio Trap / 808, Hard Trap & Rock Drums",
         author: "Boochi44, 0x808 & Virtuosity (CC0)",
         license: "CC0 1.0",
-        description: "Modern Hard Trap kit + punchy 0x808 trap kit with hat choke, plus full acoustic kit in Full.",
-        homepage_url: "https://github.com/Boochi44/free-drum-samples",
-        lean_approx_bytes: 14 * 1024 * 1024,
+        description: "Modern Hard Trap + 0x808 kits plus Virtuosity Acoustic Rock Kit (Lean 21-sample or Full).",
+        homepage_url: "https://github.com/sfzinstruments/virtuosity_drums",
+        lean_approx_bytes: 34 * 1024 * 1024,
         full_approx_bytes: 425 * 1024 * 1024,
-        current_schema_version: 2,
+        current_schema_version: 3,
     },
 ];
 
@@ -481,12 +492,77 @@ fn scan_sfz_files_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 fn curated_instruments_for_dir(pack_id: &str, pack_dir: &Path) -> Vec<SfzInstrumentEntry> {
     let mut entries = Vec::new();
     match pack_id {
+        "rock-band" => {
+            let dist_lean = pack_dir.join("distorted-guitar").join("harp_distorted_guitar.sfz");
+            let dist_full = pack_dir.join("distorted-guitar").join("EGuitarFSBS-dist2 bridge 20220911.sfz");
+            let dist_sfz = if dist_full.is_file() { dist_full } else { dist_lean };
+            if dist_sfz.is_file() {
+                entries.push(SfzInstrumentEntry {
+                    id: "rock-band:distorted-guitar".into(),
+                    pack_id: pack_id.into(),
+                    name: "Distorted Electric Guitar (FSBS)".into(),
+                    category: "guitar".into(),
+                    sfz_path: dist_sfz,
+                    pack_root: pack_dir.join("distorted-guitar"),
+                    fallback_bank: 0,
+                    fallback_program: 30,
+                    is_drum: false,
+                });
+            }
+            let clean_small = pack_dir.join("clean-guitar").join("EGuitarFSBS-clean bridge small 20260807.sfz");
+            let clean_full = pack_dir.join("clean-guitar").join("EGuitarFSBS-clean bridge 20220911.sfz");
+            let clean_sfz = if clean_full.is_file() { clean_full } else { clean_small };
+            if clean_sfz.is_file() {
+                entries.push(SfzInstrumentEntry {
+                    id: "rock-band:clean-guitar".into(),
+                    pack_id: pack_id.into(),
+                    name: "Clean Electric Guitar (FSBS)".into(),
+                    category: "guitar".into(),
+                    sfz_path: clean_sfz,
+                    pack_root: pack_dir.join("clean-guitar"),
+                    fallback_bank: 0,
+                    fallback_program: 27,
+                    is_drum: false,
+                });
+            }
+            let finger = pack_dir.join("bass").join("FingerBassYR 20190930.sfz");
+            if finger.is_file() {
+                entries.push(SfzInstrumentEntry {
+                    id: "rock-band:finger-bass".into(),
+                    pack_id: pack_id.into(),
+                    name: "Fingered Electric Bass (YR)".into(),
+                    category: "bass".into(),
+                    sfz_path: finger,
+                    pack_root: pack_dir.join("bass"),
+                    fallback_bank: 0,
+                    fallback_program: 33,
+                    is_drum: false,
+                });
+            }
+            let picked = pack_dir.join("bass").join("PickedBassYR 20190930.sfz");
+            if picked.is_file() {
+                entries.push(SfzInstrumentEntry {
+                    id: "rock-band:picked-bass".into(),
+                    pack_id: pack_id.into(),
+                    name: "Picked Electric Bass (YR)".into(),
+                    category: "bass".into(),
+                    sfz_path: picked,
+                    pack_root: pack_dir.join("bass"),
+                    fallback_bank: 0,
+                    fallback_program: 34,
+                    is_drum: false,
+                });
+            }
+        }
         "vpo3-orchestra" => {
             let defs = [
                 ("vpo3-orchestra:strings-sustain", "Strings Sustain (VPO 3)", "strings", "harp_vpo3_strings_sustain.sfz", 48u8),
                 ("vpo3-orchestra:strings-spiccato", "Strings Spiccato (VPO 3)", "strings", "harp_vpo3_strings_spiccato.sfz", 45u8),
                 ("vpo3-orchestra:brass-section", "Brass Section (VPO 3)", "brass", "harp_vpo3_brass_section.sfz", 61u8),
                 ("vpo3-orchestra:timpani", "Orchestral Timpani (VPO 3)", "orchestral", "harp_vpo3_timpani.sfz", 47u8),
+                ("vpo3-orchestra:choir-mixed", "Mixed Choir (VPO 3)", "choir", "harp_vpo3_choir_mixed.sfz", 52u8),
+                ("vpo3-orchestra:celesta", "Celesta (VPO 3)", "piano", "harp_vpo3_celesta.sfz", 8u8),
+                ("vpo3-orchestra:orchestral-perc", "Orchestral Percussion (VPO 3)", "orchestral", "harp_vpo3_orchestral_perc.sfz", 47u8),
             ];
             for (id, name, cat, rel, fb) in defs {
                 let sfz = pack_dir.join(rel);
@@ -634,6 +710,20 @@ fn curated_instruments_for_dir(pack_id: &str, pack_dir: &Path) -> Vec<SfzInstrum
                     is_drum: true,
                 });
             }
+            let rock_kit = pack_dir.join("harp_rock_kit.sfz");
+            if rock_kit.is_file() {
+                entries.push(SfzInstrumentEntry {
+                    id: "studio-drums:rock-kit".into(),
+                    pack_id: pack_id.into(),
+                    name: "Virtuosity Rock Kit".into(),
+                    category: "drums".into(),
+                    sfz_path: rock_kit,
+                    pack_root: pack_dir.to_path_buf(),
+                    fallback_bank: 128,
+                    fallback_program: 0,
+                    is_drum: true,
+                });
+            }
         }
         _ => {}
     }
@@ -668,6 +758,14 @@ fn verify_pack_manifest(pack_dir: &Path) -> Result<Option<InstalledManifest>, ()
         return Err(());
     };
     for (rel, expected_size) in &manifest.files {
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.starts_with('\\')
+            || rel.contains(':')
+            || rel.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err(());
+        }
         let p = pack_dir.join(rel);
         let Ok(meta) = std::fs::metadata(&p) else {
             return Err(());
@@ -1346,6 +1444,172 @@ fn normalize_lexical_rel(base_dir: &Path, sample_path: &Path) -> Option<String> 
     }
 }
 
+/// Rewrites an upstream `EGuitarFSBS-dist2` SFZ into a Lean 1-RR instrument
+/// keeping only `_01.` samples, stripping `lorand`/`hirand` so every strike fires,
+/// and enforcing `ampeg_release=0.45`.
+pub fn build_lean_distorted_guitar_sfz(upstream_sfz: &str) -> String {
+    let mut out = String::new();
+    let mut header = String::new();
+    let mut regions: Vec<String> = Vec::new();
+    let mut cur_region: Option<String> = None;
+
+    for raw_line in upstream_sfz.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("<region>") {
+            if let Some(prev) = cur_region.take() {
+                regions.push(prev);
+            }
+            cur_region = Some(format!("{trimmed}\n"));
+        } else if let Some(ref mut reg) = cur_region {
+            reg.push_str(trimmed);
+            reg.push('\n');
+        } else {
+            header.push_str(raw_line);
+            header.push('\n');
+        }
+    }
+    if let Some(last) = cur_region.take() {
+        regions.push(last);
+    }
+
+    if !header.contains("ampeg_release=") {
+        out.push_str("<group>\nampeg_release=0.45\n");
+    }
+    for line in header.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("ampeg_release=") {
+            out.push_str("ampeg_release=0.45\n");
+        } else if !trimmed.starts_with("lorand=") && !trimmed.starts_with("hirand=") {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    for reg in regions {
+        let sample_line = reg.lines().find(|l| l.trim().starts_with("sample="));
+        let keep = sample_line
+            .map(|l| l.contains("_01."))
+            .unwrap_or(false);
+        if !keep {
+            continue;
+        }
+        for line in reg.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("lorand=") || trimmed.starts_with("hirand=") {
+                continue;
+            }
+            if trimmed.starts_with("ampeg_release=") {
+                out.push_str("ampeg_release=0.45\n");
+                continue;
+            }
+            let filtered_tokens: Vec<&str> = line
+                .split_whitespace()
+                .filter(|tok| !tok.starts_with("lorand=") && !tok.starts_with("hirand="))
+                .collect();
+            if !filtered_tokens.is_empty() {
+                out.push_str(&filtered_tokens.join(" "));
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Builds a Lean 21-sample Acoustic Rock Kit SFZ referencing cherry-picked
+/// `virtuosity_drums` close-mic & overhead FLACs under `virtuosity/Samples/...`.
+pub fn build_lean_rock_kit_sfz() -> String {
+    let mut s = String::from(
+        "<control>\ndefault_path=virtuosity/\n\n<global>\nloop_mode=one_shot\nampeg_attack=0.001\nampeg_release=0.45\n\n",
+    );
+    let mut add = |key_lo: u8, key_hi: u8, lovel: u8, hivel: u8, extra: &str, sample: &str| {
+        s.push_str(&format!(
+            "<region>\nlokey={key_lo}\nhikey={key_hi}\npitch_keycenter={key_lo}\nlovel={lovel}\nhivel={hivel}\n{extra}sample={sample}\n\n"
+        ));
+    };
+
+    // Kick (35, 36)
+    add(35, 36, 1, 85, "", "Samples/kickmic/kick/kickmic_kick_snon_vl2_rr1.flac");
+    add(35, 36, 86, 127, "", "Samples/kickmic/kick/kickmic_kick_snon_vl4_rr1.flac");
+    // Sidestick / Rimshot (37)
+    add(37, 37, 1, 100, "", "Samples/snaremic/snare/snaremic_snare_crossstick_vl10.flac");
+    add(37, 37, 101, 127, "", "Samples/snaremic/snare/snaremic_snare_rimshot_vl12.flac");
+    // Snare (38, 40)
+    add(38, 38, 1, 85, "", "Samples/snaremic/snare/snaremic_snare_center_vl6.flac");
+    add(38, 38, 86, 127, "", "Samples/snaremic/snare/snaremic_snare_center_vl12.flac");
+    add(40, 40, 1, 85, "", "Samples/snaremic/snare/snaremic_snare_center_vl6.flac");
+    add(40, 40, 86, 127, "", "Samples/snaremic/snare/snaremic_snare_center_vl12.flac");
+    // Closed / Pedal / Open Hi-Hat (42, 44, 46) with choke group=1 off_by=1
+    add(42, 42, 1, 80, "group=1\noff_by=1\n", "Samples/oh/hh/oh_hh_closed_vl2_rr1.flac");
+    add(42, 42, 81, 127, "group=1\noff_by=1\n", "Samples/oh/hh/oh_hh_closed_vl4_rr1.flac");
+    add(44, 44, 1, 127, "group=1\noff_by=1\n", "Samples/oh/hh/oh_hh_pedal_vl2_rr1.flac");
+    add(46, 46, 1, 80, "group=1\noff_by=1\nampeg_release=0.65\n", "Samples/oh/hh/oh_hh_open_vl2_rr1.flac");
+    add(46, 46, 81, 127, "group=1\noff_by=1\nampeg_release=0.65\n", "Samples/oh/hh/oh_hh_open_vl4_rr1.flac");
+    // Toms: Low (41, 43), Mid (45, 47), High (48, 50)
+    add(41, 41, 1, 85, "", "Samples/oh/ltom/oh_ltom_center_vl6.flac");
+    add(41, 41, 86, 127, "", "Samples/oh/ltom/oh_ltom_center_vl12.flac");
+    add(43, 43, 1, 85, "", "Samples/oh/ltom/oh_ltom_center_vl6.flac");
+    add(43, 43, 86, 127, "", "Samples/oh/ltom/oh_ltom_center_vl12.flac");
+    add(45, 45, 1, 85, "tune=-300\n", "Samples/oh/htom/oh_htom_center_vl6.flac");
+    add(45, 45, 86, 127, "tune=-300\n", "Samples/oh/htom/oh_htom_center_vl12.flac");
+    add(47, 47, 1, 85, "tune=-300\n", "Samples/oh/htom/oh_htom_center_vl6.flac");
+    add(47, 47, 86, 127, "tune=-300\n", "Samples/oh/htom/oh_htom_center_vl12.flac");
+    add(48, 48, 1, 85, "", "Samples/oh/htom/oh_htom_center_vl6.flac");
+    add(48, 48, 86, 127, "", "Samples/oh/htom/oh_htom_center_vl12.flac");
+    add(50, 50, 1, 85, "", "Samples/oh/htom/oh_htom_center_vl6.flac");
+    add(50, 50, 86, 127, "", "Samples/oh/htom/oh_htom_center_vl12.flac");
+    // Crash (49, 55, 57)
+    add(49, 49, 1, 80, "ampeg_release=1.20\n", "Samples/oh/crash/oh_crash_crash_vl1_rr1.flac");
+    add(49, 49, 81, 127, "ampeg_release=1.20\n", "Samples/oh/crash/oh_crash_crash_vl3_rr1.flac");
+    add(55, 55, 1, 127, "ampeg_release=1.20\n", "Samples/oh/crash/oh_crash_crash_vl1_rr1.flac");
+    add(57, 57, 1, 127, "ampeg_release=1.20\n", "Samples/oh/crash/oh_crash_crash_vl3_rr1.flac");
+    // Ride (51, 59) & Ride Bell (53)
+    add(51, 51, 1, 80, "ampeg_release=1.10\n", "Samples/oh/ride/oh_ride_ride_vl1_rr1.flac");
+    add(51, 51, 81, 127, "ampeg_release=1.10\n", "Samples/oh/ride/oh_ride_ride_vl3_rr1.flac");
+    add(53, 53, 1, 127, "ampeg_release=1.00\n", "Samples/oh/ride/oh_ride_bell_vl2_rr1.flac");
+    add(59, 59, 1, 127, "ampeg_release=1.10\n", "Samples/oh/ride/oh_ride_ride_vl3_rr1.flac");
+    s
+}
+
+async fn download_rock_kit_delta(
+    client: &reqwest::Client,
+    target_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_msg: RawManifestProgressCb<'_>,
+) -> Result<(), String> {
+    let base = "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/master";
+    let rels = [
+        "Samples/kickmic/kick/kickmic_kick_snon_vl2_rr1.flac",
+        "Samples/kickmic/kick/kickmic_kick_snon_vl4_rr1.flac",
+        "Samples/snaremic/snare/snaremic_snare_crossstick_vl10.flac",
+        "Samples/snaremic/snare/snaremic_snare_rimshot_vl12.flac",
+        "Samples/snaremic/snare/snaremic_snare_center_vl6.flac",
+        "Samples/snaremic/snare/snaremic_snare_center_vl12.flac",
+        "Samples/oh/hh/oh_hh_closed_vl2_rr1.flac",
+        "Samples/oh/hh/oh_hh_closed_vl4_rr1.flac",
+        "Samples/oh/hh/oh_hh_pedal_vl2_rr1.flac",
+        "Samples/oh/hh/oh_hh_open_vl2_rr1.flac",
+        "Samples/oh/hh/oh_hh_open_vl4_rr1.flac",
+        "Samples/oh/ltom/oh_ltom_center_vl6.flac",
+        "Samples/oh/ltom/oh_ltom_center_vl12.flac",
+        "Samples/oh/htom/oh_htom_center_vl6.flac",
+        "Samples/oh/htom/oh_htom_center_vl12.flac",
+        "Samples/oh/crash/oh_crash_crash_vl1_rr1.flac",
+        "Samples/oh/crash/oh_crash_crash_vl3_rr1.flac",
+        "Samples/oh/ride/oh_ride_ride_vl1_rr1.flac",
+        "Samples/oh/ride/oh_ride_ride_vl3_rr1.flac",
+        "Samples/oh/ride/oh_ride_bell_vl2_rr1.flac",
+    ];
+    let virtuosity_dir = target_dir.join("virtuosity");
+    let pairs: Vec<(String, PathBuf)> = rels
+        .iter()
+        .map(|rel| (format!("{base}/{rel}"), virtuosity_dir.join(rel)))
+        .collect();
+    download_raw_manifest(client, &virtuosity_dir, pairs, cancel, on_msg).await?;
+    std::fs::write(target_dir.join("harp_rock_kit.sfz"), build_lean_rock_kit_sfz())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 async fn download_hard_trap_delta(
     client: &reqwest::Client,
     target_dir: &Path,
@@ -1530,18 +1794,131 @@ pub async fn install_sfz_pack_to_dir(
         .unwrap_or(1);
     let final_dir = storage.join(pack_id);
     let is_delta_update = can_apply_delta_update(&final_dir, quality, target_schema).is_some()
-        && matches!(pack_id, "studio-drums" | "meta-guitars-piano");
+        && matches!(pack_id, "studio-drums" | "meta-guitars-piano" | "vpo3-orchestra");
 
     let res: Result<Vec<(String, u64)>, String> = match (pack_id, quality) {
+        ("rock-band", q) => {
+            // 1. Distorted Electric Guitar (FSBS-dist2)
+            let dist_dir = stage_dir.join("distorted-guitar");
+            std::fs::create_dir_all(&dist_dir).map_err(|e| e.to_string())?;
+            let dist_base = "https://raw.githubusercontent.com/freepats/electric-guitar-FSBS-dist2/main";
+            let dist_sfz_name = "EGuitarFSBS-dist2 bridge 20220911.sfz";
+            let dist_bytes = download_bytes_with_retry(
+                &client,
+                &format!("{dist_base}/{}", url_encode_path(dist_sfz_name)),
+                &cancel,
+            )
+            .await?;
+            let dist_raw = String::from_utf8_lossy(&dist_bytes).to_string();
+            let dist_sfz_path = if q == SfzPackQuality::Lean {
+                let p = dist_dir.join("harp_distorted_guitar.sfz");
+                std::fs::write(&p, build_lean_distorted_guitar_sfz(&dist_raw)).map_err(|e| e.to_string())?;
+                p
+            } else {
+                let p = dist_dir.join(dist_sfz_name);
+                std::fs::write(&p, &dist_bytes).map_err(|e| e.to_string())?;
+                p
+            };
+            let parsed_dist = parse_sfz_file(&dist_sfz_path, &dist_dir)?;
+            let mut dist_samples: HashSet<String> = HashSet::new();
+            for r in parsed_dist.regions {
+                if let Some(norm) = normalize_lexical_rel(&dist_dir, &r.sample) {
+                    dist_samples.insert(norm);
+                }
+            }
+            let dist_pairs: Vec<(String, PathBuf)> = dist_samples
+                .into_iter()
+                .map(|rel| (format!("{dist_base}/{}", url_encode_path(&rel)), dist_dir.join(&rel)))
+                .collect();
+            download_raw_manifest(&client, &dist_dir, dist_pairs, &cancel, &|pct, dl, tot, msg| {
+                notify("downloading", (pct / 3).max(5), dl, tot, msg.to_string(), Some(msg.to_string()));
+            })
+            .await?;
+
+            // 2. Clean Electric Guitar (FSBS-clean)
+            let clean_dir = stage_dir.join("clean-guitar");
+            std::fs::create_dir_all(&clean_dir).map_err(|e| e.to_string())?;
+            let clean_base = "https://raw.githubusercontent.com/freepats/electric-guitar-FSBS-clean/main";
+            let clean_sfz_name = if q == SfzPackQuality::Lean {
+                "EGuitarFSBS-clean bridge small 20260807.sfz"
+            } else {
+                "EGuitarFSBS-clean bridge 20220911.sfz"
+            };
+            let clean_bytes = download_bytes_with_retry(
+                &client,
+                &format!("{clean_base}/{}", url_encode_path(clean_sfz_name)),
+                &cancel,
+            )
+            .await?;
+            let clean_sfz_path = clean_dir.join(clean_sfz_name);
+            std::fs::write(&clean_sfz_path, &clean_bytes).map_err(|e| e.to_string())?;
+            let parsed_clean = parse_sfz_file(&clean_sfz_path, &clean_dir)?;
+            let mut clean_samples: HashSet<String> = HashSet::new();
+            for r in parsed_clean.regions {
+                if let Some(norm) = normalize_lexical_rel(&clean_dir, &r.sample) {
+                    clean_samples.insert(norm);
+                }
+            }
+            let clean_pairs: Vec<(String, PathBuf)> = clean_samples
+                .into_iter()
+                .map(|rel| (format!("{clean_base}/{}", url_encode_path(&rel)), clean_dir.join(&rel)))
+                .collect();
+            download_raw_manifest(&client, &clean_dir, clean_pairs, &cancel, &|pct, dl, tot, msg| {
+                notify("downloading", 33 + (pct / 3), dl, tot, msg.to_string(), Some(msg.to_string()));
+            })
+            .await?;
+
+            // 3. Electric Bass (Fingered & Picked YR)
+            let bass_dir = stage_dir.join("bass");
+            std::fs::create_dir_all(&bass_dir).map_err(|e| e.to_string())?;
+            let bass_base = "https://raw.githubusercontent.com/freepats/electric-bass-YR/main";
+            let bass_sfzs = ["FingerBassYR 20190930.sfz", "PickedBassYR 20190930.sfz"];
+            let mut bass_samples: HashSet<String> = HashSet::new();
+            for sfz_name in bass_sfzs {
+                let bytes = download_bytes_with_retry(
+                    &client,
+                    &format!("{bass_base}/{}", url_encode_path(sfz_name)),
+                    &cancel,
+                )
+                .await?;
+                let p = bass_dir.join(sfz_name);
+                std::fs::write(&p, &bytes).map_err(|e| e.to_string())?;
+                let parsed = parse_sfz_file(&p, &bass_dir)?;
+                for r in parsed.regions {
+                    if let Some(norm) = normalize_lexical_rel(&bass_dir, &r.sample) {
+                        bass_samples.insert(norm);
+                    }
+                }
+            }
+            let bass_pairs: Vec<(String, PathBuf)> = bass_samples
+                .into_iter()
+                .map(|rel| (format!("{bass_base}/{}", url_encode_path(&rel)), bass_dir.join(&rel)))
+                .collect();
+            download_raw_manifest(&client, &bass_dir, bass_pairs, &cancel, &|pct, dl, tot, msg| {
+                notify("downloading", 66 + (pct / 3), dl, tot, msg.to_string(), Some(msg.to_string()));
+            })
+            .await?;
+            Ok(vec![("bass/FingerBassYR 20190930.sfz".into(), 0)])
+        }
         ("vpo3-orchestra", SfzPackQuality::Lean) => {
-            let sfz_rels = [
+            let v1_sfzs = [
                 "Strings/all-strings-SEC-sustain.sfz",
                 "Strings/all-strings-SEC-staccato.sfz",
                 "Brass/all-brass-SEC-sustain.sfz",
                 "Percussion/timpani-hit.sfz",
             ];
+            let v2_sfzs = [
+                "Vocals/choir-MIXED-normal-mod-wheel.sfz",
+                "Keys/celesta.sfz",
+                "Percussion/bassdrum-snare-cymbals.sfz",
+            ];
+            let active_sfzs: Vec<&str> = if is_delta_update {
+                v2_sfzs.to_vec()
+            } else {
+                v1_sfzs.iter().chain(v2_sfzs.iter()).copied().collect()
+            };
             let base = "https://raw.githubusercontent.com/studiorack/virtual-playing-orchestra/master";
-            for rel in sfz_rels {
+            for rel in &active_sfzs {
                 let dst = stage_dir.join(rel);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1550,7 +1927,7 @@ pub async fn install_sfz_pack_to_dir(
                 std::fs::write(&dst, &bytes).map_err(|e| e.to_string())?;
             }
             let mut sample_rels: HashSet<String> = HashSet::new();
-            for rel in sfz_rels {
+            for rel in &active_sfzs {
                 let parsed = parse_sfz_file(&stage_dir.join(rel), &stage_dir)?;
                 for r in parsed.regions {
                     if let Some(norm) = normalize_lexical_rel(&stage_dir, &r.sample) {
@@ -1567,40 +1944,57 @@ pub async fn install_sfz_pack_to_dir(
             })
             .await?;
 
-            let sus = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-sustain.sfz", 0, 0.0)], 0.04, 0.65)?;
-            let spic = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-staccato.sfz", 0, 0.0)], 0.001, 0.35)?;
-            let brass = build_vsco2_wrapper_sfz(&stage_dir, &[("Brass/all-brass-SEC-sustain.sfz", 0, 0.0)], 0.015, 0.35)?;
-            let timp = build_vsco2_wrapper_sfz(&stage_dir, &[("Percussion/timpani-hit.sfz", 0, 0.0)], 0.002, 0.85)?;
-            std::fs::write(stage_dir.join("harp_vpo3_strings_sustain.sfz"), sus).map_err(|e| e.to_string())?;
-            std::fs::write(stage_dir.join("harp_vpo3_strings_spiccato.sfz"), spic).map_err(|e| e.to_string())?;
-            std::fs::write(stage_dir.join("harp_vpo3_brass_section.sfz"), brass).map_err(|e| e.to_string())?;
-            std::fs::write(stage_dir.join("harp_vpo3_timpani.sfz"), timp).map_err(|e| e.to_string())?;
-            Ok(vec![("harp_vpo3_strings_sustain.sfz".into(), 0)])
+            if !is_delta_update {
+                let sus = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-sustain.sfz", 0, 0.0)], 0.04, 0.65)?;
+                let spic = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-staccato.sfz", 0, 0.0)], 0.001, 0.35)?;
+                let brass = build_vsco2_wrapper_sfz(&stage_dir, &[("Brass/all-brass-SEC-sustain.sfz", 0, 0.0)], 0.015, 0.35)?;
+                let timp = build_vsco2_wrapper_sfz(&stage_dir, &[("Percussion/timpani-hit.sfz", 0, 0.0)], 0.002, 0.85)?;
+                std::fs::write(stage_dir.join("harp_vpo3_strings_sustain.sfz"), sus).map_err(|e| e.to_string())?;
+                std::fs::write(stage_dir.join("harp_vpo3_strings_spiccato.sfz"), spic).map_err(|e| e.to_string())?;
+                std::fs::write(stage_dir.join("harp_vpo3_brass_section.sfz"), brass).map_err(|e| e.to_string())?;
+                std::fs::write(stage_dir.join("harp_vpo3_timpani.sfz"), timp).map_err(|e| e.to_string())?;
+            }
+            let choir = build_vsco2_wrapper_sfz(&stage_dir, &[("Vocals/choir-MIXED-normal-mod-wheel.sfz", 0, 0.0)], 0.045, 0.45)?;
+            let celesta = build_vsco2_wrapper_sfz(&stage_dir, &[("Keys/celesta.sfz", 0, 0.0)], 0.002, 0.55)?;
+            let operc = build_vsco2_wrapper_sfz(&stage_dir, &[("Percussion/bassdrum-snare-cymbals.sfz", 0, 0.0)], 0.002, 0.75)?;
+            std::fs::write(stage_dir.join("harp_vpo3_choir_mixed.sfz"), choir).map_err(|e| e.to_string())?;
+            std::fs::write(stage_dir.join("harp_vpo3_celesta.sfz"), celesta).map_err(|e| e.to_string())?;
+            std::fs::write(stage_dir.join("harp_vpo3_orchestral_perc.sfz"), operc).map_err(|e| e.to_string())?;
+            Ok(vec![("harp_vpo3_choir_mixed.sfz".into(), 0)])
         }
         ("vpo3-orchestra", SfzPackQuality::Full) => {
-            let zip_dst = stage_dir.join("vpo3_full.zip");
-            let url = "https://github.com/studiorack/virtual-playing-orchestra/archive/refs/heads/master.zip";
-            download_file_streaming(&client, url, &zip_dst, &cancel, &|dl, tot, _| {
-                notify("downloading", 45, dl, tot, format!("Downloading VPO 3 Full ({:.1} MB)...", dl as f64 / 1_048_576.0), None);
-            })
-            .await?;
-            notify("extracting", 80, 0, None, "Extracting VPO 3 Full...".into(), Some("Extracting VPO 3 Full...".into()));
-            extract_zip_file_to_dir(&zip_dst, &stage_dir)?;
-            let _ = std::fs::remove_file(&zip_dst);
-            let inner = stage_dir.join("virtual-playing-orchestra-master");
-            if inner.is_dir() {
-                copy_dir_recursive(&inner, &stage_dir)?;
-                let _ = std::fs::remove_dir_all(&inner);
+            if !is_delta_update {
+                let zip_dst = stage_dir.join("vpo3_full.zip");
+                let url = "https://github.com/studiorack/virtual-playing-orchestra/archive/refs/heads/master.zip";
+                download_file_streaming(&client, url, &zip_dst, &cancel, &|dl, tot, _| {
+                    notify("downloading", 45, dl, tot, format!("Downloading VPO 3 Full ({:.1} MB)...", dl as f64 / 1_048_576.0), None);
+                })
+                .await?;
+                notify("extracting", 80, 0, None, "Extracting VPO 3 Full...".into(), Some("Extracting VPO 3 Full...".into()));
+                extract_zip_file_to_dir(&zip_dst, &stage_dir)?;
+                let _ = std::fs::remove_file(&zip_dst);
+                let inner = stage_dir.join("virtual-playing-orchestra-master");
+                if inner.is_dir() {
+                    copy_dir_recursive(&inner, &stage_dir)?;
+                    let _ = std::fs::remove_dir_all(&inner);
+                }
+                let sus = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-sustain.sfz", 0, 0.0)], 0.04, 0.65)?;
+                let spic = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-staccato.sfz", 0, 0.0)], 0.001, 0.35)?;
+                let brass = build_vsco2_wrapper_sfz(&stage_dir, &[("Brass/all-brass-SEC-sustain.sfz", 0, 0.0)], 0.015, 0.35)?;
+                let timp = build_vsco2_wrapper_sfz(&stage_dir, &[("Percussion/timpani-hit.sfz", 0, 0.0)], 0.002, 0.85)?;
+                std::fs::write(stage_dir.join("harp_vpo3_strings_sustain.sfz"), sus).map_err(|e| e.to_string())?;
+                std::fs::write(stage_dir.join("harp_vpo3_strings_spiccato.sfz"), spic).map_err(|e| e.to_string())?;
+                std::fs::write(stage_dir.join("harp_vpo3_brass_section.sfz"), brass).map_err(|e| e.to_string())?;
+                std::fs::write(stage_dir.join("harp_vpo3_timpani.sfz"), timp).map_err(|e| e.to_string())?;
             }
-            let sus = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-sustain.sfz", 0, 0.0)], 0.04, 0.65)?;
-            let spic = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-staccato.sfz", 0, 0.0)], 0.001, 0.35)?;
-            let brass = build_vsco2_wrapper_sfz(&stage_dir, &[("Brass/all-brass-SEC-sustain.sfz", 0, 0.0)], 0.015, 0.35)?;
-            let timp = build_vsco2_wrapper_sfz(&stage_dir, &[("Percussion/timpani-hit.sfz", 0, 0.0)], 0.002, 0.85)?;
-            std::fs::write(stage_dir.join("harp_vpo3_strings_sustain.sfz"), sus).map_err(|e| e.to_string())?;
-            std::fs::write(stage_dir.join("harp_vpo3_strings_spiccato.sfz"), spic).map_err(|e| e.to_string())?;
-            std::fs::write(stage_dir.join("harp_vpo3_brass_section.sfz"), brass).map_err(|e| e.to_string())?;
-            std::fs::write(stage_dir.join("harp_vpo3_timpani.sfz"), timp).map_err(|e| e.to_string())?;
-            Ok(vec![("harp_vpo3_strings_sustain.sfz".into(), 0)])
+            let base_dir = if is_delta_update { &final_dir } else { &stage_dir };
+            let choir = build_vsco2_wrapper_sfz(base_dir, &[("Vocals/choir-MIXED-normal-mod-wheel.sfz", 0, 0.0)], 0.045, 0.45)?;
+            let celesta = build_vsco2_wrapper_sfz(base_dir, &[("Keys/celesta.sfz", 0, 0.0)], 0.002, 0.55)?;
+            let operc = build_vsco2_wrapper_sfz(base_dir, &[("Percussion/bassdrum-snare-cymbals.sfz", 0, 0.0)], 0.002, 0.75)?;
+            std::fs::write(stage_dir.join("harp_vpo3_choir_mixed.sfz"), choir).map_err(|e| e.to_string())?;
+            std::fs::write(stage_dir.join("harp_vpo3_celesta.sfz"), celesta).map_err(|e| e.to_string())?;
+            std::fs::write(stage_dir.join("harp_vpo3_orchestral_perc.sfz"), operc).map_err(|e| e.to_string())?;
+            Ok(vec![("harp_vpo3_choir_mixed.sfz".into(), 0)])
         }
         ("meta-guitars-piano", q) => {
             if !is_delta_update {
@@ -1792,7 +2186,11 @@ pub async fn install_sfz_pack_to_dir(
                 notify("downloading", pct, dl, tot, msg.to_string(), Some(msg.to_string()));
             })
             .await?;
-            Ok(vec![("harp_hard_trap.sfz".into(), 0)])
+            download_rock_kit_delta(&client, &stage_dir, &cancel, &|pct, dl, tot, msg| {
+                notify("downloading", pct, dl, tot, msg.to_string(), Some(msg.to_string()));
+            })
+            .await?;
+            Ok(vec![("harp_hard_trap.sfz".into(), 0), ("harp_rock_kit.sfz".into(), 0)])
         }
         _ => Err(format!("Unsupported pack '{pack_id}'")),
     };
@@ -2022,7 +2420,7 @@ mod tests {
 
     #[test]
     fn curated_packs_has_five_cards_hard_trap_sfz_and_vpo3_timpani_is_melodic() {
-        assert_eq!(CURATED_PACKS.len(), 5);
+        assert_eq!(CURATED_PACKS.len(), 6);
         assert!(CURATED_PACKS.iter().any(|p| p.id == "vpo3-orchestra"));
 
         let mut files = HashMap::new();
@@ -2080,6 +2478,112 @@ mod tests {
         assert!(final_dir.join("harp_hard_trap.sfz").is_file());
         let m2 = verify_pack_manifest(&final_dir).unwrap().unwrap();
         assert_eq!(m2.schema_version, 2);
+        let _ = std::fs::remove_dir_all(&storage);
+    }
+
+    #[test]
+    fn curated_packs_has_six_cards_and_lean_distorted_and_rock_kit_sfz_parse_cleanly() {
+        assert_eq!(CURATED_PACKS.len(), 6);
+        let rock = CURATED_PACKS.iter().find(|p| p.id == "rock-band").expect("rock-band card");
+        assert_eq!(rock.current_schema_version, 1);
+        let vpo3 = CURATED_PACKS.iter().find(|p| p.id == "vpo3-orchestra").expect("vpo3 card");
+        assert_eq!(vpo3.current_schema_version, 2);
+        assert!(vpo3.license.contains("CC-BY"));
+        let drums = CURATED_PACKS.iter().find(|p| p.id == "studio-drums").expect("studio-drums card");
+        assert_eq!(drums.current_schema_version, 3);
+
+        let sample_sfz = "\
+<global>\nloop_mode=no_loop\n\
+<group>\nampeg_release=0.20\n\
+<region>\nlovel=1\nhivel=63\nlorand=0.0\nhirand=0.25\npitch_keycenter=40\nsample=E2_v1_01.flac\n\
+<region>\nlovel=1\nhivel=63\nlorand=0.25\nhirand=0.50\npitch_keycenter=40\nsample=E2_v1_02.flac\n\
+<region>\nlovel=64\nhivel=127\nlorand=0.0\nhirand=0.25\npitch_keycenter=40\nsample=E2_v2_01.flac\n";
+
+        let lean_sfz = build_lean_distorted_guitar_sfz(sample_sfz);
+        assert!(lean_sfz.contains("E2_v1_01.flac"));
+        assert!(lean_sfz.contains("E2_v2_01.flac"));
+        assert!(!lean_sfz.contains("E2_v1_02.flac"), "RR2 must be stripped in Lean");
+        assert!(!lean_sfz.contains("lorand") && !lean_sfz.contains("hirand"), "lorand/hirand must be stripped so every strike fires");
+        assert!(lean_sfz.contains("ampeg_release=0.45"));
+
+        let tmp = tempfile_dir("lean_dist_parse");
+        let dist_path = tmp.join("harp_distorted_guitar.sfz");
+        std::fs::write(&dist_path, &lean_sfz).unwrap();
+        let parsed_dist = parse_sfz_file(&dist_path, &tmp).unwrap();
+        assert_eq!(parsed_dist.regions.len(), 2);
+
+        let rock_kit = build_lean_rock_kit_sfz();
+        let rk_path = tmp.join("harp_rock_kit.sfz");
+        std::fs::write(&rk_path, &rock_kit).unwrap();
+        let parsed_rk = parse_sfz_file(&rk_path, &tmp).unwrap();
+        assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 36 && r.hikey >= 36), "Kick 36");
+        assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 38 && r.hikey >= 38), "Snare 38");
+        assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 42 && r.hikey >= 42), "Closed Hat 42");
+        assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 46 && r.hikey >= 46 && r.off_by == Some(1)), "Open Hat 46 choke");
+        assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 49 && r.hikey >= 49), "Crash 49");
+        assert!(parsed_rk.regions.iter().any(|r| r.lokey <= 51 && r.hikey >= 51), "Ride 51");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verify_pack_manifest_rejects_path_traversal_and_absolute_paths() {
+        for bad_rel in ["../outside.flac", "/etc/passwd", "C:\\Windows\\win.ini"] {
+            let dir = tempfile_dir("manifest_traversal");
+            let manifest = InstalledManifest {
+                pack_id: "rock-band".into(),
+                quality: SfzPackQuality::Lean,
+                schema_version: 1,
+                files: vec![(bad_rel.into(), 0)],
+            };
+            std::fs::write(
+                dir.join("pack_manifest.json"),
+                serde_json::to_string(&manifest).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                verify_pack_manifest(&dir).is_err(),
+                "manifest must reject unsafe path '{bad_rel}'"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn vpo3_v1_and_studio_drums_v2_report_update_available_and_can_delta_update() {
+        let storage = tempfile_dir("delta_status_v140");
+        let vpo_dir = storage.join("vpo3-orchestra");
+        std::fs::create_dir_all(&vpo_dir).unwrap();
+        std::fs::write(vpo_dir.join("harp_vpo3_strings_sustain.sfz"), "<region> key=60 sample=a.wav\n").unwrap();
+        write_test_wav(&vpo_dir.join("a.wav"), 44_100, 1, 64);
+        let m_vpo = InstalledManifest {
+            pack_id: "vpo3-orchestra".into(),
+            quality: SfzPackQuality::Lean,
+            schema_version: 1,
+            files: vec![("harp_vpo3_strings_sustain.sfz".into(), 0), ("a.wav".into(), 0)],
+        };
+        std::fs::write(vpo_dir.join("pack_manifest.json"), serde_json::to_string(&m_vpo).unwrap()).unwrap();
+
+        let drums_dir = storage.join("studio-drums");
+        std::fs::create_dir_all(&drums_dir).unwrap();
+        std::fs::write(drums_dir.join("harp_hard_trap.sfz"), "<region> key=36 sample=k.wav\n").unwrap();
+        write_test_wav(&drums_dir.join("k.wav"), 44_100, 1, 64);
+        let m_drums = InstalledManifest {
+            pack_id: "studio-drums".into(),
+            quality: SfzPackQuality::Lean,
+            schema_version: 2,
+            files: vec![("harp_hard_trap.sfz".into(), 0), ("k.wav".into(), 0)],
+        };
+        std::fs::write(drums_dir.join("pack_manifest.json"), serde_json::to_string(&m_drums).unwrap()).unwrap();
+
+        let packs = list_sfz_packs_in_dir(&storage);
+        let vpo_info = packs.iter().find(|p| p.id == "vpo3-orchestra").unwrap();
+        assert_eq!(vpo_info.status, SfzPackStatus::UpdateAvailable);
+        assert!(can_apply_delta_update(&vpo_dir, SfzPackQuality::Lean, 2).is_some());
+
+        let drums_info = packs.iter().find(|p| p.id == "studio-drums").unwrap();
+        assert_eq!(drums_info.status, SfzPackStatus::UpdateAvailable);
+        assert!(can_apply_delta_update(&drums_dir, SfzPackQuality::Lean, 3).is_some());
+
         let _ = std::fs::remove_dir_all(&storage);
     }
 }

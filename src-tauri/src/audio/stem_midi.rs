@@ -328,9 +328,13 @@ pub fn transcribe_drum_stem_hybrid(
         sub_rms.push((ssub * inv).sqrt());
     }
 
+    let kick_p95 = percentile(&kick_rms, 0.95).max(1e-5);
+    let snare_snap_p95 = percentile(&snare_snap_rms, 0.95).max(1e-5);
+
     let kick_hits = pick_band_onsets(&kick_rms, hop_secs, 0.195, 0.38, 3.00, 0.28);
     let raw_snare_hits = pick_band_onsets(&snare_comb_rms, hop_secs, 0.260, 0.40, 3.30, 0.30);
-    // Reject kick-coupled false snare hits within ±20 ms unless high-band snap exceeds kick * 0.65
+    // Reject kick-coupled false snare hits within ±20 ms using normalized band ratios so real
+    // simultaneous kick + snare/clap backbeats are preserved.
     let kick_reject_frames = ((0.020 / hop_secs).round() as usize).max(1);
     let snare_hits: Vec<(usize, f32)> = raw_snare_hits
         .into_iter()
@@ -339,7 +343,13 @@ pub fn transcribe_drum_stem_hybrid(
                 .iter()
                 .find(|&&(kf, _)| kf.abs_diff(frame) <= kick_reject_frames);
             if let Some(&(kf, _)) = near_kick {
-                snare_snap_rms[frame] > kick_rms[kf] * 0.65
+                let peak_end = (frame + 3).min(num_frames);
+                let snap_peak = snare_snap_rms[frame..peak_end]
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max);
+                snap_peak > kick_rms[kf] * 0.12
+                    && (snap_peak / snare_snap_p95) > (kick_rms[kf] / kick_p95) * 0.45
             } else {
                 true
             }
@@ -347,7 +357,6 @@ pub fn transcribe_drum_stem_hybrid(
         .collect();
     let hat_hits = pick_hat_onsets_adaptive(&hat_rms, hop_secs, 0.095, 0.24, 2.50, 0.20);
 
-    let kick_p95 = percentile(&kick_rms, 0.95).max(1e-5);
     let snare_p95 = percentile(&snare_comb_rms, 0.95).max(1e-5);
     let hat_p95 = percentile(&hat_rms, 0.95).max(1e-5);
     let sub_p95 = percentile(&sub_rms, 0.95);
@@ -1014,5 +1023,36 @@ mod tests {
         let res = transcribe_drum_stem_hybrid(&samples, sr, 120.0, 0.0);
         assert!(res.kick_count >= 4, "expected >=4 kicks, got {}", res.kick_count);
         assert_eq!(res.snare_clap_count, 0, "pure kicks must not spawn false snare hits, got {}", res.snare_clap_count);
+    }
+
+    #[test]
+    fn simultaneous_kick_and_clap_on_same_beat_keeps_both_hits() {
+        let sr = 48_000u32;
+        let mut samples = vec![0.0f32; sr as usize * 3];
+        let mut rng: u32 = 0xDEAD_BEEF;
+        // 4 hits at 0.5s, 1.0s, 1.5s, 2.0s: EVERY hit has BOTH a strong kick AND a crisp 4.2kHz clap
+        for beat in 0..4 {
+            let start = ((beat as f32 + 1.0) * 0.5 * sr as f32) as usize;
+            let len = (sr as f32 * 0.14) as usize;
+            let mut phase = 0.0f32;
+            for j in 0..len {
+                if start + j >= samples.len() {
+                    break;
+                }
+                let t = j as f32 / sr as f32;
+                let freq = 50.0 + 110.0 * (-t / 0.020).exp();
+                phase += TAU * freq / sr as f32;
+                let k_env = (t / 0.001).min(1.0) * (-t / 0.065).exp();
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let noise = ((rng as i32) as f32) / (i32::MAX as f32);
+                let c_env = (-t / 0.035).exp();
+                samples[start + j] += phase.sin() * k_env * 0.70 + noise * c_env * 0.25;
+            }
+        }
+        let res = transcribe_drum_stem_hybrid(&samples, sr, 120.0, 0.0);
+        assert!(res.kick_count >= 4, "expected >=4 kicks, got {}", res.kick_count);
+        assert!(res.snare_clap_count >= 3, "simultaneous kick+clap must NOT be suppressed, got {}", res.snare_clap_count);
     }
 }

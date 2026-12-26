@@ -1405,6 +1405,78 @@ async fn download_spanish_nylon_delta(
     Ok(())
 }
 
+fn finalize_staged_pack_dir(
+    stage_dir: &Path,
+    final_dir: &Path,
+    pack_id: &str,
+    quality: SfzPackQuality,
+    target_schema: u32,
+    is_delta_update: bool,
+) -> Result<(), String> {
+    if is_delta_update {
+        // Copy sample/asset files first, then .sfz entrypoints, then atomically swap pack_manifest.json
+        let mut deferred_sfz = Vec::new();
+        let mut stack = vec![(stage_dir.to_path_buf(), final_dir.to_path_buf())];
+        while let Some((src_d, dst_d)) = stack.pop() {
+            std::fs::create_dir_all(&dst_d).map_err(|e| e.to_string())?;
+            for entry in std::fs::read_dir(&src_d).map_err(|e| e.to_string())?.flatten() {
+                let sp = entry.path();
+                let dp = dst_d.join(entry.file_name());
+                if sp.is_dir() {
+                    stack.push((sp, dp));
+                } else if sp
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("sfz"))
+                    .unwrap_or(false)
+                {
+                    deferred_sfz.push((sp, dp));
+                } else {
+                    std::fs::copy(&sp, &dp).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        for (sp, dp) in deferred_sfz {
+            std::fs::copy(&sp, &dp).map_err(|e| e.to_string())?;
+        }
+        let _ = std::fs::remove_dir_all(stage_dir);
+
+        let mut manifest_files = Vec::new();
+        collect_dir_manifest_files(final_dir, final_dir, &mut manifest_files);
+        manifest_files.sort_by(|a, b| a.0.cmp(&b.0));
+        let manifest = InstalledManifest {
+            pack_id: pack_id.to_string(),
+            quality,
+            schema_version: target_schema,
+            files: manifest_files,
+        };
+        let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+        let tmp_manifest = final_dir.join("pack_manifest.json.tmp");
+        std::fs::write(&tmp_manifest, manifest_json).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp_manifest, final_dir.join("pack_manifest.json"))
+            .map_err(|e| e.to_string())?;
+    } else {
+        let mut manifest_files = Vec::new();
+        collect_dir_manifest_files(stage_dir, stage_dir, &mut manifest_files);
+        manifest_files.sort_by(|a, b| a.0.cmp(&b.0));
+        let manifest = InstalledManifest {
+            pack_id: pack_id.to_string(),
+            quality,
+            schema_version: target_schema,
+            files: manifest_files,
+        };
+        let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+        std::fs::write(stage_dir.join("pack_manifest.json"), manifest_json)
+            .map_err(|e| e.to_string())?;
+
+        if final_dir.exists() {
+            std::fs::remove_dir_all(final_dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(stage_dir, final_dir).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub async fn install_sfz_pack_to_dir(
     storage: &Path,
     pack_id: &str,
@@ -1734,29 +1806,14 @@ pub async fn install_sfz_pack_to_dir(
         }
     };
 
-    if is_delta_update {
-        copy_dir_recursive(&stage_dir, &final_dir)?;
-        let _ = std::fs::remove_dir_all(&stage_dir);
-    } else {
-        if final_dir.exists() {
-            std::fs::remove_dir_all(&final_dir).map_err(|e| e.to_string())?;
-        }
-        std::fs::rename(&stage_dir, &final_dir).map_err(|e| e.to_string())?;
-    }
-
-    let mut manifest_files = Vec::new();
-    collect_dir_manifest_files(&final_dir, &final_dir, &mut manifest_files);
-    manifest_files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let manifest = InstalledManifest {
-        pack_id: pack_id.to_string(),
+    finalize_staged_pack_dir(
+        &stage_dir,
+        &final_dir,
+        pack_id,
         quality,
-        schema_version: target_schema,
-        files: manifest_files,
-    };
-    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(final_dir.join("pack_manifest.json"), manifest_json)
-        .map_err(|e| e.to_string())?;
+        target_schema,
+        is_delta_update,
+    )?;
 
     notify(
         "done",
@@ -1995,5 +2052,34 @@ mod tests {
         let sample = canon.join("Strings").join("..").join("libs").join("SSO").join("a.flac");
         assert_eq!(normalize_lexical_rel(&base, &sample).as_deref(), Some("libs/SSO/a.flac"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn full_install_writes_manifest_before_swap_and_delta_preserves_existing_files() {
+        let storage = tempfile_dir("sfz_atomic_finalize");
+        let stage = storage.join(".staging_studio-drums");
+        let final_dir = storage.join("studio-drums");
+        std::fs::create_dir_all(stage.join("samples/trap-808")).unwrap();
+        write_test_wav(&stage.join("samples/trap-808/kick.wav"), 44_100, 1, 256);
+        std::fs::write(stage.join("harp_trap_808.sfz"), "<region> key=36 sample=samples/trap-808/kick.wav\n").unwrap();
+
+        finalize_staged_pack_dir(&stage, &final_dir, "studio-drums", SfzPackQuality::Lean, 1, false).unwrap();
+        assert!(!stage.exists());
+        assert!(final_dir.join("pack_manifest.json").is_file());
+        let m1 = verify_pack_manifest(&final_dir).unwrap().unwrap();
+        assert_eq!(m1.schema_version, 1);
+
+        // Delta update preserves v1 files and writes v2 manifest
+        let delta_stage = storage.join(".staging_studio-drums");
+        std::fs::create_dir_all(delta_stage.join("samples/hard-trap")).unwrap();
+        write_test_wav(&delta_stage.join("samples/hard-trap/kick.wav"), 44_100, 1, 256);
+        std::fs::write(delta_stage.join("harp_hard_trap.sfz"), "<region> key=36 sample=samples/hard-trap/kick.wav\n").unwrap();
+
+        finalize_staged_pack_dir(&delta_stage, &final_dir, "studio-drums", SfzPackQuality::Lean, 2, true).unwrap();
+        assert!(final_dir.join("samples/trap-808/kick.wav").is_file());
+        assert!(final_dir.join("harp_hard_trap.sfz").is_file());
+        let m2 = verify_pack_manifest(&final_dir).unwrap().unwrap();
+        assert_eq!(m2.schema_version, 2);
+        let _ = std::fs::remove_dir_all(&storage);
     }
 }

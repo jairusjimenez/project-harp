@@ -1507,7 +1507,10 @@ pub fn enhance_ai_midi_tracks_with_stems(
 
     // 1b. Per-stem bleed gating (unmerged, so each track uses its own exact `source_stem`)
     for tr in &mut softened_tracks {
-        if let Some(stem_profile) = stem_map.stem_profile(tr.source_stem.as_deref()) {
+        if let Some(stem_profile) = stem_map
+            .stem_profile(tr.source_stem.as_deref())
+            .filter(|p| p.p95_rms > 0.0)
+        {
             use crate::audio::dynamics::DynamicsBand;
             if mix_p95 > 1e-5 {
                 if stem_profile.p95_rms < mix_p95 * 0.10 {
@@ -1530,8 +1533,12 @@ pub fn enhance_ai_midi_tracks_with_stems(
                         let mix_local = envelope.raw_rms(DynamicsBand::Full, w0, w1);
 
                         if preset_str == "brass" {
-                            return stem_local >= stem_profile.p95_rms * 0.45
-                                && mix_local >= mix_p95 * 0.60;
+                            let mix_gate = if stem_profile.p95_rms < mix_p95 * 0.55 {
+                                mix_local >= mix_p95 * 0.50
+                            } else {
+                                true
+                            };
+                            return stem_local >= stem_profile.p95_rms * 0.45 && mix_gate;
                         }
                         if preset_str == "bass" {
                             let bass_low = stem_profile
@@ -2144,7 +2151,10 @@ pub fn compute_reference_auto_mix(
     }
 
     let mix_active = stem_map.mix.active_rms();
-    if let Some(stem) = stem_map.stem_profile(track.source_stem.as_deref()) {
+    if let Some(stem) = stem_map
+        .stem_profile(track.source_stem.as_deref())
+        .filter(|p| p.p95_rms > 0.0)
+    {
         if mix_active > 1e-5 && stem.active_rms > 1e-5 {
             let ratio = (stem.active_rms / mix_active).clamp(0.15, 1.4);
             if is_808_sub {
@@ -2643,8 +2653,43 @@ pub fn fuse_guitar_transcriptions(
     let target_idx = out
         .iter()
         .position(|t| !t.is_drum && t.preset == "guitar")
-        .unwrap_or(0);
-    let mut fused_notes = bp_notes;
+        .or_else(|| out.iter().position(|t| !t.is_drum));
+
+    let Some(target_idx) = target_idx else {
+        let mut tr = ParsedMidiTrack {
+            name: "Nylon Guitar".to_string(),
+            preset: "guitar".to_string(),
+            is_drum: false,
+            bank: 0,
+            program: 24,
+            suggested_fx_preset: Some("nylon-oud-pluck".to_string()),
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            source_stem: Some("guitar".to_string()),
+            notes: bp_notes,
+            control_events: bp_bends,
+            default_volume: 82,
+            default_pan: 18,
+        };
+        tr.notes.sort_by(|a, b| {
+            a.start_beat
+                .total_cmp(&b.start_beat)
+                .then_with(|| a.pitch.cmp(&b.pitch))
+        });
+        sort_control_events(&mut tr.control_events);
+        out.push(tr);
+        return out;
+    };
+
+    if out[target_idx].preset != "guitar" {
+        out[target_idx].preset = "guitar".to_string();
+        out[target_idx].program = 24;
+        out[target_idx].name = "Nylon Guitar".to_string();
+        out[target_idx].suggested_fx_preset = Some("nylon-oud-pluck".to_string());
+    }
+
+    let mut fused_notes = bp_notes.clone();
     for ym_n in out[target_idx].notes.drain(..) {
         let covered = fused_notes.iter().any(|bp_n| {
             bp_n.pitch == ym_n.pitch && (bp_n.start_beat - ym_n.start_beat).abs() <= win_beats
@@ -2666,6 +2711,17 @@ pub fn fuse_guitar_transcriptions(
     if out[target_idx].source_stem.is_none() {
         out[target_idx].source_stem = Some("guitar".to_string());
     }
+    for (idx, sec) in out.iter_mut().enumerate() {
+        if idx == target_idx || sec.is_drum {
+            continue;
+        }
+        sec.notes.retain(|n| {
+            !bp_notes.iter().any(|bp_n| {
+                bp_n.pitch == n.pitch && (bp_n.start_beat - n.start_beat).abs() <= win_beats
+            })
+        });
+    }
+    out.retain(|t| !t.notes.is_empty());
     out
 }
 
@@ -4344,5 +4400,79 @@ mod tests {
         let fallback = fuse_guitar_transcriptions(vec![ym_track], &[], 120.0);
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].notes.len(), 2);
+    }
+
+    #[test]
+    fn all_zero_silent_stem_wav_falls_back_to_mix_without_pruning_or_skewing_eq() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        use crate::audio::fx::FxEffectType;
+        let sr = 48_000u32;
+        let n = sr as usize * 2;
+        let mix_samples: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (std::f32::consts::TAU * 220.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let silent = vec![0.0f32; n];
+        let mut map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&mix_samples, sr));
+        map.stems.insert("bass".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&silent, sr)));
+
+        let bass = make_test_track("Finger Bass", "bass", false, 0, 33, Some("bass"), Some("sub-bass-glue"));
+        let out = enhance_ai_midi_tracks_with_stems(vec![bass], &map, 120.0, 0.0, None);
+        assert_eq!(out.len(), 1, "all-zero silent stem must fall back to mix and NOT drop track");
+        let eq = out[0].suggested_fx_params.as_ref().unwrap().slots.as_ref().unwrap().iter().find(|s| s.effect == FxEffectType::Eq3).unwrap();
+        assert_eq!(eq.param1, 50, "silent stem must not skew Eq3 low band with fake [0.33,0.34,0.33]");
+    }
+
+    #[test]
+    fn quiet_solo_brass_phrase_is_not_pruned_by_bleed_gate() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let n = sr as usize * 4;
+        // 0..2s soft horn phrase (0.06), 2..4s loud horn climax (0.35); brass stem carries the mix
+        let horn: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let amp = if t < 2.0 { 0.06 } else { 0.35 };
+                amp * (std::f32::consts::TAU * 260.0 * t).sin()
+            })
+            .collect();
+        let mut map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&horn, sr));
+        map.stems.insert("other".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&horn, sr)));
+
+        let mut brass = make_test_track("Brass Section", "brass", false, 0, 61, Some("other"), Some("epic-brass"));
+        brass.notes = vec![
+            TranscribedNote { pitch: 55, start_beat: 1.0, duration_beats: 1.0, velocity: 90, label: "G3".into() },
+            TranscribedNote { pitch: 60, start_beat: 5.0, duration_beats: 1.0, velocity: 100, label: "C4".into() },
+        ];
+        //Wait: 0.06 is < 0.45 * 0.35, so test a medium-soft 0.17 solo phrase (48% of p95, < 60% of mix_p95!)
+        let horn2: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let amp = if t < 2.0 { 0.17 } else { 0.35 };
+                amp * (std::f32::consts::TAU * 260.0 * t).sin()
+            })
+            .collect();
+        let mut map2 = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&horn2, sr));
+        map2.stems.insert("other".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&horn2, sr)));
+        let out = enhance_ai_midi_tracks_with_stems(vec![brass], &map2, 120.0, 0.0, None);
+        assert_eq!(out[0].notes.len(), 2, "solo brass phrase at 48% of p95 must survive");
+    }
+
+    #[test]
+    fn fuse_guitar_transcriptions_deduplicates_secondary_tracks_and_avoids_drums() {
+        let drum_tr = make_test_track("Drums", "drums", true, 128, 0, Some("guitar"), None);
+        let mut sec_str = make_test_track("Strings", "strings", false, 0, 48, Some("guitar"), None);
+        sec_str.notes = vec![
+            TranscribedNote { pitch: 64, start_beat: 0.01, duration_beats: 0.3, velocity: 80, label: "E4".into() },
+            TranscribedNote { pitch: 72, start_beat: 4.00, duration_beats: 1.0, velocity: 80, label: "C5".into() },
+        ];
+        let gtr_tr = make_test_track("Nylon Guitar", "guitar", false, 0, 24, Some("guitar"), Some("nylon-oud-pluck"));
+        let bp_tr = make_test_track("Grand Piano", "piano", false, 0, 0, Some("guitar"), None);
+        let mut bp_tr = bp_tr;
+        bp_tr.notes = vec![TranscribedNote { pitch: 64, start_beat: 0.00, duration_beats: 0.25, velocity: 90, label: "E4".into() }];
+
+        let fused = fuse_guitar_transcriptions(vec![drum_tr, sec_str, gtr_tr], &[bp_tr], 120.0);
+        let strings_after = fused.iter().find(|t| t.preset == "strings").unwrap();
+        assert_eq!(strings_after.notes.len(), 1, "overlapping guitar note on secondary track must be deduplicated");
+        assert_eq!(strings_after.notes[0].pitch, 72);
     }
 }

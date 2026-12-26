@@ -2391,6 +2391,34 @@ async fn run_yourmt3_transcribe(
 }
 
 #[cfg(desktop)]
+async fn await_child_with_timeout(
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+    out_task: tokio::task::JoinHandle<()>,
+    err_task: tokio::task::JoinHandle<()>,
+) -> Result<std::process::ExitStatus, String> {
+    let wait_res = tokio::time::timeout(timeout, child.wait()).await;
+    match wait_res {
+        Ok(Ok(st)) => {
+            let _ = out_task.await;
+            let _ = err_task.await;
+            Ok(st)
+        }
+        Ok(Err(e)) => {
+            out_task.abort();
+            err_task.abort();
+            Err(format!("Basic Pitch process error: {e}"))
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            out_task.abort();
+            err_task.abort();
+            Err("Basic Pitch timed out".to_string())
+        }
+    }
+}
+
+#[cfg(desktop)]
 #[allow(clippy::too_many_arguments)]
 async fn invoke_basic_pitch_guitar(
     app: &AppHandle,
@@ -2489,24 +2517,17 @@ async fn invoke_basic_pitch_guitar(
         }
     });
 
-    let wait_res = tokio::time::timeout(BASIC_PITCH_TIMEOUT, child.wait()).await;
+    let wait_res = await_child_with_timeout(&mut child, BASIC_PITCH_TIMEOUT, out_task, err_task).await;
     if let Some(hb) = heartbeat_task {
         hb.abort();
     }
     let _ = manager.register_child(None);
-    let _ = out_task.await;
-    let _ = err_task.await;
 
     let status = match wait_res {
-        Ok(Ok(st)) => st,
-        Ok(Err(e)) => {
+        Ok(st) => st,
+        Err(err) => {
             let _ = std::fs::remove_dir_all(&bp_out_dir);
-            return Err(format!("Basic Pitch process error: {e}"));
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = std::fs::remove_dir_all(&bp_out_dir);
-            return Err("Basic Pitch timed out".to_string());
+            return Err(err);
         }
     };
 
@@ -4487,5 +4508,43 @@ mod tests {
         std::fs::write(tmp.join(BASIC_PITCH_READY_MARKER), b"ok\n").unwrap();
         assert!(has_basic_pitch_marker(&tmp));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn await_child_with_timeout_kills_hanging_child_without_reader_deadlock() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut cmd = if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.args(["/C", "ping -n 10 127.0.0.1 >nul"]);
+                c
+            } else {
+                let mut c = Command::new("sleep");
+                c.arg("10");
+                c
+            };
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().expect("spawn sleep");
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let out_task = tokio::spawn(async move {
+                if let Some(s) = stdout {
+                    let mut lines = BufReader::new(s).lines();
+                    while let Ok(Some(_)) = lines.next_line().await {}
+                }
+            });
+            let err_task = tokio::spawn(async move {
+                if let Some(s) = stderr {
+                    let mut lines = BufReader::new(s).lines();
+                    while let Ok(Some(_)) = lines.next_line().await {}
+                }
+            });
+            let t0 = std::time::Instant::now();
+            let res = await_child_with_timeout(&mut child, Duration::from_millis(80), out_task, err_task).await;
+            assert!(res.is_err(), "expected timeout error");
+            assert!(t0.elapsed() < Duration::from_secs(2), "timeout deadlocked: {:?}", t0.elapsed());
+        });
     }
 }

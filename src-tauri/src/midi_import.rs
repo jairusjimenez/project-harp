@@ -400,9 +400,13 @@ pub struct ParsedMidiTrack {
     /// Optional recommended FX preset ID from `fxCatalog.ts` for auto-polish.
     pub suggested_fx_preset: Option<String>,
     #[serde(default)]
+    pub suggested_fx_params: Option<crate::audio::fx::FxParams>,
+    #[serde(default)]
     pub sfz_instrument_id: Option<String>,
     #[serde(default)]
     pub default_sidechain_duck: u8,
+    #[serde(skip)]
+    pub source_stem: Option<String>,
     pub notes: Vec<TranscribedNote>,
     #[serde(default)]
     pub control_events: Vec<TranscribedControlEvent>,
@@ -939,8 +943,10 @@ pub fn parse_midi_bytes(
             bank,
             program,
             suggested_fx_preset: fx_preset.map(str::to_string),
+            suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            source_stem: None,
             notes: cleaned,
             control_events,
             default_volume: default_track_volume(),
@@ -1097,8 +1103,10 @@ fn maybe_split_smart_bass(tracks: &mut Vec<ParsedMidiTrack>, min_bass_notes: usi
         bank: 0,
         program: 33, // Finger Bass (clean, warm, universally playable in SF2 & fallback)
         suggested_fx_preset: Some("sub-bass-glue".to_string()),
+        suggested_fx_params: None,
         sfz_instrument_id: None,
         default_sidechain_duck: 0,
+        source_stem: None,
         notes: bass_notes,
         control_events: Vec::new(),
         default_volume: 80,
@@ -1368,9 +1376,23 @@ pub fn enhance_ai_midi_tracks_with_key(
     first_downbeat_sec: f64,
     detected_key: Option<&str>,
 ) -> Vec<ParsedMidiTrack> {
+    let stem_map = crate::audio::dynamics::StemDynamicsMap::from_mix_only(envelope.clone());
+    enhance_ai_midi_tracks_with_stems(tracks, &stem_map, bpm, first_downbeat_sec, detected_key)
+}
+
+pub fn enhance_ai_midi_tracks_with_stems(
+    tracks: Vec<ParsedMidiTrack>,
+    stem_map: &crate::audio::dynamics::StemDynamicsMap,
+    bpm: f32,
+    first_downbeat_sec: f64,
+    detected_key: Option<&str>,
+) -> Vec<ParsedMidiTrack> {
     if tracks.is_empty() {
         return tracks;
     }
+
+    let envelope = &stem_map.mix;
+    let mix_p95 = envelope.p95_full();
 
     let safe_bpm = bpm.clamp(40.0, 240.0) as f64;
     let beats_per_sec = safe_bpm / 60.0;
@@ -1486,6 +1508,9 @@ pub fn enhance_ai_midi_tracks_with_key(
         if let Some(existing) = merged_by_key.get_mut(&key) {
             existing.notes.extend(tr.notes);
             existing.control_events.extend(tr.control_events);
+            if existing.source_stem.is_none() {
+                existing.source_stem = tr.source_stem;
+            }
         } else {
             merged_by_key.insert(key, tr);
         }
@@ -1508,8 +1533,10 @@ pub fn enhance_ai_midi_tracks_with_key(
                         bank: 0,
                         program: 45,
                         suggested_fx_preset: Some("orchestral-staccato".to_string()),
+                        suggested_fx_params: None,
                         sfz_instrument_id: None,
                         default_sidechain_duck: 0,
+                        source_stem: base_str.source_stem.clone(),
                         notes: spiccato_notes,
                         control_events: Vec::new(),
                         default_volume: 88,
@@ -1547,9 +1574,213 @@ pub fn enhance_ai_midi_tracks_with_key(
     let drum_dedup_35ms_beats = 0.035 * beats_per_sec;
     let neighbor_window_beats = 1.5 * beats_per_sec;
 
-    let mut out: Vec<ParsedMidiTrack> = Vec::with_capacity(merged_by_key.len());
+    let mut stage_tracks: Vec<ParsedMidiTrack> = merged_by_key.into_values().collect();
 
-    for (_, mut tr) in merged_by_key {
+    // 2a. Per-stem bleed gating (before cross-stem arbitration & cleanup)
+    for tr in &mut stage_tracks {
+        if let Some(stem_profile) = stem_map.stem_profile(tr.source_stem.as_deref()) {
+            use crate::audio::dynamics::DynamicsBand;
+            if mix_p95 > 1e-5 {
+                if stem_profile.p95_rms < mix_p95 * 0.10 {
+                    tr.notes.retain(|n| {
+                        let t_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                        let mix_local = envelope.raw_rms(
+                            DynamicsBand::Full,
+                            (t_sec - 0.03).max(0.0),
+                            t_sec + 0.07,
+                        );
+                        mix_local < mix_p95 * 0.25
+                    });
+                } else if !tr.is_drum {
+                    let preset_str = tr.preset.clone();
+                    tr.notes.retain(|n| {
+                        let t_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                        let w0 = (t_sec - 0.03).max(0.0);
+                        let w1 = t_sec + 0.07;
+                        let stem_local = stem_profile.envelope.raw_rms(DynamicsBand::Full, w0, w1);
+                        let mix_local = envelope.raw_rms(DynamicsBand::Full, w0, w1);
+
+                        if preset_str == "brass" {
+                            return stem_local >= stem_profile.p95_rms * 0.45;
+                        }
+                        if preset_str == "bass" {
+                            let bass_low = stem_profile
+                                .envelope
+                                .raw_rms(DynamicsBand::Low, w0, t_sec + 0.08);
+                            if bass_low < stem_profile.p95_rms * 0.26 && mix_local < mix_p95 * 0.35 {
+                                return false;
+                            }
+                            return true;
+                        }
+                        if stem_local < stem_profile.p95_rms * 0.22
+                            && stem_local < mix_p95 * 0.14
+                            && mix_local >= mix_p95 * 0.30
+                        {
+                            return false;
+                        }
+                        true
+                    });
+                }
+            }
+        }
+    }
+    stage_tracks.retain(|t| !t.notes.is_empty());
+
+    // 2b. Cross-stem Guitar vs. Other arbitration & Intro Plucked Riff Rescue (un-humanized timestamps)
+    if let (Some(gtr_profile), Some(other_profile)) = (
+        stem_map.stem_profile(Some("guitar")),
+        stem_map.stem_profile(Some("other")),
+    ) {
+        use crate::audio::dynamics::DynamicsBand;
+        let gtr_idx = stage_tracks
+            .iter()
+            .position(|t| !t.is_drum && t.source_stem.as_deref() == Some("guitar"));
+        if let Some(g_idx) = gtr_idx {
+            let mut rescued_notes: Vec<TranscribedNote> = Vec::new();
+            let chord_win_beats = 0.03f64;
+
+            for idx in 0..stage_tracks.len() {
+                if idx == g_idx {
+                    continue;
+                }
+                let tr = &mut stage_tracks[idx];
+                if tr.is_drum || tr.source_stem.as_deref() != Some("other") {
+                    continue;
+                }
+                if !matches!(tr.preset.as_str(), "strings" | "guitar" | "synth" | "piano") {
+                    continue;
+                }
+                let mut sorted_notes = tr.notes.clone();
+                sorted_notes.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+                let n_len = sorted_notes.len();
+                let mut rescue_flags = vec![false; n_len];
+
+                for i in 0..n_len {
+                    let n = &sorted_notes[i];
+                    let t_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                    let w0 = (t_sec - 0.03).max(0.0);
+                    let w1 = t_sec + 0.07;
+                    let mix_local = envelope.raw_rms(DynamicsBand::Full, w0, w1);
+                    let gtr_local = gtr_profile.envelope.raw_rms(DynamicsBand::Full, w0, w1);
+                    if mix_p95 <= 1e-5
+                        || mix_local >= mix_p95 * 0.45
+                        || gtr_local >= gtr_profile.p95_rms * 0.15
+                    {
+                        continue;
+                    }
+                    let sim_voices = sorted_notes
+                        .iter()
+                        .filter(|o| (o.start_beat - n.start_beat).abs() <= chord_win_beats)
+                        .count();
+                    if sim_voices > 1 {
+                        continue;
+                    }
+                    let prev_ioi = if i > 0 {
+                        (n.start_beat - sorted_notes[i - 1].start_beat).abs()
+                    } else {
+                        1.0
+                    };
+                    let next_ioi = if i + 1 < n_len {
+                        (sorted_notes[i + 1].start_beat - n.start_beat).abs()
+                    } else {
+                        1.0
+                    };
+                    if prev_ioi.min(next_ioi) < 0.32 {
+                        rescue_flags[i] = true;
+                    }
+                }
+
+                let mut run_start = None;
+                for i in 0..=n_len {
+                    let flagged = i < n_len && rescue_flags[i];
+                    match (run_start, flagged) {
+                        (None, true) => run_start = Some(i),
+                        (Some(s), false) => {
+                            if i - s < 4 {
+                                for flag in &mut rescue_flags[s..i] {
+                                    *flag = false;
+                                }
+                            }
+                            run_start = None;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if rescue_flags.iter().any(|&f| f) {
+                    let mut kept = Vec::with_capacity(n_len);
+                    for (i, n) in sorted_notes.into_iter().enumerate() {
+                        if rescue_flags[i] {
+                            rescued_notes.push(n);
+                        } else {
+                            kept.push(n);
+                        }
+                    }
+                    tr.notes = kept;
+                }
+            }
+
+            if !rescued_notes.is_empty() {
+                stage_tracks[g_idx].notes.extend(rescued_notes);
+                stage_tracks[g_idx]
+                    .notes
+                    .sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+            }
+
+            let overlap_win_beats = 0.045 * beats_per_sec;
+            let gtr_snapshot: Vec<(f64, u8)> = stage_tracks[g_idx]
+                .notes
+                .iter()
+                .map(|n| (n.start_beat, n.pitch))
+                .collect();
+            let mut drop_from_guitar: Vec<(f64, u8)> = Vec::new();
+
+            for idx in 0..stage_tracks.len() {
+                if idx == g_idx {
+                    continue;
+                }
+                if stage_tracks[idx].is_drum
+                    || stage_tracks[idx].source_stem.as_deref() != Some("other")
+                {
+                    continue;
+                }
+                stage_tracks[idx].notes.retain(|on| {
+                    let match_gtr = gtr_snapshot.iter().find(|&&(gb, gp)| {
+                        (gb - on.start_beat).abs() <= overlap_win_beats
+                            && (gp == on.pitch || gp % 12 == on.pitch % 12)
+                    });
+                    if let Some(&(gb, gp)) = match_gtr {
+                        let t_sec = (on.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                        let w0 = (t_sec - 0.03).max(0.0);
+                        let w1 = t_sec + 0.07;
+                        let gtr_mh = gtr_profile.envelope.raw_rms(DynamicsBand::Mid, w0, w1)
+                            + gtr_profile.envelope.raw_rms(DynamicsBand::High, w0, w1);
+                        let oth_mh = other_profile.envelope.raw_rms(DynamicsBand::Mid, w0, w1)
+                            + other_profile.envelope.raw_rms(DynamicsBand::High, w0, w1);
+                        if gtr_mh * 1.15 >= oth_mh {
+                            return false;
+                        } else {
+                            drop_from_guitar.push((gb, gp));
+                        }
+                    }
+                    true
+                });
+            }
+
+            if !drop_from_guitar.is_empty() {
+                stage_tracks[g_idx].notes.retain(|gn| {
+                    !drop_from_guitar
+                        .iter()
+                        .any(|&(b, p)| p == gn.pitch && (b - gn.start_beat).abs() < 1e-6)
+                });
+            }
+            stage_tracks.retain(|t| !t.notes.is_empty());
+        }
+    }
+
+    let mut out: Vec<ParsedMidiTrack> = Vec::with_capacity(stage_tracks.len());
+
+    for mut tr in stage_tracks {
         let is_spiccato_studio = !tr.is_drum
             && tr.bank == HARP_STUDIO_SYNTH_BANK
             && tr.program == STUDIO_SPICCATO_STRINGS_PROGRAM;
@@ -1609,7 +1840,12 @@ pub fn enhance_ai_midi_tracks_with_key(
             continue;
         }
 
-        // 5. Audio-guided velocity shaping across every note
+        // 5. Audio-guided velocity shaping across every note (per-stem envelope when available)
+        let track_env = stem_map.envelope_for(tr.source_stem.as_deref());
+        let stem_p95 = stem_map
+            .stem_profile(tr.source_stem.as_deref())
+            .map(|p| p.p95_rms)
+            .unwrap_or(0.0);
         let velocity_preset = if !tr.is_drum
             && tr.preset == "strings"
             && matches!(tr.program, 45 | 46 | 108..=111)
@@ -1621,13 +1857,26 @@ pub fn enhance_ai_midi_tracks_with_key(
         for n in &mut tr.notes {
             let start_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
             let mut vel = shape_note_velocity(
-                envelope,
+                track_env,
                 velocity_preset,
                 tr.is_drum,
                 n.pitch,
                 start_sec,
                 n.start_beat,
             );
+            // Gently clamp velocity ceiling when stem energy is quiet relative to mix
+            if !tr.is_drum && mix_p95 > 1e-5 && stem_p95 > 1e-5 {
+                let stem_local = track_env.raw_rms(
+                    crate::audio::dynamics::DynamicsBand::Full,
+                    (start_sec - 0.03).max(0.0),
+                    start_sec + 0.07,
+                );
+                let ratio = (stem_local / mix_p95).clamp(0.0, 1.0);
+                if ratio < 0.25 {
+                    let ceil = (68.0 + ratio * 160.0).round() as u8;
+                    vel = vel.min(ceil);
+                }
+            }
             // Preserve quiet intro/outro bells & cello drones audibly without crushing drop contrast
             if !tr.is_drum
                 && (start_sec < 16.0 || (song_end_sec > 30.0 && start_sec > song_end_sec - 20.0))
@@ -1676,7 +1925,7 @@ pub fn enhance_ai_midi_tracks_with_key(
 
             if !has_native_cc11 && (is_sustained_track(&tr.preset, tr.program) || staccato_strings) {
                 let curve = generate_cc11_expression_curve(
-                    envelope,
+                    track_env,
                     &tr.preset,
                     &tr.notes,
                     bpm,
@@ -2876,8 +3125,10 @@ mod tests {
                 bank: 128,
                 program: 0,
                 suggested_fx_preset: Some("cinematic-drums".into()),
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     // Stray hit at 0.2s (beat 0.4) during silent intro -> must be pruned
                     TranscribedNote { pitch: 36, start_beat: 0.4, duration_beats: 0.25, velocity: 100, label: "Kick".into() },
@@ -2896,8 +3147,10 @@ mod tests {
                 bank: 0,
                 program: 48,
                 suggested_fx_preset: Some("cinematic-strings".into()),
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     // Two C4 notes separated by 90ms (0.18 beats) -> must stitch into 1 held note!
                     TranscribedNote { pitch: 60, start_beat: 4.0, duration_beats: 0.5, velocity: 100, label: "C4".into() },
@@ -2914,8 +3167,10 @@ mod tests {
                 bank: 0,
                 program: 68, // Harsh Oboe -> remaps to String Ensemble (48) and merges into existing 48 track!
                 suggested_fx_preset: Some("cinematic-strings".into()),
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 67, start_beat: 5.0, duration_beats: 1.0, velocity: 100, label: "G4".into() },
                 ],
@@ -2930,8 +3185,10 @@ mod tests {
                 bank: 0,
                 program: 0,
                 suggested_fx_preset: None,
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 48, start_beat: 4.0, duration_beats: 1.0, velocity: 100, label: "C3".into() },
                     TranscribedNote { pitch: 64, start_beat: 4.0, duration_beats: 1.0, velocity: 100, label: "E4".into() },
@@ -2948,8 +3205,10 @@ mod tests {
                 bank: 0,
                 program: 80,
                 suggested_fx_preset: None,
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 72, start_beat: 4.0, duration_beats: 2.0, velocity: 100, label: "C5".into() },
                 ],
@@ -3015,8 +3274,10 @@ mod tests {
                 bank: 0,
                 program: 46, // Harp (plucked)
                 suggested_fx_preset: Some("nylon-oud-pluck".into()),
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 60, start_beat: 0.0, duration_beats: 0.25, velocity: 100, label: "C4".into() },
                     TranscribedNote { pitch: 60, start_beat: 0.40, duration_beats: 0.25, velocity: 100, label: "C4".into() },
@@ -3032,8 +3293,10 @@ mod tests {
                 bank: 0,
                 program: 45, // Pizzicato (plucked)
                 suggested_fx_preset: Some("nylon-oud-pluck".into()),
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 64, start_beat: 0.0, duration_beats: 0.25, velocity: 100, label: "E4".into() },
                     TranscribedNote { pitch: 64, start_beat: 0.40, duration_beats: 0.25, velocity: 100, label: "E4".into() },
@@ -3088,8 +3351,10 @@ mod tests {
                 bank: HARP_STUDIO_SYNTH_BANK,
                 program: 25,
                 suggested_fx_preset: Some("trap-808-drums".into()),
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![TranscribedNote {
                     pitch: 36,
                     start_beat: 0.0,
@@ -3108,8 +3373,10 @@ mod tests {
                 bank: 0,
                 program: 66, // Tenor Sax
                 suggested_fx_preset: None,
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![TranscribedNote {
                     pitch: 72, // High lead line -> String Ensemble 48
                     start_beat: 0.0,
@@ -3128,8 +3395,10 @@ mod tests {
                 bank: 0,
                 program: 24,
                 suggested_fx_preset: Some("nylon-oud-pluck".into()),
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: guitar_notes,
                 control_events: vec![],
                 default_volume: 78,
@@ -3218,8 +3487,10 @@ mod tests {
                 bank: 0,
                 program: 48,
                 suggested_fx_preset: Some("cinematic-strings".into()),
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: strings_notes,
                 control_events: vec![],
                 default_volume: 85,
@@ -3232,8 +3503,10 @@ mod tests {
                 bank: 0,
                 program: 61,
                 suggested_fx_preset: None,
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     TranscribedNote {
                         pitch: 86,
@@ -3351,5 +3624,200 @@ mod tests {
         assert_eq!(spic.len(), 10, "expected 10 spiccato notes, got {}", spic.len());
         assert!(sus.iter().any(|n| n.pitch == 81 && n.start_beat < 0.05));
         assert!(spic.iter().all(|n| n.duration_beats < 0.60));
+    }
+
+    #[test]
+    fn per_stem_bleed_gate_prunes_noise_floor_piano_and_verse_brass_but_keeps_drop_brass() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let n = sr as usize * 4;
+        let mix_samples: Vec<f32> = (0..n)
+            .map(|i| 0.40 * (std::f32::consts::TAU * 330.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let piano_bleed: Vec<f32> = (0..n)
+            .map(|i| 0.015 * (std::f32::consts::TAU * 440.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let other_stem: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let amp = if t < 2.0 { 0.04 } else { 0.35 };
+                amp * (std::f32::consts::TAU * 520.0 * t).sin()
+            })
+            .collect();
+
+        let mut map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&mix_samples, sr));
+        map.stems.insert("piano".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&piano_bleed, sr)));
+        map.stems.insert("other".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&other_stem, sr)));
+
+        let piano_tr = ParsedMidiTrack {
+            name: "Piano".into(),
+            preset: "piano".into(),
+            is_drum: false,
+            bank: 0,
+            program: 0,
+            suggested_fx_preset: None,
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            source_stem: Some("piano".into()),
+            notes: vec![
+                TranscribedNote { pitch: 60, start_beat: 1.0, duration_beats: 0.5, velocity: 80, label: "C4".into() },
+                TranscribedNote { pitch: 64, start_beat: 2.0, duration_beats: 0.5, velocity: 80, label: "E4".into() },
+                TranscribedNote { pitch: 67, start_beat: 5.0, duration_beats: 0.5, velocity: 80, label: "G4".into() },
+            ],
+            control_events: Vec::new(),
+            default_volume: 85,
+            default_pan: 0,
+        };
+        let brass_tr = ParsedMidiTrack {
+            name: "Brass".into(),
+            preset: "brass".into(),
+            is_drum: false,
+            bank: 0,
+            program: 61,
+            suggested_fx_preset: Some("epic-brass".into()),
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            source_stem: Some("other".into()),
+            notes: vec![
+                TranscribedNote { pitch: 55, start_beat: 1.0, duration_beats: 0.5, velocity: 90, label: "G3".into() },
+                TranscribedNote { pitch: 60, start_beat: 5.0, duration_beats: 1.0, velocity: 100, label: "C4".into() },
+            ],
+            control_events: Vec::new(),
+            default_volume: 88,
+            default_pan: 0,
+        };
+
+        let out = enhance_ai_midi_tracks_with_stems(vec![piano_tr, brass_tr], &map, 120.0, 0.0, None);
+        assert!(!out.iter().any(|t| t.preset == "piano"), "noise-floor piano bleed should be pruned");
+        let brass = out.iter().find(|t| t.preset == "brass").expect("drop brass should survive");
+        assert_eq!(brass.notes.len(), 1);
+        assert!(brass.notes[0].start_beat >= 4.0, "only drop brass note should survive");
+    }
+
+    #[test]
+    fn quiet_solo_piano_song_is_not_pruned_by_bleed_gate() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let n = sr as usize * 3;
+        let soft_piano: Vec<f32> = (0..n)
+            .map(|i| 0.05 * (std::f32::consts::TAU * 440.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let mut map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&soft_piano, sr));
+        map.stems.insert("piano".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&soft_piano, sr)));
+
+        let notes: Vec<TranscribedNote> = (0..12)
+            .map(|i| TranscribedNote {
+                pitch: 60 + (i % 5) as u8,
+                start_beat: i as f64 * 0.5,
+                duration_beats: 0.4,
+                velocity: 78,
+                label: "C4".into(),
+            })
+            .collect();
+        let piano_tr = ParsedMidiTrack {
+            name: "Acoustic Grand Piano".into(),
+            preset: "piano".into(),
+            is_drum: false,
+            bank: 0,
+            program: 0,
+            suggested_fx_preset: None,
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            source_stem: Some("piano".into()),
+            notes,
+            control_events: Vec::new(),
+            default_volume: 85,
+            default_pan: 0,
+        };
+        let out = enhance_ai_midi_tracks_with_stems(vec![piano_tr], &map, 120.0, 0.0, None);
+        let piano = out.iter().find(|t| t.preset == "piano").expect("quiet solo piano must survive");
+        assert_eq!(piano.notes.len(), 12);
+    }
+
+    #[test]
+    fn cross_stem_arbitration_deduplicates_guitar_bleed_and_rescues_intro_pluck() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let n = sr as usize * 4;
+        let mix_samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let amp = if t < 2.0 { 0.08 } else { 0.35 };
+                amp * (std::f32::consts::TAU * 600.0 * t).sin()
+            })
+            .collect();
+        let gtr_samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let amp = if t < 2.0 { 0.002 } else { 0.22 };
+                amp * (std::f32::consts::TAU * 900.0 * t).sin()
+            })
+            .collect();
+        let other_samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let amp = if t < 2.0 { 0.075 } else { 0.08 };
+                amp * (std::f32::consts::TAU * 900.0 * t).sin()
+            })
+            .collect();
+
+        let mut map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&mix_samples, sr));
+        map.stems.insert("guitar".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&gtr_samples, sr)));
+        map.stems.insert("other".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&other_samples, sr)));
+
+        let gtr_tr = ParsedMidiTrack {
+            name: "Nylon Guitar".into(),
+            preset: "guitar".into(),
+            is_drum: false,
+            bank: 0,
+            program: 24,
+            suggested_fx_preset: Some("nylon-oud-pluck".into()),
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            source_stem: Some("guitar".into()),
+            notes: vec![
+                TranscribedNote { pitch: 64, start_beat: 4.0, duration_beats: 0.4, velocity: 85, label: "E4".into() },
+                TranscribedNote { pitch: 67, start_beat: 5.0, duration_beats: 0.4, velocity: 85, label: "G4".into() },
+            ],
+            control_events: Vec::new(),
+            default_volume: 85,
+            default_pan: 0,
+        };
+        let other_tr = ParsedMidiTrack {
+            name: "String Ensemble".into(),
+            preset: "strings".into(),
+            is_drum: false,
+            bank: 0,
+            program: 48,
+            suggested_fx_preset: Some("cinematic-strings".into()),
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            source_stem: Some("other".into()),
+            notes: vec![
+                // Fast monophonic intro pluck arpeggio in 0..2s (beats 0.4..1.4)
+                TranscribedNote { pitch: 60, start_beat: 0.50, duration_beats: 0.22, velocity: 75, label: "C4".into() },
+                TranscribedNote { pitch: 64, start_beat: 0.75, duration_beats: 0.22, velocity: 75, label: "E4".into() },
+                TranscribedNote { pitch: 67, start_beat: 1.00, duration_beats: 0.22, velocity: 75, label: "G4".into() },
+                TranscribedNote { pitch: 72, start_beat: 1.25, duration_beats: 0.22, velocity: 75, label: "C5".into() },
+                TranscribedNote { pitch: 67, start_beat: 1.50, duration_beats: 0.22, velocity: 75, label: "G4".into() },
+                // Duplicate verse notes overlapping guitar within 20ms
+                TranscribedNote { pitch: 64, start_beat: 4.02, duration_beats: 0.4, velocity: 70, label: "E4".into() },
+                TranscribedNote { pitch: 67, start_beat: 5.02, duration_beats: 0.4, velocity: 70, label: "G4".into() },
+            ],
+            control_events: Vec::new(),
+            default_volume: 85,
+            default_pan: 0,
+        };
+
+        let out = enhance_ai_midi_tracks_with_stems(vec![gtr_tr, other_tr], &map, 120.0, 0.0, None);
+        let gtr = out.iter().find(|t| t.preset == "guitar").expect("guitar must survive");
+        assert!(gtr.notes.len() >= 7, "guitar should have 2 verse notes + 5 rescued intro notes, got {}", gtr.notes.len());
+        let other_remaining: usize = out.iter().filter(|t| t.preset == "strings").map(|t| t.notes.len()).sum();
+        assert_eq!(other_remaining, 0, "other track duplicates and rescued intro notes should be gone, got {other_remaining}");
     }
 }

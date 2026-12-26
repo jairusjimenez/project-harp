@@ -903,8 +903,10 @@ mod tests {
                 bank: 128,
                 program: 0,
                 suggested_fx_preset: Some("cinematic-drums".into()),
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     // Stray intro hit in quiet floor -> pruned
                     TranscribedNote { pitch: 36, start_beat: 0.5, duration_beats: 0.25, velocity: 110, label: "Kick".into() },
@@ -925,8 +927,10 @@ mod tests {
                 bank: 0,
                 program: 48,
                 suggested_fx_preset: Some("cinematic-strings".into()),
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     // Quiet intro sustained note (fragmented across 80ms gap)
                     TranscribedNote { pitch: 60, start_beat: 0.0, duration_beats: 1.5, velocity: 100, label: "C4".into() },
@@ -946,8 +950,10 @@ mod tests {
                 bank: 0,
                 program: 0,
                 suggested_fx_preset: None,
+                suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 48, start_beat: 0.0, duration_beats: 1.0, velocity: 100, label: "C3".into() },
                     TranscribedNote { pitch: 48, start_beat: 4.0, duration_beats: 2.0, velocity: 100, label: "C3".into() },

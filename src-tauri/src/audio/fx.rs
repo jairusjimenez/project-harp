@@ -1297,6 +1297,19 @@ impl SlotDsp {
                 self.bq_l[2].set_high_shelf(sr, 7000.0, tone_db);
                 self.bq_r[2].set_high_shelf(sr, 7000.0, tone_db);
             }
+            FxEffectType::Compressor => {
+                // param2 > 50 adds a subtle 75 Hz (60-100 Hz) kick/tom low-end punch boost;
+                // param2 <= 50 stays flat (identity) for 100% backwards compatibility.
+                if slot.param2 > 50 {
+                    let thump_norm = ((slot.param2.min(100) - 50) as f32) / 50.0;
+                    let gain_db = thump_norm * 6.5;
+                    self.bq_l[0].set_peaking(sr, 75.0, 0.85, gain_db);
+                    self.bq_r[0].set_peaking(sr, 75.0, 0.85, gain_db);
+                } else {
+                    self.bq_l[0] = Biquad::identity();
+                    self.bq_r[0] = Biquad::identity();
+                }
+            }
             _ => {}
         }
     }
@@ -1345,13 +1358,15 @@ impl SlotDsp {
 
             FxEffectType::GuitarAmp => {
                 let drive_norm = (slot.param1.min(100) as f32) / 100.0;
-                let stage1_gain = 1.25 + drive_norm * drive_norm * 11.5;
-                let stage2_gain = 1.0 + drive_norm * 1.85;
-                let asym_bias = 0.04 + drive_norm * 0.08;
+                let stage1_gain = 1.60 + drive_norm * drive_norm * 18.5;
+                let stage2_gain = 1.15 + drive_norm * 2.55;
+                let asym_bias = 0.05 + drive_norm * 0.09;
                 let bias_offset = asym_bias.tanh();
-                let amp_level = 0.34 / (1.0 + drive_norm * 0.35);
-                let atk_c = (-1.0 / (0.012 * sr)).exp();
-                let rel_c = (-1.0 / (0.180 * sr)).exp();
+                let amp_level = 0.44 / (1.0 + drive_norm * 0.22);
+                // Fast pre-gain optical/FET sustainer: lifts decaying clean notes smoothly into
+                // tube saturation so rock leads sing instead of thinning out, gated near silence.
+                let atk_c = (-1.0 / (0.004 * sr)).exp();
+                let rel_c = (-1.0 / (0.140 * sr)).exp();
                 let lp_c = (1.0 - (-std::f32::consts::TAU * 4800.0 / sr).exp()).clamp(0.05, 0.95);
 
                 for i in 0..frames {
@@ -1365,7 +1380,9 @@ impl SlotDsp {
                     if self.amp_env < 1e-12 {
                         self.amp_env = 0.0;
                     }
-                    let sustain = 1.0 + drive_norm * 0.45 * (0.12 / (self.amp_env + 0.08)).clamp(0.35, 1.35);
+                    let gate = (self.amp_env / 0.004).clamp(0.0, 1.0);
+                    let raw_lift = (0.24 / (self.amp_env + 0.025)).clamp(0.75, 4.2);
+                    let sustain = 1.0 + drive_norm * (raw_lift - 1.0) * 0.88 * gate;
 
                     let hp_l = self.bq_l[0].process(dl * sustain);
                     let pre_l = self.bq_l[1].process(hp_l);
@@ -1411,13 +1428,16 @@ impl SlotDsp {
                 let thresh_db = -6.0 - punch_norm * 22.0;
                 let ratio = 1.5 + punch_norm * 4.5;
                 let makeup = 10.0f32.powf((punch_norm * 5.5) / 20.0);
-                let attack_coeff = (-1.0 / (0.005 * sr)).exp();
-                let release_coeff = (-1.0 / (0.080 * sr)).exp();
+                // 15 ms transient-preserving attack lets kick/snare snap pass cleanly
+                // before the VCA tightens sustain, paired with snappy 75 ms release.
+                let attack_coeff = (-1.0 / (0.015 * sr)).exp();
+                let release_coeff = (-1.0 / (0.075 * sr)).exp();
+                let apply_thump = slot.param2 > 50;
 
                 for i in 0..frames {
                     let mix = self.next_mix(target_mix, mix_coeff);
-                    let dl = left[i];
-                    let dr = right[i];
+                    let dl = if left[i].is_finite() { left[i] } else { 0.0 };
+                    let dr = if right[i].is_finite() { right[i] } else { 0.0 };
                     let peak = dl.abs().max(dr.abs());
                     let coeff = if peak > self.comp_env {
                         attack_coeff
@@ -1432,10 +1452,14 @@ impl SlotDsp {
                         0.0
                     };
                     let gain = 10.0f32.powf(-gain_reduction_db / 20.0) * makeup;
-                    let wl = dl * gain;
-                    let wr = dr * gain;
-                    left[i] = dl + (wl - dl) * mix;
-                    right[i] = dr + (wr - dr) * mix;
+                    let mut wl = dl * gain;
+                    let mut wr = dr * gain;
+                    if apply_thump {
+                        wl = self.bq_l[0].process(wl);
+                        wr = self.bq_r[0].process(wr);
+                    }
+                    left[i] = (dl + (wl - dl) * mix).clamp(-2.2, 2.2);
+                    right[i] = (dr + (wr - dr) * mix).clamp(-2.2, 2.2);
                 }
             }
 
@@ -2730,5 +2754,112 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(stereo_diff > 0.005, "concert hall return must be decorrelated stereo, diff={stereo_diff}");
+    }
+
+    #[test]
+    fn guitar_amp_high_gain_sustains_decaying_lead_note_with_rich_harmonics() {
+        let sr = 48_000.0;
+        let frames = (sr * 1.2) as usize;
+        let mut l = vec![0.0f32; frames];
+        for (i, s) in l.iter_mut().enumerate() {
+            let t = i as f32 / sr;
+            // Realistic clean SFZ guitar pluck amplitude: 0.12 peak decaying down to ~0.011 at 1.1s
+            let env = 0.12 * (-t * 2.2).exp();
+            *s = (2.0 * PI * 330.0 * t).sin() * env;
+        }
+        let tail_start = (sr * 0.6) as usize;
+        let tail_end = (sr * 1.1) as usize;
+        let in_tail_rms = (l[tail_start..tail_end].iter().map(|&x| x * x).sum::<f32>()
+            / (tail_end - tail_start) as f32)
+            .sqrt();
+
+        let mut r = l.clone();
+        let mut chain = TrackFxChain::new();
+        chain.set_params(
+            &single_slot_params(FxSlot {
+                id: "amp-lead".into(),
+                effect: FxEffectType::GuitarAmp,
+                enabled: true,
+                mix: 100,
+                param1: 68, // high-gain singing lead
+                param2: 58,
+                param3: 52,
+            }),
+            sr,
+        );
+        chain.process_block(&mut l, &mut r, sr, 120.0);
+
+        assert!(l.iter().all(|x| x.is_finite() && x.abs() <= 2.0));
+        let early_start = (sr * 0.05) as usize;
+        let early_end = (sr * 0.20) as usize;
+        let out_early_rms = (l[early_start..early_end].iter().map(|&x| x * x).sum::<f32>()
+            / (early_end - early_start) as f32)
+            .sqrt();
+        let out_tail_rms = (l[tail_start..tail_end].iter().map(|&x| x * x).sum::<f32>()
+            / (tail_end - tail_start) as f32)
+            .sqrt();
+        let sustain_lift = out_tail_rms / in_tail_rms.max(1e-6);
+        let sustain_ratio = out_tail_rms / out_early_rms.max(1e-6);
+        assert!(
+            sustain_lift >= 2.6 && sustain_ratio >= 0.65 && out_tail_rms >= 0.16,
+            "high-gain pre-compressed GuitarAmp must sing and hold sustain (lift={sustain_lift:.2}x >= 2.6, tail/early={sustain_ratio:.2} >= 0.65, out_tail={out_tail_rms:.4} >= 0.16)"
+        );
+    }
+
+    #[test]
+    fn compressor_preserves_drum_transient_and_boosts_75hz_low_end() {
+        let sr = 48_000.0;
+        let run_comp = |param2: u8| -> (f32, f32, f32) {
+            let mut chain = TrackFxChain::new();
+            chain.set_params(
+                &single_slot_params(FxSlot {
+                    id: "drum-comp".into(),
+                    effect: FxEffectType::Compressor,
+                    enabled: true,
+                    mix: 100,
+                    param1: 72,
+                    param2,
+                    param3: 50,
+                }),
+                sr,
+            );
+            // 0.35s 75 Hz kick impulse (0.95 peak for first 12 ms, then 0.25 sustained body)
+            let frames = (sr * 0.35) as usize;
+            let mut l = vec![0.0f32; frames];
+            for (i, s) in l.iter_mut().enumerate() {
+                let t = i as f32 / sr;
+                let env = if t < 0.012 { 0.95 } else { 0.25 };
+                *s = (2.0 * PI * 75.0 * t).sin() * env;
+            }
+            let mut r = l.clone();
+            chain.process_block(&mut l, &mut r, sr, 120.0);
+            assert!(l.iter().all(|x| x.is_finite() && x.abs() <= 2.5));
+            let peak_12ms = l[..(sr * 0.014) as usize]
+                .iter()
+                .map(|x| x.abs())
+                .fold(0.0f32, f32::max);
+            let body_rms = (l[(sr * 0.08) as usize..(sr * 0.28) as usize]
+                .iter()
+                .map(|&x| x * x)
+                .sum::<f32>()
+                / (sr * 0.20))
+                .sqrt();
+            let total_rms = (l.iter().map(|&x| x * x).sum::<f32>() / frames as f32).sqrt();
+            (peak_12ms, body_rms, total_rms)
+        };
+
+        let (peak_flat, body_flat, rms_flat) = run_comp(50);
+        let (peak_thump, body_thump, rms_thump) = run_comp(75);
+
+        assert!(
+            peak_thump > body_thump * 1.4,
+            "drum compressor must preserve initial transient punch (peak={peak_thump:.3}, body={body_thump:.3})"
+        );
+        let low_boost_db = 20.0 * (rms_thump / rms_flat.max(1e-6)).log10();
+        assert!(
+            (1.5..=6.0).contains(&low_boost_db),
+            "compressor param2=75 must add subtle 75 Hz low-end boost (+1.5..+6.0 dB vs param2=50), got {low_boost_db:.2} dB (flat={rms_flat:.4}, thump={rms_thump:.4})"
+        );
+        let _ = (peak_flat, body_flat);
     }
 }

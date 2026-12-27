@@ -2879,9 +2879,10 @@ pub fn build_base_fx_params(preset_id: &str) -> crate::audio::fx::FxParams {
             mk(2, FxEffectType::Reverb, 16, 28, 46, 50),
         ],
         "cinematic-drums" => vec![
-            mk(0, FxEffectType::Saturator, 90, 42, 74, 52),
-            mk(1, FxEffectType::Compressor, 100, 68, 50, 50),
-            mk(2, FxEffectType::Reverb, 8, 38, 50, 50),
+            mk(0, FxEffectType::Eq3, 100, 64, 48, 56),
+            mk(1, FxEffectType::Saturator, 92, 46, 82, 54),
+            mk(2, FxEffectType::Compressor, 100, 72, 72, 50),
+            mk(3, FxEffectType::Reverb, 8, 38, 50, 50),
         ],
         "sub-bass-glue" => vec![
             mk(0, FxEffectType::Saturator, 100, 44, 62, 36),
@@ -2894,10 +2895,10 @@ pub fn build_base_fx_params(preset_id: &str) -> crate::audio::fx::FxParams {
             mk(2, FxEffectType::Reverb, 16, 40, 62, 50),
         ],
         "rock-lead-amp" => vec![
-            mk(0, FxEffectType::GuitarAmp, 100, 56, 56, 48),
-            mk(1, FxEffectType::Eq3, 100, 48, 52, 46),
-            mk(2, FxEffectType::PingPongDelay, 22, 42, 34, 50),
-            mk(3, FxEffectType::Reverb, 28, 72, 56, 50),
+            mk(0, FxEffectType::GuitarAmp, 100, 68, 58, 52),
+            mk(1, FxEffectType::Eq3, 100, 50, 56, 48),
+            mk(2, FxEffectType::PingPongDelay, 28, 42, 40, 50),
+            mk(3, FxEffectType::Reverb, 30, 74, 52, 50),
         ],
         "electric-bass-punch" => vec![
             mk(0, FxEffectType::Eq3, 100, 72, 42, 32),
@@ -2986,6 +2987,8 @@ pub fn compute_reference_auto_mix(
         }
         if preset_id == "rock-lead-amp" {
             track.default_volume = track.default_volume.clamp(76, 88);
+        } else if track.is_drum && preset_id == "cinematic-drums" {
+            track.default_volume = track.default_volume.clamp(86, 92);
         }
 
         let baseline: [f32; 3] = match track.preset.as_str() {
@@ -3007,6 +3010,11 @@ pub fn compute_reference_auto_mix(
                 eq.param1 = 36;
                 eq.param2 = 60;
                 eq.param3 = 62;
+            } else if track.is_drum && preset_id == "cinematic-drums" {
+                let d_low = ((stem.band_shares[0] - baseline[0]) * 24.0).round() as i16;
+                eq.param1 = (eq.param1 as i16 + d_low).clamp(58, 72) as u8;
+                eq.param2 = eq.param2.clamp(44, 54);
+                eq.param3 = eq.param3.clamp(52, 64);
             } else if track.preset == "bass" && preset_id == "electric-bass-punch" {
                 let d_low = ((stem.band_shares[0] - baseline[0]) * 30.0).round() as i16;
                 eq.param1 = (eq.param1 as i16 + d_low).clamp(66, 84) as u8;
@@ -3047,7 +3055,7 @@ pub fn compute_reference_auto_mix(
         30
     } else if track.preset == "guitar" {
         if preset_id == "rock-lead-amp" || matches!(track.program, 29..=31) {
-            25
+            28
         } else {
             16
         }
@@ -6213,9 +6221,9 @@ mod tests {
         let amp_fx = build_base_fx_params("rock-lead-amp");
         let amp_slots = amp_fx.slots.as_ref().unwrap();
         let amp_slot = amp_slots.iter().find(|s| s.effect == FxEffectType::GuitarAmp).expect("rock-lead-amp must include GuitarAmp");
-        assert_eq!((amp_slot.param1, amp_slot.param2, amp_slot.param3), (56, 56, 48));
-        assert!(amp_slots.iter().any(|s| s.effect == FxEffectType::PingPongDelay && s.mix >= 18));
-        assert!(amp_slots.iter().any(|s| s.effect == FxEffectType::Reverb && s.mix >= 24));
+        assert_eq!((amp_slot.param1, amp_slot.param2, amp_slot.param3), (68, 58, 52));
+        assert!(amp_slots.iter().any(|s| s.effect == FxEffectType::PingPongDelay && s.mix >= 24));
+        assert!(amp_slots.iter().any(|s| s.effect == FxEffectType::Reverb && s.mix >= 28));
 
         let bass_fx = build_base_fx_params("electric-bass-punch");
         let b_slots = bass_fx.slots.as_ref().unwrap();

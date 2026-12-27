@@ -330,6 +330,16 @@ export const FX_EFFECT_CATALOG: FxEffectMeta[] = [
     defaultParam3: 50,
     params: [
       { key: "param1", label: "Punch", min: 0, max: 100, format: formatPct },
+      {
+        key: "param2",
+        label: "Low Thump",
+        min: 50,
+        max: 100,
+        format: (v: number) => {
+          const db = Math.max(0, ((v - 50) / 50) * 6.5);
+          return db < 0.05 ? "0 dB" : `+${db.toFixed(1)} dB`;
+        },
+      },
     ],
   },
 ];
@@ -560,12 +570,12 @@ export const FX_PRESETS: FxPresetDefinition[] = [
   {
     id: "rock-lead-amp",
     name: "Rock Lead Amp",
-    tagline: "Cascaded tube sustain + 4x12 cabinet + stereo delay & hall",
+    tagline: "High-gain tube sustain + 4x12 cabinet + stereo delay & hall",
     slots: [
-      { effect: "guitarAmp", mix: 100, param1: 56, param2: 56, param3: 48 },
-      { effect: "eq3", mix: 100, param1: 48, param2: 52, param3: 46 },
-      { effect: "pingPongDelay", mix: 22, param1: 42, param2: 34 },
-      { effect: "reverb", mix: 28, param1: 72, param2: 56 },
+      { effect: "guitarAmp", mix: 100, param1: 68, param2: 58, param3: 52 },
+      { effect: "eq3", mix: 100, param1: 50, param2: 56, param3: 48 },
+      { effect: "pingPongDelay", mix: 28, param1: 42, param2: 40 },
+      { effect: "reverb", mix: 30, param1: 74, param2: 52 },
     ],
   },
   {
@@ -612,11 +622,12 @@ export const FX_PRESETS: FxPresetDefinition[] = [
   {
     id: "cinematic-drums",
     name: "Cinematic Drums",
-    tagline: "Warm tape punch + drum bus glue + room depth",
+    tagline: "Punchy drum bus compression + 75 Hz low-end impact + hall depth",
     slots: [
-      { effect: "saturator", mix: 90, param1: 42, param2: 74, param3: 52 },
-      { effect: "compressor", mix: 100, param1: 68, param2: 50 },
-      { effect: "reverb", mix: 24, param1: 50, param2: 52 },
+      { effect: "eq3", mix: 100, param1: 64, param2: 48, param3: 56 },
+      { effect: "saturator", mix: 92, param1: 46, param2: 82, param3: 54 },
+      { effect: "compressor", mix: 100, param1: 72, param2: 72 },
+      { effect: "reverb", mix: 8, param1: 38, param2: 50 },
     ],
   },
   {

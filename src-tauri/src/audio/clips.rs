@@ -105,7 +105,7 @@ pub fn resolve_stretch_params(tempo_rate: f64, pitch_semitones: f32) -> (f64, f6
         }
         Err(_) => tempo_rate.clamp(0.25, 4.0),
     };
-    let needs_stretch = (clamped_tempo - 1.0).abs() >= 0.0005;
+    let needs_stretch = (clamped_tempo - 1.0).abs() >= 0.0001;
     let needs_pitch = safe_pitch.abs() >= 0.01;
     let applied_tempo = if needs_stretch || needs_pitch {
         clamped_tempo
@@ -733,5 +733,22 @@ mod tests {
         let unsynced_at_150 = clip_duration_beats(4.0, Some(120.0), false, 150.0);
         assert!((unsynced_at_90 - 6.0).abs() < 1e-6);
         assert!((unsynced_at_150 - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_stretch_params_stretches_small_fractional_bpm_offset() {
+        // 130.0 / 130.0427 = 0.999672 (diff 0.000328) — must stretch to avoid Bar 60 drift
+        let tempo_rate = 130.0f64 / 130.0427f64;
+        let (applied, _pitch, needs_dsp) = resolve_stretch_params(tempo_rate, 0.0);
+        assert!(
+            needs_dsp,
+            "fractional BPM ratio {tempo_rate:.6} must activate StretchCache DSP"
+        );
+        assert!((applied - tempo_rate).abs() < 1e-6);
+
+        // Identical tempo still short-circuits cleanly
+        let (exact_applied, _, exact_needs_dsp) = resolve_stretch_params(1.0, 0.0);
+        assert!(!exact_needs_dsp);
+        assert!((exact_applied - 1.0).abs() < 1e-9);
     }
 }

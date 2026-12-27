@@ -1787,6 +1787,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       return;
     }
 
+    const clipStartBeat = Math.max(0, clip.startBeat ?? 0);
     const extractBpm =
       clip.originalBpm && clip.originalBpm > 1 ? clip.originalBpm : current.bpm;
     const firstDownbeatSec =
@@ -1883,12 +1884,15 @@ export const useDawStore = create<DawState>((set, get) => ({
             notes: parsedTrack.notes.map((n) => ({
               id: makeId("note"),
               pitch: n.pitch,
-              startBeat: n.startBeat,
+              startBeat: n.startBeat + clipStartBeat,
               durationBeats: n.durationBeats,
               velocity: n.velocity,
               label: n.label,
             })),
-            controlEvents: parsedTrack.controlEvents ?? [],
+            controlEvents: (parsedTrack.controlEvents ?? []).map((ev) => ({
+              ...ev,
+              beat: ev.beat + clipStartBeat,
+            })),
             audioClips: [],
             fx,
             mic: { ...DEFAULT_MIC },

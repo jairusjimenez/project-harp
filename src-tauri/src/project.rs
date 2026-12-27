@@ -58,6 +58,10 @@ pub struct ProjectAudioClip {
     pub sync_to_bpm: bool,
     #[serde(default)]
     pub pitch_semitones: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stem_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_downbeat_sec: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,6 +503,8 @@ mod tests {
                     original_bpm: Some(110.0),
                     sync_to_bpm: true,
                     pitch_semitones: 3.0,
+                    stem_kind: None,
+                    first_downbeat_sec: None,
                 }],
                 fx: FxParams::default(),
                 mic: ProjectMicSettings {
@@ -678,6 +684,8 @@ mod tests {
                     original_bpm: Some(100.0),
                     sync_to_bpm: true,
                     pitch_semitones: 0.0,
+                    stem_kind: Some("drums".to_string()),
+                    first_downbeat_sec: Some(0.05),
                 }],
                 fx: FxParams::default(),
                 mic: ProjectMicSettings {
@@ -765,6 +773,8 @@ mod tests {
                         original_bpm: None,
                         sync_to_bpm: false,
                         pitch_semitones: 0.0,
+                        stem_kind: None,
+                        first_downbeat_sec: None,
                     },
                     ProjectAudioClip {
                         id: "clip-abs".to_string(),
@@ -780,6 +790,8 @@ mod tests {
                         original_bpm: None,
                         sync_to_bpm: false,
                         pitch_semitones: 0.0,
+                        stem_kind: None,
+                        first_downbeat_sec: None,
                     },
                 ],
                 fx: FxParams::default(),
@@ -846,5 +858,31 @@ mod tests {
             Some("vsco2-orchestra:strings-spiccato")
         );
         assert!((rt.sidechain_duck - 28.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn project_audio_clip_roundtrips_hybrid_stem_kind_and_first_downbeat_sec() {
+        let json = r#"{
+            "id": "clip-1",
+            "name": "Song — Guitar",
+            "filePath": "audio/guitar.wav",
+            "sampleRate": 48000,
+            "totalDurationSecs": 177.2,
+            "startBeat": 4.0,
+            "trimStartSecs": 2.5,
+            "durationSecs": 174.7,
+            "originalBpm": 130.0427,
+            "syncToBpm": true,
+            "stemKind": "guitar",
+            "firstDownbeatSec": 0.0655
+        }"#;
+        let parsed: ProjectAudioClip = serde_json::from_str(json).expect("deserialize clip");
+        assert_eq!(parsed.stem_kind.as_deref(), Some("guitar"));
+        assert!((parsed.first_downbeat_sec.unwrap_or(0.0) - 0.0655).abs() < 1e-6);
+
+        let serialized = serde_json::to_string(&parsed).expect("serialize clip");
+        let rt: ProjectAudioClip = serde_json::from_str(&serialized).expect("roundtrip clip");
+        assert_eq!(rt.stem_kind.as_deref(), Some("guitar"));
+        assert!((rt.first_downbeat_sec.unwrap_or(0.0) - 0.0655).abs() < 1e-6);
     }
 }

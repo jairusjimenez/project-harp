@@ -84,7 +84,29 @@ const ADTOF_GIT_SPEC: &str = "git+https://github.com/xavriley/ADTOF-pytorch.git"
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const SONG_IMPORT_PROGRESS_EVENT: &str = "song-import-progress";
+pub const STEM_EXTRACT_PROGRESS_EVENT: &str = "stem-extract-progress";
 pub const AI_MIDI_INSTALL_PROGRESS_EVENT: &str = "ai-midi-install-progress";
+
+static EXTRACT_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_extract_job_dir_name() -> String {
+    let seq = EXTRACT_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("extract-{}-{seq}", timestamp_ms())
+}
+
+/// Keeps single-stem extracted MIDI tracks from inflating to `default_volume = 92` when
+/// `StemDynamicsMap` only sees the isolated stem WAV (`active_rms / mix_active == 1.0`).
+fn cap_single_stem_extracted_volumes(tracks: &mut [ParsedMidiTrack]) {
+    for tr in tracks.iter_mut() {
+        if tr.is_drum {
+            tr.default_volume = tr.default_volume.clamp(80, 88);
+        } else if matches!(tr.preset.as_str(), "synth" | "strings") {
+            tr.default_volume = tr.default_volume.min(82);
+        } else {
+            tr.default_volume = tr.default_volume.min(84);
+        }
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -4496,7 +4518,7 @@ pub async fn extract_single_stem_midi(
         let imports_root = project_audio_dir(&app)?.join("imports");
         std::fs::create_dir_all(&imports_root)
             .map_err(|e| format!("Failed to create imports folder: {e}"))?;
-        let work_dir = imports_root.join(format!("extract-{}", timestamp_ms()));
+        let work_dir = imports_root.join(next_extract_job_dir_name());
         std::fs::create_dir_all(&work_dir)
             .map_err(|e| format!("Failed to create extract job folder: {e}"))?;
         let _work_dir_guard = TempDirGuard(work_dir.clone());
@@ -4533,7 +4555,7 @@ pub async fn extract_single_stem_midi(
                             &adtof_mid,
                             &models_dir,
                             65.0,
-                            SONG_IMPORT_PROGRESS_EVENT,
+                            STEM_EXTRACT_PROGRESS_EVENT,
                         )
                         .await
                         .is_ok()
@@ -4648,7 +4670,7 @@ pub async fn extract_single_stem_midi(
                             base: 10.0,
                             span: 75.0,
                         },
-                        event_channel: SONG_IMPORT_PROGRESS_EVENT,
+                        event_channel: STEM_EXTRACT_PROGRESS_EVENT,
                     },
                 )
                 .await?;
@@ -4746,7 +4768,7 @@ pub async fn extract_single_stem_midi(
                         &models_dir,
                         safe_bpm,
                         90.0,
-                        SONG_IMPORT_PROGRESS_EVENT,
+                        STEM_EXTRACT_PROGRESS_EVENT,
                     )
                     .await
                     .is_ok()
@@ -4813,6 +4835,7 @@ pub async fn extract_single_stem_midi(
             let installed = crate::sfz_packs::list_installed_sfz_instrument_ids(&storage);
             apply_installed_sfz_routing(&mut final_tracks, &installed, is_trap);
         }
+        cap_single_stem_extracted_volumes(&mut final_tracks);
 
         final_tracks.retain(|t| !t.notes.is_empty());
         if final_tracks.is_empty() {
@@ -5229,6 +5252,47 @@ mod tests {
         assert!(
             first_hit <= 0.15,
             "expected first drum hit aligned to Bar 1 (beat ~0.0), got beat {first_hit:.3}"
+        );
+    }
+
+    #[test]
+    fn single_stem_extract_helpers_generate_unique_dirs_and_bound_volume() {
+        let a = next_extract_job_dir_name();
+        let b = next_extract_job_dir_name();
+        assert_ne!(a, b, "same-millisecond extract job dirs must be unique");
+        assert!(a.starts_with("extract-"));
+
+        let mut pad_track = ParsedMidiTrack {
+            name: "Synth Pad".into(),
+            preset: "synth".into(),
+            is_drum: false,
+            bank: 0,
+            program: 89,
+            suggested_fx_preset: Some("lush-synth-space".into()),
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            default_hall_send: 34,
+            source_stem: Some("other".into()),
+            notes: vec![],
+            control_events: vec![],
+            default_volume: 92,
+            default_pan: 0,
+        };
+        let mut tracks = vec![pad_track.clone()];
+        pad_track.preset = "piano".into();
+        pad_track.default_volume = 92;
+        tracks.push(pad_track);
+        cap_single_stem_extracted_volumes(&mut tracks);
+        assert!(
+            tracks[0].default_volume <= 82,
+            "single-stem pad volume should be capped <= 82, got {}",
+            tracks[0].default_volume
+        );
+        assert!(
+            tracks[1].default_volume <= 84,
+            "single-stem melodic volume should be capped <= 84, got {}",
+            tracks[1].default_volume
         );
     }
 }

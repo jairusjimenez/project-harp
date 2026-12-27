@@ -1793,7 +1793,12 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 56..=63
                     if has_distorted_guitar
                         && (guitar_overlap_ratio >= 0.40
-                            || (matches!(tr.program, 56 | 59 | 62..=63) && median_pitch >= 56)) =>
+                            || (guitar_stem_profile.is_none()
+                                && matches!(tr.program, 56 | 59 | 62..=63)
+                                && median_pitch >= 56)
+                            || (guitar_overlap_ratio >= 0.25
+                                && matches!(tr.program, 56 | 59 | 62..=63)
+                                && median_pitch >= 56)) =>
                 {
                     // Any GM Brass (Trumpet, Trombone, Tuba, French Horn, Brass Section, Synth Brass)
                     // overlapping high-energy distorted guitar solo sections:
@@ -2365,6 +2370,18 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 if tr.is_drum || tr.preset != "brass" {
                     continue;
                 }
+                let chord_beats: Vec<f64> = tr
+                    .notes
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, n)| {
+                        tr.notes.iter().enumerate().any(|(j, o)| {
+                            j != *idx && (o.start_beat - n.start_beat).abs() <= 0.03
+                        })
+                    })
+                    .map(|(_, n)| n.start_beat)
+                    .collect();
+
                 tr.notes.retain_mut(|bn| {
                     let in_solo_window = lead_intervals.iter().any(|&(gs, ge, _)| {
                         bn.start_beat >= gs - solo_pad_beats && bn.start_beat <= ge + solo_pad_beats
@@ -2389,10 +2406,16 @@ pub fn enhance_ai_midi_tracks_with_stems(
                         return false;
                     }
                     if bn.pitch >= 55 {
+                        let is_chordal = chord_beats
+                            .iter()
+                            .any(|&cb| (cb - bn.start_beat).abs() <= 0.03);
                         let already_covered = lead_intervals.iter().any(|&(gs, _ge, gp)| {
                             (gs - bn.start_beat).abs() <= rescue_dedup_beats && gp == bn.pitch
+                        }) || rescued_lead_notes.iter().any(|rn| {
+                            (rn.start_beat - bn.start_beat).abs() <= rescue_dedup_beats
+                                && rn.pitch == bn.pitch
                         });
-                        if !already_covered {
+                        if !is_chordal && !already_covered {
                             rescued_lead_notes.push(bn.clone());
                         }
                         return false;
@@ -7080,6 +7103,127 @@ mod tests {
         assert!(
             brass_notes >= 6,
             "non-rock orchestral arrangement must preserve legitimate Brass Section, got {brass_notes}"
+        );
+    }
+
+    #[test]
+    fn hybrid_rock_orchestral_preserves_zero_overlap_brass_and_keeps_chordal_brass_out_of_lead_guitar() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let total_secs = 20usize; // 40 beats @ 120 BPM
+        let mut gtr_wav = vec![0.0f32; sr as usize * total_secs];
+        let mut other_wav = vec![0.35f32; sr as usize * total_secs];
+        // Guitar is ONLY active in 0..8s (beats 0..16), silent in 10..20s (beats 20..40)
+        for (i, s) in gtr_wav.iter_mut().enumerate().take(sr as usize * 8) {
+            *s = (std::f32::consts::TAU * 330.0 * (i as f32 / sr as f32)).sin() * 0.45;
+        }
+        for (i, s) in other_wav.iter_mut().enumerate() {
+            *s = (std::f32::consts::TAU * 440.0 * (i as f32 / sr as f32)).sin() * 0.35;
+        }
+        let mix_wav: Vec<f32> = gtr_wav
+            .iter()
+            .zip(other_wav.iter())
+            .map(|(a, b)| a + b)
+            .collect();
+        let mut map = StemDynamicsMap::from_mix_only(AudioDynamicsEnvelope::from_samples(&mix_wav, sr));
+        map.stems.insert("guitar".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&gtr_wav, sr)));
+        map.stems.insert("other".into(), StemAudioProfile::from_envelope(AudioDynamicsEnvelope::from_samples(&other_wav, sr)));
+
+        // Distorted lead guitar active during beats 0..14
+        let mut lead_gtr = make_test_track(
+            "Rock Electric Guitar",
+            "guitar",
+            false,
+            0,
+            30,
+            Some("guitar"),
+            Some("rock-lead-amp"),
+        );
+        lead_gtr.notes = (0..7)
+            .map(|i| TranscribedNote {
+                pitch: 67,
+                start_beat: i as f64 * 2.0,
+                duration_beats: 1.5,
+                velocity: 100,
+                label: "G4".into(),
+            })
+            .collect();
+
+        // Legitimate Trumpet fanfare during beats 24..38 (0% guitar stem overlap!)
+        let mut legit_trumpet = make_test_track(
+            "Trumpet",
+            "brass",
+            false,
+            0,
+            56,
+            Some("other"),
+            Some("epic-brass"),
+        );
+        legit_trumpet.notes = (0..8)
+            .map(|i| TranscribedNote {
+                pitch: 67 + (i % 3) as u8,
+                start_beat: 24.0 + i as f64 * 1.5,
+                duration_beats: 1.0,
+                velocity: 95,
+                label: "G4".into(),
+            })
+            .collect();
+
+        // Mixed Brass Section: 2 chord hits during guitar solo (beats 4, 8 -> 25% guitar overlap)
+        // + 6 notes during non-guitar orchestral bridge (beats 24..34 -> keeps track as brass after Step 1a)
+        let mut mixed_brass = make_test_track(
+            "Brass Section",
+            "brass",
+            false,
+            0,
+            61,
+            Some("other"),
+            Some("epic-brass"),
+        );
+        mixed_brass.notes = vec![
+            // Simultaneous 3-note chord at beat 4.0 during guitar solo (should NOT dump into lead guitar)
+            TranscribedNote { pitch: 58, start_beat: 4.0, duration_beats: 1.5, velocity: 90, label: "A#3".into() },
+            TranscribedNote { pitch: 62, start_beat: 4.0, duration_beats: 1.5, velocity: 90, label: "D4".into() },
+            TranscribedNote { pitch: 65, start_beat: 4.0, duration_beats: 1.5, velocity: 90, label: "F4".into() },
+            // Legitimate orchestral brass notes outside guitar solo (beats 24..34)
+            TranscribedNote { pitch: 55, start_beat: 24.0, duration_beats: 1.5, velocity: 95, label: "G3".into() },
+            TranscribedNote { pitch: 58, start_beat: 26.0, duration_beats: 1.5, velocity: 95, label: "A#3".into() },
+            TranscribedNote { pitch: 62, start_beat: 28.0, duration_beats: 1.5, velocity: 95, label: "D4".into() },
+            TranscribedNote { pitch: 55, start_beat: 30.0, duration_beats: 1.5, velocity: 95, label: "G3".into() },
+            TranscribedNote { pitch: 58, start_beat: 32.0, duration_beats: 1.5, velocity: 95, label: "A#3".into() },
+            TranscribedNote { pitch: 62, start_beat: 34.0, duration_beats: 1.5, velocity: 95, label: "D4".into() },
+        ];
+
+        let out = enhance_ai_midi_tracks_with_stems(
+            vec![lead_gtr, legit_trumpet, mixed_brass],
+            &map,
+            120.0,
+            0.0,
+            Some("G Minor"),
+        );
+
+        let surviving_trumpet = out
+            .iter()
+            .filter(|t| t.preset == "brass" && t.program == 56)
+            .map(|t| t.notes.len())
+            .sum::<usize>();
+        assert!(
+            surviving_trumpet >= 6,
+            "legitimate Trumpet with 0% guitar overlap must NOT be remapped away from Brass, got {surviving_trumpet}"
+        );
+
+        let rock_gtr = out
+            .iter()
+            .find(|t| t.preset == "guitar" && t.program == 30)
+            .expect("Rock Electric Guitar must exist");
+        let chord_at_beat_4 = rock_gtr
+            .notes
+            .iter()
+            .filter(|n| (n.start_beat - 4.0).abs() < 0.05)
+            .count();
+        assert!(
+            chord_at_beat_4 <= 1,
+            "Step 2c must NOT dump simultaneous brass chords into Rock Electric Guitar at beat 4.0, got {chord_at_beat_4} simultaneous notes"
         );
     }
 }

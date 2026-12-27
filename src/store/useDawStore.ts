@@ -21,6 +21,15 @@ import { liveRecordingBuffer } from "../lib/liveRecordingBuffer";
 import { playbackClock } from "../lib/playbackClock";
 import { DEFAULT_FX, DEFAULT_MIC, TRACK_PRESETS } from "../lib/presets";
 import {
+  clearTrackActiveContent,
+  effectiveTrackSidechainDuck,
+  formatHybridDisplayScore,
+  isExportableMidiTrack,
+  isTrackAudioActive,
+  isTrackMidiActive,
+} from "../lib/smartHybrid";
+export { isTrackAudioActive, isTrackMidiActive } from "../lib/smartHybrid";
+import {
   createBlankProject,
   getStarterTemplateById,
   type StarterTemplateId,
@@ -71,25 +80,12 @@ function loadSmartHybridThreshold(): number {
   try {
     if (typeof window === "undefined") return DEFAULT_SMART_HYBRID_THRESHOLD;
     const raw = window.localStorage.getItem(SMART_HYBRID_THRESHOLD_KEY);
-    if (!raw) return DEFAULT_SMART_HYBRID_THRESHOLD;
+    if (!raw || !raw.trim()) return DEFAULT_SMART_HYBRID_THRESHOLD;
     const parsed = Number(raw);
     return clampSmartHybridThreshold(parsed);
   } catch {
     return DEFAULT_SMART_HYBRID_THRESHOLD;
   }
-}
-
-/** True when a track should emit and edit MIDI notes (never true for Audio-active Smart Hybrid tracks). */
-export function isTrackMidiActive(track: Track): boolean {
-  if (track.hybridSourceMode === "audio") return false;
-  if (track.hybridSourceMode === "midi") return true;
-  return track.preset !== "mic" && track.preset !== "fx";
-}
-
-/** True when a track should emit and display its synced AudioClips (never true for MIDI-active Smart Hybrid tracks). */
-export function isTrackAudioActive(track: Track): boolean {
-  if (track.hybridSourceMode === "midi") return false;
-  return true;
 }
 
 /** Computes an audio clip's beat duration, locking to originalBpm when syncToBpm is enabled. */
@@ -449,7 +445,7 @@ function syncAllTrackMix(tracks: Track[]): void {
       track.pan,
       track.muted,
       track.solo,
-      track.sidechainDuck ?? 0,
+      effectiveTrackSidechainDuck(track),
       track.hallSend ?? 0
     );
   }
@@ -1252,7 +1248,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           solo: track.solo,
           fx: track.fx,
           sfzInstrumentId: midiActive ? (track.sfzInstrumentId ?? null) : null,
-          sidechainDuck: (track.sidechainDuck ?? 0) / 100,
+          sidechainDuck: effectiveTrackSidechainDuck(track) / 100,
           hallSend: (track.hallSend ?? 0) / 100,
           notes: midiActive
             ? track.notes.map((n) => ({
@@ -1435,6 +1431,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         projectName: res.project.name || "Untitled Beat",
         projectDir: res.folderPath,
         isDirty: false,
+        extractingStemTrackIds: {},
         past: [],
         future: [],
       });
@@ -1537,6 +1534,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       projectName: project.name,
       projectDir: null,
       isDirty: false,
+      extractingStemTrackIds: {},
       past: [],
       future: [],
     });
@@ -1670,15 +1668,16 @@ export const useDawStore = create<DawState>((set, get) => ({
             volume: 85,
             pan: 0,
             hallSend: 0,
-            fx: { ...DEFAULT_FX },
+            sidechainDuck: 0,
+            fx: { ...DEFAULT_FX, slots: [] },
           };
           const midiFx =
             parsedMidi && autoApplyFxForHybrid
               ? (parsedMidi.suggestedFxParams ??
                 (parsedMidi.suggestedFxPreset
                   ? buildFxParamsFromPreset(parsedMidi.suggestedFxPreset)
-                  : null) ?? { ...DEFAULT_FX })
-              : { ...DEFAULT_FX };
+                  : null) ?? { ...DEFAULT_FX, slots: [] })
+              : { ...DEFAULT_FX, slots: [] };
           const midiSnapshot: HybridStemSnapshot = {
             volume:
               typeof parsedMidi?.defaultVolume === "number"
@@ -1691,6 +1690,7 @@ export const useDawStore = create<DawState>((set, get) => ({
                 ? Math.max(-100, Math.min(100, parsedMidi.defaultPan))
                 : 0,
             hallSend: parsedMidi?.defaultHallSend ?? 0,
+            sidechainDuck: parsedMidi?.defaultSidechainDuck ?? 0,
             fx: midiFx,
           };
 
@@ -1707,13 +1707,14 @@ export const useDawStore = create<DawState>((set, get) => ({
             preset: resolvedPreset,
             instrumentId: inst.id,
             sfzInstrumentId: sfzId,
-            sidechainDuck: parsedMidi?.defaultSidechainDuck ?? 0,
+            sidechainDuck: activeSnap.sidechainDuck ?? 0,
             hallSend: activeSnap.hallSend,
             hybridSourceMode: startInMidi ? "midi" : "audio",
-            hybridMatchScore:
-              typeof stem.midiMatchScore === "number"
-                ? Math.round(stem.midiMatchScore)
-                : null,
+            hybridMatchScore: formatHybridDisplayScore(
+              stem.midiMatchScore,
+              startInMidi,
+              state.smartHybridThreshold
+            ),
             hybridInactiveSnapshot: inactiveSnap,
             midiChannel: channel,
             color: meta.color,
@@ -2127,13 +2128,15 @@ export const useDawStore = create<DawState>((set, get) => ({
             volume: t.volume,
             pan: t.pan,
             hallSend: t.hallSend ?? 0,
+            sidechainDuck: t.sidechainDuck ?? 0,
             fx: t.fx,
           };
           const audioSnap: HybridStemSnapshot = t.hybridInactiveSnapshot ?? {
             volume: 85,
             pan: 0,
             hallSend: 0,
-            fx: { ...DEFAULT_FX },
+            sidechainDuck: 0,
+            fx: { ...DEFAULT_FX, slots: [] },
           };
           return {
             ...t,
@@ -2142,6 +2145,7 @@ export const useDawStore = create<DawState>((set, get) => ({
             volume: audioSnap.volume,
             pan: audioSnap.pan,
             hallSend: audioSnap.hallSend,
+            sidechainDuck: audioSnap.sidechainDuck ?? 0,
             fx: audioSnap.fx,
           };
         });
@@ -2167,13 +2171,15 @@ export const useDawStore = create<DawState>((set, get) => ({
             volume: t.volume,
             pan: t.pan,
             hallSend: t.hallSend ?? 0,
+            sidechainDuck: t.sidechainDuck ?? 0,
             fx: t.fx,
           };
           const midiSnap: HybridStemSnapshot = t.hybridInactiveSnapshot ?? {
             volume: 80,
             pan: 0,
             hallSend: 0,
-            fx: { ...DEFAULT_FX },
+            sidechainDuck: 0,
+            fx: { ...DEFAULT_FX, slots: [] },
           };
           return {
             ...t,
@@ -2182,6 +2188,7 @@ export const useDawStore = create<DawState>((set, get) => ({
             volume: midiSnap.volume,
             pan: midiSnap.pan,
             hallSend: midiSnap.hallSend,
+            sidechainDuck: midiSnap.sidechainDuck ?? 0,
             fx: midiSnap.fx,
           };
         });
@@ -2259,6 +2266,11 @@ export const useDawStore = create<DawState>((set, get) => ({
           ? Math.max(-100, Math.min(100, primary.defaultPan))
           : 0;
 
+      // Abort silently if track was deleted or user opened another project/template mid-extraction
+      if (!get().tracks.some((t) => t.id === trackId)) {
+        return;
+      }
+
       set((state) => {
         const nextTracks = state.tracks.map((t) => {
           if (t.id !== trackId) return t;
@@ -2266,6 +2278,7 @@ export const useDawStore = create<DawState>((set, get) => ({
             volume: t.volume,
             pan: t.pan,
             hallSend: t.hallSend ?? 0,
+            sidechainDuck: t.sidechainDuck ?? 0,
             fx: t.fx,
           };
           return {
@@ -2276,6 +2289,7 @@ export const useDawStore = create<DawState>((set, get) => ({
             sidechainDuck: primary.defaultSidechainDuck ?? 0,
             hallSend: primary.defaultHallSend ?? 0,
             hybridSourceMode: "midi" as const,
+            hybridMatchScore: null,
             hybridInactiveSnapshot: prevAudioSnap,
             volume: midiVol,
             pan: midiPan,
@@ -2440,7 +2454,7 @@ export const useDawStore = create<DawState>((set, get) => ({
     const state = get();
     const anySolo = state.tracks.some((t) => t.solo);
     const midiTracks = state.tracks
-      .filter((t) => t.notes.length > 0 && !t.muted && (!anySolo || t.solo))
+      .filter((t) => isExportableMidiTrack(t, anySolo))
       .map((t) => {
         const inst = getInstrumentById(t.instrumentId);
         return {
@@ -2610,7 +2624,7 @@ export const useDawStore = create<DawState>((set, get) => ({
     if (entries.length === 0) return;
     set((state) => {
       const track = state.tracks.find((t) => t.id === trackId);
-      if (!track) return state;
+      if (!track || !isTrackMidiActive(track)) return state;
       const inst = getInstrumentById(track.instrumentId);
 
       const maxBeats =
@@ -2654,7 +2668,7 @@ export const useDawStore = create<DawState>((set, get) => ({
   addQuickNote: (trackId, rawBeat) => {
     const state = get();
     const track = state.tracks.find((t) => t.id === trackId);
-    if (!track || track.preset === "mic" || track.preset === "fx") return;
+    if (!track || !isTrackMidiActive(track)) return;
     const inst = getInstrumentById(track.instrumentId);
     const pitch = inst.isDrum ? 36 : (track.octave + 1) * 12;
     const dur = inst.isDrum ? 0.25 : 1.0;
@@ -2908,9 +2922,7 @@ export const useDawStore = create<DawState>((set, get) => ({
   clearTrackNotes: (trackId) => {
     set((state) => {
       const nextTracks = state.tracks.map((t) =>
-        t.id === trackId
-          ? { ...t, notes: [], controlEvents: [], audioClips: [] }
-          : t
+        t.id === trackId ? clearTrackActiveContent(t) : t
       );
       syncSequencer(nextTracks);
       return {

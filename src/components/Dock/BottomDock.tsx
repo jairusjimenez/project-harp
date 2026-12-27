@@ -284,7 +284,7 @@ export function BottomDock() {
           </div>
         ) : selectedTrack.preset === "mic" ? (
           <MicStripDock track={selectedTrack} />
-        ) : selectedTrack.preset === "fx" ? (
+        ) : !isInstrumentTrack ? (
           <FxRackDock track={selectedTrack} />
         ) : instrument?.isDrum ? (
           <DrumPadsDock track={selectedTrack} />

@@ -232,57 +232,6 @@ export const TrackHeader = memo(function TrackHeader({
             </div>
           )}
 
-          {isHybridTrack && onToggleHybridMode && (
-            <button
-              type="button"
-              disabled={isExtractingMidi}
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleHybridMode(track.id);
-              }}
-              title={
-                track.hybridSourceMode === "midi"
-                  ? `Playing editable MIDI${
-                      track.hybridMatchScore != null
-                        ? ` (${Math.round(track.hybridMatchScore)}% audio match)`
-                        : ""
-                    } — click to switch to synced Audio Stem`
-                  : isExtractingMidi
-                    ? "Extracting editable MIDI from this stem..."
-                    : `Playing synced Audio Stem${
-                        track.hybridMatchScore != null
-                          ? ` (MIDI match ${Math.round(track.hybridMatchScore)}%)`
-                          : ""
-                      } — click to switch to editable MIDI`
-              }
-              aria-label={
-                track.hybridSourceMode === "midi"
-                  ? `Switch ${track.name} to Audio Stem`
-                  : `Switch ${track.name} to editable MIDI`
-              }
-              className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold tracking-tight shrink-0 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
-                track.hybridSourceMode === "midi"
-                  ? "bg-[#34D399]/18 hover:bg-[#34D399]/30 border-[#34D399]/50 text-[#A7F3D0]"
-                  : "bg-[#38BDF8]/16 hover:bg-[#38BDF8]/28 border-[#38BDF8]/45 text-[#BAE6FD]"
-              }`}
-            >
-              {isExtractingMidi ? (
-                <>
-                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                  <span>Extracting...</span>
-                </>
-              ) : track.hybridSourceMode === "midi" ? (
-                <span>
-                  {track.hybridMatchScore != null
-                    ? `MIDI • ${Math.round(track.hybridMatchScore)}%`
-                    : "MIDI"}
-                </span>
-              ) : (
-                <span>Audio Stem</span>
-              )}
-            </button>
-          )}
-
           {activeFxCount > 0 && (
             <button
               type="button"
@@ -409,8 +358,59 @@ export const TrackHeader = memo(function TrackHeader({
         </div>
       </div>
 
-      {/* Row 2: Instrument/Mic Picker + Wide Volume Slider + Pan Knob */}
-      <div className="flex items-center gap-2 pl-1">
+      {/* Row 2: Smart Hybrid Audio/MIDI Toggle + Instrument/Mic Picker + Volume + Pan */}
+      <div className="flex items-center gap-1.5 pl-1">
+        {isHybridTrack && onToggleHybridMode && (
+          <button
+            type="button"
+            disabled={isExtractingMidi}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleHybridMode(track.id);
+            }}
+            title={
+              track.hybridSourceMode === "midi"
+                ? `Playing editable MIDI${
+                    track.hybridMatchScore != null
+                      ? ` (${Math.round(track.hybridMatchScore)}% audio match)`
+                      : ""
+                  } — click to switch to synced Audio Stem`
+                : isExtractingMidi
+                  ? "Extracting editable MIDI from this stem..."
+                  : `Playing synced Audio Stem${
+                      track.hybridMatchScore != null
+                        ? ` (MIDI match ${Math.round(track.hybridMatchScore)}%)`
+                        : ""
+                    } — click to switch to editable MIDI`
+            }
+            aria-label={
+              track.hybridSourceMode === "midi"
+                ? `Switch ${track.name} to Audio Stem`
+                : `Switch ${track.name} to editable MIDI`
+            }
+            className={`h-7 px-2 rounded border text-[10px] font-semibold tracking-tight shrink-0 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
+              track.hybridSourceMode === "midi"
+                ? "bg-[#34D399]/18 hover:bg-[#34D399]/30 border-[#34D399]/50 text-[#A7F3D0]"
+                : "bg-[#38BDF8]/16 hover:bg-[#38BDF8]/28 border-[#38BDF8]/45 text-[#BAE6FD]"
+            }`}
+          >
+            {isExtractingMidi ? (
+              <>
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Extracting...</span>
+              </>
+            ) : track.hybridSourceMode === "midi" ? (
+              <span>
+                {track.hybridMatchScore != null
+                  ? `MIDI • ${Math.round(track.hybridMatchScore)}%`
+                  : "MIDI"}
+              </span>
+            ) : (
+              <span>Audio Stem</span>
+            )}
+          </button>
+        )}
+
         {isInstrumentTrack ? (
           <InstrumentPicker
             compact
@@ -441,11 +441,7 @@ export const TrackHeader = memo(function TrackHeader({
               </option>
             ))}
           </select>
-        ) : isHybridTrack ? (
-          <span className="text-[10.5px] text-[#8F99AB] px-1.5 py-0.5 rounded bg-[#121418] border border-[#2E3442] truncate shrink-0">
-            Synced Audio
-          </span>
-        ) : track.audioClips.length > 0 && onExtractMidi ? (
+        ) : isHybridTrack ? null : track.audioClips.length > 0 && onExtractMidi ? (
           <button
             type="button"
             disabled={isExtractingMidi}

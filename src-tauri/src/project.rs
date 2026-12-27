@@ -106,6 +106,8 @@ pub struct ProjectHybridStemSnapshot {
     #[serde(default)]
     pub hall_send: f32,
     #[serde(default)]
+    pub sidechain_duck: f32,
+    #[serde(default)]
     pub fx: FxParams,
 }
 
@@ -935,6 +937,7 @@ mod tests {
             volume: 85.0,
             pan: 0.0,
             hall_send: 0.0,
+            sidechain_duck: 26.0,
             fx: FxParams::default(),
         });
         let json = serde_json::to_string(&hybrid).expect("serialize smart hybrid track");
@@ -945,5 +948,12 @@ mod tests {
         let snap = rt.hybrid_inactive_snapshot.expect("snapshot preserved");
         assert!((snap.volume - 85.0).abs() < 1e-4);
         assert_eq!(snap.hall_send, 0.0);
+        assert!((snap.sidechain_duck - 26.0).abs() < 1e-4);
+
+        // Legacy snapshot without sidechainDuck defaults cleanly to 0.0
+        let legacy_snap: ProjectHybridStemSnapshot =
+            serde_json::from_str(r#"{"volume":85,"pan":0,"hallSend":0,"fx":{}}"#)
+                .expect("legacy snapshot");
+        assert_eq!(legacy_snap.sidechain_duck, 0.0);
     }
 }

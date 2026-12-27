@@ -224,6 +224,7 @@ export interface HybridStemSnapshot {
   volume: number;
   pan: number;
   hallSend: number;
+  sidechainDuck?: number;
   fx: FxParams;
 }
 

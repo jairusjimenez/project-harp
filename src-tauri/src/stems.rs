@@ -130,6 +130,27 @@ pub fn clamp_smart_hybrid_threshold(raw: f32) -> f32 {
     }
 }
 
+/// Rounds a Smart Hybrid confidence score to 1 decimal place while guaranteeing that a
+/// sub-threshold score (`default_to_midi == false`) never rounds up to `>= threshold`.
+pub fn round_smart_hybrid_display_score(
+    raw_score: f32,
+    default_to_midi: bool,
+    threshold: f32,
+) -> f32 {
+    if !raw_score.is_finite() {
+        return 0.0;
+    }
+    let clamped = raw_score.clamp(0.0, 100.0);
+    let rounded = (clamped * 10.0).round() / 10.0;
+    if !default_to_midi {
+        let safe_thresh = clamp_smart_hybrid_threshold(threshold);
+        let max_below = (((safe_thresh * 10.0).floor() - 1.0).max(0.0)) / 10.0;
+        rounded.min(max_below)
+    } else {
+        rounded
+    }
+}
+
 /// Selects the primary editable `ParsedMidiTrack` representing a single Demucs stem in Smart Hybrid
 /// mode (picking the non-empty track with the most notes, merging split bass sub-tracks back into
 /// one unified bass track using the voice with longest total note duration, and always returning
@@ -253,7 +274,8 @@ pub fn evaluate_smart_hybrid_candidate(
         bpm,
     );
     let default_to_midi = score.should_use_midi(stem_kind, safe_threshold);
-    let rounded_score = (score.overall_score * 10.0).round() / 10.0;
+    let rounded_score =
+        round_smart_hybrid_display_score(score.overall_score, default_to_midi, safe_threshold);
     (Some(rounded_score), default_to_midi, Some(track))
 }
 
@@ -5631,6 +5653,17 @@ mod tests {
         assert!((clamp_smart_hybrid_threshold(10.0) - 50.0).abs() < 1e-5);
         assert!((clamp_smart_hybrid_threshold(82.0) - 82.0).abs() < 1e-5);
         assert!((clamp_smart_hybrid_threshold(105.0) - 99.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn smart_hybrid_display_score_never_rounds_sub_threshold_up_to_threshold() {
+        // Sub-threshold scores like 81.96 or 81.55 with threshold 82.0 must stay strictly < 82.0
+        assert!(round_smart_hybrid_display_score(81.96, false, 82.0) < 82.0);
+        assert!(round_smart_hybrid_display_score(81.55, false, 82.0) < 82.0);
+        assert!((round_smart_hybrid_display_score(81.96, false, 82.0) - 81.9).abs() < 1e-4);
+        // Passing scores round normally to 1 decimal
+        assert!((round_smart_hybrid_display_score(82.04, true, 82.0) - 82.0).abs() < 1e-4);
+        assert!((round_smart_hybrid_display_score(87.58, true, 82.0) - 87.6).abs() < 1e-4);
     }
 
     #[test]

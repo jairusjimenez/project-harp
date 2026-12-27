@@ -1,6 +1,6 @@
 [package]
 name = "project-harp"
-version = "1.3.0"
+version = "1.4.0"
 description = "Project Harp — Beginner-friendly beat-making studio"
 authors = ["Project Harp"]
 edition = "2021"

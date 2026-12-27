@@ -59,6 +59,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
   const setActiveDockTab = useDawStore((s) => s.setActiveDockTab);
   const showToast = useDawStore((s) => s.showToast);
   const soundfont = useDawStore((s) => s.soundfont);
+  const smartHybridThreshold = useDawStore((s) => s.smartHybridThreshold);
 
   const [sourceTab, setSourceTab] = useState<SourceTab>("file");
   const [selectedFilePath, setSelectedFilePath] = useState<string>("");
@@ -255,6 +256,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
             detectBpmAndMidi: false,
             drumAndBassBoost,
             autoApplyFx,
+            smartHybridThreshold,
           }
         : {
             source: { kind: "url" as const, url: urlInput.trim() },
@@ -262,6 +264,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
             detectBpmAndMidi: false,
             drumAndBassBoost,
             autoApplyFx,
+            smartHybridThreshold,
           };
 
     setRunning(true);
@@ -270,7 +273,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
       percent: 2,
       message: usesAiMidi
         ? "Starting AI multi-track MIDI transcription..."
-        : "Starting Hybrid stem separation & beat analysis...",
+        : "Starting Smart Hybrid stem separation, MIDI scoring & beat alignment...",
       logLine: null,
     });
 
@@ -514,14 +517,14 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="text-xs font-semibold text-[#F1F4F9] flex items-center gap-1.5">
                       <Layers className="w-3.5 h-3.5 text-[#38BDF8]" />
-                      <span>Hybrid Mode</span>
+                      <span>Smart Hybrid</span>
                     </span>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#38BDF8]/20 text-[#BAE6FD] font-semibold">
-                      Recommended — Best Sound
+                      Recommended
                     </span>
                   </div>
                   <p className="mt-1.5 text-[11px] leading-relaxed text-[#9BA5B8]">
-                    Loads separated Demucs <code className="text-[#E2E8F0]">.wav</code> stems synced to BPM, Key &amp; Bar 1 via StretchCache. Click <strong className="text-[#F1F4F9]">Extract MIDI</strong> on any stem track anytime.
+                    Auto-activates editable MIDI for high-confidence stems (≥ {smartHybridThreshold}%) and keeps synced Demucs Audio Stems for vocals &amp; complex parts. Toggle any track Audio ↔ MIDI in 1 click.
                   </p>
                 </button>
 
@@ -538,7 +541,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="text-xs font-semibold text-[#F1F4F9] flex items-center gap-1.5">
                       <Wand2 className="w-3.5 h-3.5 text-[#C4B5FD]" />
-                      <span>Full MIDI Mode</span>
+                      <span>Full MIDI</span>
                     </span>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#A78BFA]/20 text-[#DDD6FE] font-semibold">
                       Fully Editable
@@ -830,7 +833,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
                     ? "Import MIDI Tracks"
                     : stemMode === "full_midi"
                       ? "Convert to Full MIDI"
-                      : "Import Hybrid Stems"}
+                      : "Import Smart Hybrid"}
                 </span>
               </button>
             </>

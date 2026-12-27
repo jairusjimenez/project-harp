@@ -32,7 +32,10 @@ import {
   type KeybindCategory,
   type KeyBinding,
 } from "../lib/keybinds";
-import { useDawStore } from "../store/useDawStore";
+import {
+  DEFAULT_SMART_HYBRID_THRESHOLD,
+  useDawStore,
+} from "../store/useDawStore";
 import { useKeybindStore } from "../store/useKeybindStore";
 import { usePluginsStore } from "../store/usePluginsStore";
 import type { AudioCacheStats } from "../types/daw";
@@ -84,6 +87,8 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const projectDir = useDawStore((s) => s.projectDir);
   const showToast = useDawStore((s) => s.showToast);
+  const smartHybridThreshold = useDawStore((s) => s.smartHybridThreshold);
+  const setSmartHybridThreshold = useDawStore((s) => s.setSmartHybridThreshold);
   const packStorage = usePluginsStore((s) => s.packStorage);
   const refreshSfzPacks = usePluginsStore((s) => s.refreshSfzPacks);
   const changePackStorageDir = usePluginsStore((s) => s.changePackStorageDir);
@@ -492,6 +497,55 @@ export function SettingsModal({
               >
                 Change Pack Folder…
               </button>
+            </div>
+
+            <div className="rounded-xl bg-[#1D212C] border border-[#2C3344] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sliders className="w-4 h-4 text-[#34D399]" />
+                  <span className="font-semibold text-sm text-[#F1F4F9]">
+                    Smart Hybrid Import
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded bg-[#34D399]/18 border border-[#34D399]/45 text-xs tabular-nums font-semibold text-[#A7F3D0]">
+                    {smartHybridThreshold}%
+                  </span>
+                  {smartHybridThreshold !== DEFAULT_SMART_HYBRID_THRESHOLD && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSmartHybridThreshold(DEFAULT_SMART_HYBRID_THRESHOLD)
+                      }
+                      className="h-6 px-2 rounded bg-[#232732] hover:bg-[#2E3442] border border-[#3D4557] text-[10.5px] font-medium text-[#C9D1DF] flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-2.5 h-2.5" />
+                      <span>Reset ({DEFAULT_SMART_HYBRID_THRESHOLD}%)</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="text-xs text-[#8F99AB] leading-relaxed">
+                MIDI confidence gate threshold. Stems whose MIDI transcription
+                matches their audio at or above{" "}
+                <strong className="text-[#E2E8F0]">{smartHybridThreshold}%</strong>{" "}
+                open as editable MIDI automatically; lower-scoring stems and
+                Vocals stay as synced Audio Stems (toggleable anytime in 1 click).
+              </p>
+              <div className="flex items-center gap-3">
+                <span className="text-[10.5px] tabular-nums text-[#8F99AB]">50%</span>
+                <input
+                  type="range"
+                  min={50}
+                  max={99}
+                  step={1}
+                  value={smartHybridThreshold}
+                  aria-label="Smart Hybrid MIDI confidence threshold"
+                  onChange={(e) => setSmartHybridThreshold(Number(e.target.value))}
+                  className="studio-slider flex-1"
+                />
+                <span className="text-[10.5px] tabular-nums text-[#8F99AB]">99%</span>
+              </div>
             </div>
           </div>
         ) : (

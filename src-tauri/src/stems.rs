@@ -49,7 +49,7 @@ use futures_util::StreamExt;
 #[cfg(desktop)]
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 #[cfg(desktop)]
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 #[cfg(desktop)]
 use tokio::process::Command;
 
@@ -521,6 +521,23 @@ impl SongImportManager {
         #[cfg(not(desktop))]
         let _ = pid_opt;
     }
+
+    pub async fn cancel_async(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let pid_opt = self.active_pid.lock().ok().and_then(|mut g| g.take());
+        #[cfg(desktop)]
+        if let Some(pid) = pid_opt {
+            let _ = tokio::task::spawn_blocking(move || kill_process_tree(pid)).await;
+        }
+        #[cfg(not(desktop))]
+        let _ = pid_opt;
+    }
+}
+
+impl Drop for SongImportManager {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 /// Separate cancellation & lifecycle guard for the one-click AI MIDI Engine installer
@@ -568,6 +585,10 @@ impl AiMidiInstallManager {
 
     pub fn cancel(&self) {
         self.inner.cancel();
+    }
+
+    pub async fn cancel_async(&self) {
+        self.inner.cancel_async().await;
     }
 }
 
@@ -780,7 +801,7 @@ fn sanitize_audio_extension(raw: Option<&str>) -> &'static str {
 }
 
 #[cfg(all(desktop, target_os = "windows"))]
-fn kill_process_tree(pid: u32) {
+pub(crate) fn kill_process_tree(pid: u32) {
     use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -789,7 +810,7 @@ fn kill_process_tree(pid: u32) {
 }
 
 #[cfg(all(desktop, not(target_os = "windows")))]
-fn kill_process_tree(pid: u32) {
+pub(crate) fn kill_process_tree(pid: u32) {
     // Kill the entire process group first (requires `.process_group(0)` on spawn),
     // then fall back to the direct PID in case the process was not a group leader.
     let _ = std::process::Command::new("kill")
@@ -798,6 +819,80 @@ fn kill_process_tree(pid: u32) {
     let _ = std::process::Command::new("kill")
         .args(["-9", &pid.to_string()])
         .output();
+}
+
+/// Runs the bundled `ffmpeg` sidecar via `.spawn()`, tracks its PID, enforces `timeout`,
+/// and terminates the entire process tree on timeout so zombie `ffmpeg` processes cannot leak.
+#[cfg(desktop)]
+pub(crate) async fn run_ffmpeg_sidecar_with_timeout(
+    app: &AppHandle,
+    args: &[&str],
+    timeout: Duration,
+    label: &str,
+) -> Result<(), String> {
+    let (mut rx, child) = app
+        .shell()
+        .sidecar("ffmpeg")
+        .map_err(|e| format!("FFmpeg sidecar unavailable: {e}"))?
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("Failed to start FFmpeg sidecar ({label}): {e}"))?;
+
+    let child_pid = child.pid();
+    let mut stderr_tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
+    let mut exit_code: Option<i32> = None;
+
+    let drain_res = tokio::time::timeout(timeout, async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stderr(bytes) => {
+                    let line = String::from_utf8_lossy(&bytes).trim().to_string();
+                    if !line.is_empty() {
+                        push_stderr_tail(&mut stderr_tail, line);
+                    }
+                }
+                CommandEvent::Error(err) => {
+                    push_stderr_tail(&mut stderr_tail, err);
+                }
+                CommandEvent::Terminated(payload) => {
+                    exit_code = payload.code;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    if drain_res.is_err() {
+        kill_process_tree(child_pid);
+        return Err(format!("FFmpeg {label} timed out."));
+    }
+    if exit_code != Some(0) {
+        let stderr = join_stderr_tail(&stderr_tail);
+        return Err(format!(
+            "FFmpeg {label} failed: {}",
+            if stderr.is_empty() {
+                "Unknown FFmpeg error"
+            } else {
+                &stderr
+            }
+        ));
+    }
+    Ok(())
+}
+
+/// Drains a spawned reader task with a bounded 2-second grace period after child exit
+/// so a detached descendant that inherited pipe handles can never deadlock the parent.
+#[cfg(desktop)]
+async fn join_reader_bounded<T: Default>(mut handle: tokio::task::JoinHandle<T>) -> T {
+    match tokio::time::timeout(Duration::from_secs(2), &mut handle).await {
+        Ok(Ok(val)) => val,
+        _ => {
+            handle.abort();
+            T::default()
+        }
+    }
 }
 
 fn emit_progress(
@@ -1479,15 +1574,50 @@ pub fn build_adtof_uvx_args() -> Vec<String> {
 }
 
 #[cfg(desktop)]
-pub fn detect_cuda_gpu() -> Option<String> {
-    let mut cmd = std::process::Command::new("nvidia-smi");
-    cmd.args(["--query-gpu=name", "--format=csv,noheader"]);
+fn run_probe_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd.output().ok()?;
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    kill_process_tree(pid);
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                kill_process_tree(pid);
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(desktop)]
+pub fn detect_cuda_gpu() -> Option<String> {
+    let output = run_probe_command_with_timeout(
+        "nvidia-smi",
+        &["--query-gpu=name", "--format=csv,noheader"],
+        Duration::from_secs(5),
+    )?;
     if !output.status.success() {
         return None;
     }
@@ -1509,14 +1639,7 @@ fn ytdlp_binary_name() -> &'static str {
 
 #[cfg(desktop)]
 fn which_exists(program: &str, args: &[&str]) -> bool {
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.output()
+    run_probe_command_with_timeout(program, args, Duration::from_secs(5))
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -1572,13 +1695,9 @@ fn resolve_demucs_runner() -> Option<DemucsRunner> {
 
 #[cfg(desktop)]
 async fn probe_ffmpeg_ready(app: &AppHandle) -> bool {
-    let Ok(cmd) = app.shell().sidecar("ffmpeg") else {
-        return false;
-    };
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), cmd.args(["-version"]).output()).await,
-        Ok(Ok(out)) if out.status.success()
-    )
+    run_ffmpeg_sidecar_with_timeout(app, &["-version"], Duration::from_secs(5), "version probe")
+        .await
+        .is_ok()
 }
 
 pub async fn check_song_import_tools(app: AppHandle) -> SongImportToolsStatus {
@@ -1957,7 +2076,8 @@ async fn download_via_ytdlp(
     .env("PYTHONUTF8", "1")
     .env("PYTHONIOENCODING", "utf-8")
     .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1977,28 +2097,20 @@ async fn download_via_ytdlp(
     let stderr_task = tokio::spawn(async move {
         let mut tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
         if let Some(err) = stderr {
-            let mut reader = BufReader::new(err);
-            let mut buf = Vec::new();
-            while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let line = String::from_utf8_lossy(&buf).trim().to_string();
-                buf.clear();
-                if !line.is_empty() {
-                    push_stderr_tail(&mut tail, line.clone());
-                    let pct = parse_ytdlp_progress(&line)
-                        .map(|p| 6.0 + p * 0.18)
-                        .unwrap_or(14.0);
-                    emit_progress(
-                        &app_err,
-                        "downloading",
-                        pct,
-                        "Downloading audio from link...",
-                        Some(line),
-                    );
-                }
-            }
+            stream_process_lines(err, |line| {
+                push_stderr_tail(&mut tail, line.clone());
+                let pct = parse_ytdlp_progress(&line)
+                    .map(|p| 6.0 + p * 0.18)
+                    .unwrap_or(14.0);
+                emit_progress(
+                    &app_err,
+                    "downloading",
+                    pct,
+                    "Downloading audio from link...",
+                    Some(line),
+                );
+            })
+            .await;
         }
         join_stderr_tail(&tail)
     });
@@ -2008,13 +2120,7 @@ async fn download_via_ytdlp(
         let mut detected_title: Option<String> = None;
         let mut downloaded_path: Option<PathBuf> = None;
         if let Some(out) = stdout {
-            let mut reader = BufReader::new(out);
-            let mut buf = Vec::new();
-            while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let line = String::from_utf8_lossy(&buf);
+            stream_process_lines(out, |line| {
                 let trimmed = line.trim();
                 if let Some(title) = trimmed.strip_prefix("TITLE:") {
                     detected_title = Some(sanitize_slug(title));
@@ -2029,8 +2135,8 @@ async fn download_via_ytdlp(
                 } else if !trimmed.is_empty() && Path::new(trimmed).is_file() {
                     downloaded_path = Some(PathBuf::from(trimmed));
                 }
-                buf.clear();
-            }
+            })
+            .await;
         }
         (detected_title, downloaded_path)
     });
@@ -2045,13 +2151,15 @@ async fn download_via_ytdlp(
             if let Some(pid) = child_pid {
                 kill_process_tree(pid);
             }
-            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             return Err("yt-dlp timed out while downloading audio.".to_string());
         }
     };
 
-    let (detected_title, downloaded_path) = stdout_task.await.unwrap_or((None, None));
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    let (detected_title, downloaded_path) = join_reader_bounded(stdout_task).await;
+    let stderr_tail = join_reader_bounded(stderr_task).await;
 
     if manager.is_cancelled() {
         return Err("Import cancelled.".to_string());
@@ -2269,7 +2377,8 @@ async fn invoke_demucs_once(
         .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
         // Discard stdout so Demucs/PyTorch cannot deadlock on an unread pipe buffer.
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -2288,41 +2397,28 @@ async fn invoke_demucs_once(
     let stderr_task = tokio::spawn(async move {
         let mut tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
         if let Some(err) = stderr {
-            // Read by bytes/chunks because tqdm emits `\r` carriage returns without `\n`.
-            let mut reader = BufReader::new(err);
-            let mut buf = Vec::new();
-            while let Ok(n) = reader.read_until(b'\r', &mut buf).await {
-                if n == 0 {
-                    break;
+            stream_process_lines(err, |trimmed| {
+                push_stderr_tail(&mut tail, trimmed.clone());
+                if let Some(pct) = parse_demucs_progress(&trimmed) {
+                    let overall = progress.base + (pct / 100.0) * progress.span;
+                    emit_progress(
+                        &app_err,
+                        "separating",
+                        overall,
+                        format!("Separating stems ({pct:.0}%)..."),
+                        Some(trimmed),
+                    );
+                } else {
+                    emit_progress(
+                        &app_err,
+                        "separating",
+                        progress.base + progress.span * 0.1,
+                        "Separating stems with Demucs...",
+                        Some(trimmed),
+                    );
                 }
-                let text = String::from_utf8_lossy(&buf).to_string();
-                buf.clear();
-                for subline in text.split('\n') {
-                    let trimmed = subline.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    push_stderr_tail(&mut tail, trimmed.to_string());
-                    if let Some(pct) = parse_demucs_progress(trimmed) {
-                        let overall = progress.base + (pct / 100.0) * progress.span;
-                        emit_progress(
-                            &app_err,
-                            "separating",
-                            overall,
-                            format!("Separating stems ({pct:.0}%)..."),
-                            Some(trimmed.to_string()),
-                        );
-                    } else {
-                        emit_progress(
-                            &app_err,
-                            "separating",
-                            progress.base + progress.span * 0.1,
-                            "Separating stems with Demucs...",
-                            Some(trimmed.to_string()),
-                        );
-                    }
-                }
-            }
+            })
+            .await;
         }
         join_stderr_tail(&tail)
     });
@@ -2337,11 +2433,12 @@ async fn invoke_demucs_once(
             if let Some(pid) = child_pid {
                 kill_process_tree(pid);
             }
-            let _ = child.wait().await;
+            stderr_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             return Err("Demucs stem separation timed out.".to_string());
         }
     };
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    let stderr_tail = join_reader_bounded(stderr_task).await;
 
     if manager.is_cancelled() {
         return Err("Import cancelled.".to_string());
@@ -2383,7 +2480,8 @@ async fn invoke_yourmt3_once(
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUNBUFFERED", "1")
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -2521,13 +2619,15 @@ async fn invoke_yourmt3_once(
             if let Some(pid) = child_pid {
                 kill_process_tree(pid);
             }
-            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             return Err("YourMT3+ MIDI transcription timed out.".to_string());
         }
     };
 
-    let _ = stdout_task.await;
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    join_reader_bounded(stdout_task).await;
+    let stderr_tail = join_reader_bounded(stderr_task).await;
 
     if manager.is_cancelled() {
         return Err(if is_install {
@@ -2625,11 +2725,12 @@ async fn await_child_with_timeout(
     out_task: tokio::task::JoinHandle<()>,
     err_task: tokio::task::JoinHandle<()>,
 ) -> Result<std::process::ExitStatus, String> {
+    let child_pid = child.id();
     let wait_res = tokio::time::timeout(timeout, child.wait()).await;
     match wait_res {
         Ok(Ok(st)) => {
-            let _ = out_task.await;
-            let _ = err_task.await;
+            join_reader_bounded(out_task).await;
+            join_reader_bounded(err_task).await;
             Ok(st)
         }
         Ok(Err(e)) => {
@@ -2638,9 +2739,14 @@ async fn await_child_with_timeout(
             Err(format!("Basic Pitch process error: {e}"))
         }
         Err(_) => {
-            let _ = child.kill().await;
+            if let Some(pid) = child_pid {
+                kill_process_tree(pid);
+            } else {
+                let _ = child.kill().await;
+            }
             out_task.abort();
             err_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             Err("Basic Pitch timed out".to_string())
         }
     }
@@ -2663,6 +2769,7 @@ async fn invoke_basic_pitch_guitar(
         .unwrap_or_else(|| Path::new("."))
         .join(format!("bp_out_{}", timestamp_ms()));
     std::fs::create_dir_all(&bp_out_dir).map_err(|e| e.to_string())?;
+    let _bp_out_guard = TempDirGuard(bp_out_dir.clone());
 
     let is_install = event_channel == AI_MIDI_INSTALL_PROGRESS_EVENT;
     let mut cmd = Command::new("uvx");
@@ -2678,7 +2785,8 @@ async fn invoke_basic_pitch_guitar(
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUNBUFFERED", "1")
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -2709,39 +2817,47 @@ async fn invoke_basic_pitch_guitar(
         None
     };
 
-    let stderr_lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let stderr_lines = Arc::new(std::sync::Mutex::new(VecDeque::<String>::with_capacity(
+        STDERR_TAIL_LINES,
+    )));
     let app_out = app.clone();
     let last_out_ref = Arc::clone(&last_output_ms);
     let out_task = tokio::spawn(async move {
         if let Some(s) = stdout {
-            let mut lines = BufReader::new(s).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim().to_string();
-                if !trimmed.is_empty() {
-                    last_out_ref.store(now_epoch_ms_u64(), Ordering::Relaxed);
-                    if is_install {
-                        emit_ai_install_progress(&app_out, "installing", progress_pct, "Preparing Basic Pitch ONNX...", Some(trimmed));
-                    } else {
-                        emit_progress(&app_out, "transcribing", progress_pct, "Transcribing isolated guitar with Basic Pitch...", Some(trimmed));
-                    }
+            stream_process_lines(s, |trimmed| {
+                last_out_ref.store(now_epoch_ms_u64(), Ordering::Relaxed);
+                if is_install {
+                    emit_ai_install_progress(
+                        &app_out,
+                        "installing",
+                        progress_pct,
+                        "Preparing Basic Pitch ONNX...",
+                        Some(trimmed),
+                    );
+                } else {
+                    emit_progress(
+                        &app_out,
+                        "transcribing",
+                        progress_pct,
+                        "Transcribing isolated guitar with Basic Pitch...",
+                        Some(trimmed),
+                    );
                 }
-            }
+            })
+            .await;
         }
     });
     let err_ref = Arc::clone(&stderr_lines);
     let last_err_ref = Arc::clone(&last_output_ms);
     let err_task = tokio::spawn(async move {
         if let Some(s) = stderr {
-            let mut lines = BufReader::new(s).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim().to_string();
-                if !trimmed.is_empty() {
-                    last_err_ref.store(now_epoch_ms_u64(), Ordering::Relaxed);
-                    if let Ok(mut g) = err_ref.lock() {
-                        g.push(trimmed);
-                    }
+            stream_process_lines(s, |trimmed| {
+                last_err_ref.store(now_epoch_ms_u64(), Ordering::Relaxed);
+                if let Ok(mut g) = err_ref.lock() {
+                    push_stderr_tail(&mut g, trimmed);
                 }
-            }
+            })
+            .await;
         }
     });
 
@@ -2751,29 +2867,17 @@ async fn invoke_basic_pitch_guitar(
     }
     let _ = manager.register_child(None);
 
-    let status = match wait_res {
-        Ok(st) => st,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&bp_out_dir);
-            return Err(err);
-        }
-    };
+    let status = wait_res?;
 
     if manager.is_cancelled() {
-        let _ = std::fs::remove_dir_all(&bp_out_dir);
         return Err("Cancelled.".to_string());
     }
 
     if !status.success() {
         let tail = stderr_lines
             .lock()
-            .map(|g| g.iter().rev().take(STDERR_TAIL_LINES).cloned().collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let _ = std::fs::remove_dir_all(&bp_out_dir);
+            .map(|g| join_stderr_tail(&g))
+            .unwrap_or_default();
         return Err(format!("Basic Pitch failed (exit {:?}): {tail}", status.code()));
     }
 
@@ -2814,7 +2918,8 @@ async fn invoke_adtof_drums(
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUNBUFFERED", "1")
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -2924,12 +3029,14 @@ async fn invoke_adtof_drums(
             if let Some(pid) = child_pid {
                 kill_process_tree(pid);
             }
-            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             return Err("ADTOF drum transcription timed out.".to_string());
         }
     };
-    let _ = stdout_task.await;
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    join_reader_bounded(stdout_task).await;
+    let stderr_tail = join_reader_bounded(stderr_task).await;
 
     if manager.is_cancelled() {
         return Err(if is_install {
@@ -5189,16 +5296,26 @@ pub fn extract_pure_rust_stem_tracks(
 /// stem-guided dynamics/FX enhancement and installed SFZ routing, and returns editable MIDI tracks.
 pub async fn extract_single_stem_midi(
     app: AppHandle,
+    manager: &SongImportManager,
     request: ExtractStemMidiRequest,
 ) -> Result<ExtractStemMidiResult, String> {
     #[cfg(mobile)]
     {
-        let _ = (app, request);
+        let _ = (app, manager, request);
         return Err("Single-stem MIDI extraction is available on desktop builds.".to_string());
     }
 
     #[cfg(desktop)]
     {
+        struct ManagerRunGuard<'a>(&'a SongImportManager);
+        impl Drop for ManagerRunGuard<'_> {
+            fn drop(&mut self) {
+                self.0.finish_run();
+            }
+        }
+        manager.reset_for_run()?;
+        let _run_guard = ManagerRunGuard(manager);
+
         let wav_path = PathBuf::from(request.file_path.trim());
         if !wav_path.is_file() {
             return Err(format!("Stem audio file not found: {}", wav_path.display()));
@@ -5228,7 +5345,6 @@ pub async fn extract_single_stem_midi(
         std::fs::create_dir_all(&work_dir)
             .map_err(|e| format!("Failed to create extract job folder: {e}"))?;
         let _work_dir_guard = TempDirGuard(work_dir.clone());
-        let local_manager = SongImportManager::new();
 
         let mut engine_parts: Vec<String> = Vec::new();
         let mut collected_tracks: Vec<ParsedMidiTrack> = Vec::new();
@@ -5256,7 +5372,7 @@ pub async fn extract_single_stem_midi(
                         let adtof_mid = work_dir.join("adtof_single_drums.mid");
                         if invoke_adtof_drums(
                             &app,
-                            &local_manager,
+                            manager,
                             &wav_path,
                             &adtof_mid,
                             &models_dir,
@@ -5367,7 +5483,7 @@ pub async fn extract_single_stem_midi(
                 let out_mid = work_dir.join(format!("extract_{canonical_kind}.mid"));
                 let used_cuda = run_yourmt3_transcribe(
                     &app,
-                    &local_manager,
+                    manager,
                     &YourMt3RunOptions {
                         input_wav: &wav_path,
                         output_mid: &out_mid,
@@ -5468,7 +5584,7 @@ pub async fn extract_single_stem_midi(
                     let bp_mid = work_dir.join("basic_pitch_single_guitar.mid");
                     if invoke_basic_pitch_guitar(
                         &app,
-                        &local_manager,
+                        manager,
                         &wav_path,
                         &bp_mid,
                         &models_dir,
@@ -6031,14 +6147,12 @@ mod tests {
             let stderr = child.stderr.take();
             let out_task = tokio::spawn(async move {
                 if let Some(s) = stdout {
-                    let mut lines = BufReader::new(s).lines();
-                    while let Ok(Some(_)) = lines.next_line().await {}
+                    stream_process_lines(s, |_| {}).await;
                 }
             });
             let err_task = tokio::spawn(async move {
                 if let Some(s) = stderr {
-                    let mut lines = BufReader::new(s).lines();
-                    while let Ok(Some(_)) = lines.next_line().await {}
+                    stream_process_lines(s, |_| {}).await;
                 }
             });
             let t0 = std::time::Instant::now();

@@ -683,16 +683,18 @@ pub async fn song_import_start(
 }
 
 #[tauri::command]
-pub fn song_import_cancel(manager: State<'_, SongImportManager>) {
-    manager.cancel();
+pub async fn song_import_cancel(manager: State<'_, SongImportManager>) -> Result<(), String> {
+    manager.cancel_async().await;
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn song_import_extract_stem_midi(
     request: ExtractStemMidiRequest,
     app: AppHandle,
+    manager: State<'_, SongImportManager>,
 ) -> Result<ExtractStemMidiResult, String> {
-    extract_single_stem_midi(app, request).await
+    extract_single_stem_midi(app, &manager, request).await
 }
 
 #[tauri::command]
@@ -704,8 +706,11 @@ pub async fn song_import_install_ai_midi_engine(
 }
 
 #[tauri::command]
-pub fn song_import_cancel_ai_midi_install(manager: State<'_, AiMidiInstallManager>) {
-    manager.cancel();
+pub async fn song_import_cancel_ai_midi_install(
+    manager: State<'_, AiMidiInstallManager>,
+) -> Result<(), String> {
+    manager.cancel_async().await;
+    Ok(())
 }
 
 #[tauri::command]

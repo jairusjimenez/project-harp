@@ -24,9 +24,6 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
-#[cfg(desktop)]
-use tauri_plugin_shell::ShellExt;
-
 pub const EXPORT_SAMPLE_RATE: u32 = 48_000;
 const EXPORT_CHUNK_FRAMES: usize = 64;
 const EXPORT_TAIL_SECS: f64 = 3.2;
@@ -515,11 +512,9 @@ async fn encode_wav_to_mp3(
     let wav_str = temp_wav.to_string_lossy().to_string();
     let mp3_str = dest_mp3.to_string_lossy().to_string();
 
-    let output = app
-        .shell()
-        .sidecar("ffmpeg")
-        .map_err(|e| format!("FFmpeg sidecar unavailable: {e}"))?
-        .args([
+    crate::stems::run_ffmpeg_sidecar_with_timeout(
+        app,
+        &[
             "-y",
             "-hide_banner",
             "-loglevel",
@@ -532,15 +527,11 @@ async fn encode_wav_to_mp3(
             "-b:a",
             &bitrate_arg,
             &mp3_str,
-        ])
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run FFmpeg MP3 encoder: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("FFmpeg MP3 encoding failed: {}", stderr.trim()));
-    }
+        ],
+        std::time::Duration::from_secs(300),
+        "MP3 encoding",
+    )
+    .await?;
     if !dest_mp3.is_file() {
         return Err("FFmpeg did not create the destination MP3 file.".to_string());
     }

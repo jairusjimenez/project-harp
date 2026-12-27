@@ -146,6 +146,12 @@ pub fn run() {
             commands::midi_export_file,
             commands::humanize_track_notes,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Project Harp");
+        .build(tauri::generate_context!())
+        .expect("error while building Project Harp")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app_handle.state::<SongImportManager>().cancel();
+                app_handle.state::<AiMidiInstallManager>().cancel();
+            }
+        });
 }

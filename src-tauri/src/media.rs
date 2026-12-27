@@ -12,8 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
-#[cfg(desktop)]
-use tauri_plugin_shell::ShellExt;
 use tokio::io::AsyncWriteExt;
 
 const MAX_URL_DOWNLOAD_BYTES: u64 = 30 * 1024 * 1024; // 30 MB safety limit
@@ -116,11 +114,9 @@ async fn run_ffmpeg_to_wav(
     let input_str = input_path.to_string_lossy().to_string();
     let output_str = output_wav.to_string_lossy().to_string();
 
-    let cmd = app
-        .shell()
-        .sidecar("ffmpeg")
-        .map_err(|e| format!("FFmpeg sidecar unavailable: {e}"))?
-        .args([
+    crate::stems::run_ffmpeg_sidecar_with_timeout(
+        app,
+        &[
             "-y",
             "-hide_banner",
             "-loglevel",
@@ -135,20 +131,11 @@ async fn run_ffmpeg_to_wav(
             "-c:a",
             "pcm_s16le",
             &output_str,
-        ]);
-
-    let output = tokio::time::timeout(FFMPEG_EXTRACT_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| "FFmpeg extraction timed out.".to_string())?
-        .map_err(|e| format!("Failed to execute FFmpeg sidecar: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "FFmpeg extraction failed: {}",
-            stderr.trim()
-        ));
-    }
+        ],
+        FFMPEG_EXTRACT_TIMEOUT,
+        "extraction",
+    )
+    .await?;
 
     if !output_wav.is_file() {
         return Err("FFmpeg did not produce an output WAV file.".to_string());

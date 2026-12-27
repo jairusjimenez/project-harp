@@ -17,7 +17,9 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { useEscapeToClose } from "../hooks/useEscapeToClose";
 import { audioApi, isTauriRuntime } from "../lib/audioApi";
+import { formatBytes } from "../lib/format";
 import {
   bindingsEqual,
   DEFAULT_KEYBINDS,
@@ -149,17 +151,7 @@ export function SettingsModal({
   }, [open, activeTab, projectDir, refreshSfzPacks]);
 
   // Close modal on Escape when NOT actively listening for a keybind
-  useEffect(() => {
-    if (!open || listeningId !== null) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, listeningId, onClose]);
+  useEscapeToClose(open && listeningId === null, onClose);
 
   // Capture physical key press when listening for a new keybind
   useEffect(() => {
@@ -242,10 +234,9 @@ export function SettingsModal({
       const res = await audioApi.clearAudioCache(projectDir);
       const nextStats = await audioApi.getAudioCacheStats(projectDir);
       setCacheStats(nextStats);
-      const mb = (res.freedBytes / (1024 * 1024)).toFixed(2);
       if (res.removedFiles > 0) {
         showToast(
-          `Cleared ${res.removedFiles} cached audio file${res.removedFiles === 1 ? "" : "s"} (${mb} MB freed).`
+          `Cleared ${res.removedFiles} cached audio file${res.removedFiles === 1 ? "" : "s"} (${formatBytes(res.freedBytes, 2)} freed).`
         );
       } else {
         showToast("Cleared RAM audio cache (no disk cache files to remove).");
@@ -429,10 +420,7 @@ export function SettingsModal({
                 </span>
                 <span className="text-xs tabular-nums text-[#C9D1DF]">
                   {cacheStats
-                    ? `${cacheStats.fileCount} file${cacheStats.fileCount === 1 ? "" : "s"} · ${(
-                        cacheStats.totalBytes /
-                        (1024 * 1024)
-                      ).toFixed(2)} MB`
+                    ? `${cacheStats.fileCount} file${cacheStats.fileCount === 1 ? "" : "s"} · ${formatBytes(cacheStats.totalBytes, 2)}`
                     : "Loading..."}
                 </span>
               </div>
@@ -480,7 +468,7 @@ export function SettingsModal({
                 </div>
                 {packStorage?.freeBytes != null && (
                   <span className="text-xs tabular-nums text-[#C9D1DF]">
-                    {(packStorage.freeBytes / (1024 * 1024 * 1024)).toFixed(1)} GB free
+                    {formatBytes(packStorage.freeBytes)} free
                   </span>
                 )}
               </div>

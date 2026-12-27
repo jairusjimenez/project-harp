@@ -30,7 +30,6 @@ import type {
   ScheduledAudioClipInput,
   ScheduledControlEvent,
   ScheduledNote,
-  SongAnalysisResult,
   SongImportProgressEvent,
   SongImportRequest,
   SongImportToolsStatus,
@@ -46,6 +45,15 @@ import type {
   TrackNote,
   TransportSnapshot,
 } from "../types/daw";
+
+const BROWSER_PREVIEW_SF_STATUS: SoundFontStatus = {
+  loaded: false,
+  name: null,
+  path: null,
+  label: "Browser Preview Synth",
+  presetCount: 0,
+  drumKitCount: 0,
+};
 
 export function isTauriRuntime(): boolean {
   return (
@@ -310,14 +318,6 @@ export const audioApi = {
     }
   },
 
-  allNotesOff(): void {
-    if (isTauriRuntime()) {
-      void invoke("audio_all_notes_off");
-    } else {
-      browserAllNotesOff();
-    }
-  },
-
   syncSequencerNotes(notes: ScheduledNote[]): void {
     if (isTauriRuntime()) {
       void invoke("sequencer_sync_notes", { notes });
@@ -328,20 +328,6 @@ export const audioApi = {
     if (isTauriRuntime()) {
       void invoke("sequencer_sync_controls", { controls });
     }
-  },
-
-  async getSoundFontStatus(): Promise<SoundFontStatus> {
-    if (isTauriRuntime()) {
-      return invoke<SoundFontStatus>("audio_get_soundfont_status");
-    }
-    return {
-      loaded: false,
-      name: null,
-      path: null,
-      label: "Browser Preview Synth",
-      presetCount: 0,
-      drumKitCount: 0,
-    };
   },
 
   async listSoundFontPresets(): Promise<SoundFontPresetInfo[]> {
@@ -429,7 +415,7 @@ export const audioApi = {
     if (isTauriRuntime()) {
       return invoke<SoundFontStatus>("soundpack_activate", { packId });
     }
-    return this.getSoundFontStatus();
+    return BROWSER_PREVIEW_SF_STATUS;
   },
 
   async importLocalSoundPack(filePath: string): Promise<SoundFontStatus> {
@@ -445,14 +431,14 @@ export const audioApi = {
     if (isTauriRuntime()) {
       return invoke<SoundFontStatus>("soundpack_use_builtin");
     }
-    return this.getSoundFontStatus();
+    return BROWSER_PREVIEW_SF_STATUS;
   },
 
   async uninstallSoundPack(packId: string): Promise<SoundFontStatus> {
     if (isTauriRuntime()) {
       return invoke<SoundFontStatus>("soundpack_uninstall", { packId });
     }
-    return this.getSoundFontStatus();
+    return BROWSER_PREVIEW_SF_STATUS;
   },
 
   async onSoundPackProgress(
@@ -910,19 +896,6 @@ export const audioApi = {
       });
     }
     return () => {};
-  },
-
-  async analyzeSongTrack(path: string): Promise<SongAnalysisResult> {
-    if (isTauriRuntime()) {
-      return invoke<SongAnalysisResult>("analyze_song_track", { path });
-    }
-    return {
-      bpm: 120,
-      bpmConfidence: 0,
-      key: null,
-      firstDownbeatSec: 0,
-      downbeats: [],
-    };
   },
 
   async loadKeybindsConfig(): Promise<string | null> {

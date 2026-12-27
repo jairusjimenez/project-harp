@@ -429,14 +429,6 @@ export interface ExtractStemMidiResult {
   aiEngineUsed: string;
 }
 
-export interface SongAnalysisResult {
-  bpm: number;
-  bpmConfidence: number;
-  key: string | null;
-  firstDownbeatSec: number;
-  downbeats: number[];
-}
-
 export type SongImportSource =
   | { kind: "localFile"; path: string }
   | { kind: "url"; url: string };

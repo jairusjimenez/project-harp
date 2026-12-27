@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { audioApi, isTauriRuntime } from "../lib/audioApi";
+import { useEscapeToClose } from "../hooks/useEscapeToClose";
 import { useDawStore } from "../store/useDawStore";
 import type {
   SongImportProgressEvent,
@@ -147,17 +148,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
   }, [open, running, installingYtDlp]);
 
   // Escape closes modal when idle
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !running && !installingYtDlp) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, running, installingYtDlp, onClose]);
+  useEscapeToClose(open && !running && !installingYtDlp, onClose);
 
   if (!open) return null;
 

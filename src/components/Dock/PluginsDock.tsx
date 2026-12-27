@@ -18,14 +18,10 @@ import {
 } from "lucide-react";
 import { useDawStore } from "../../store/useDawStore";
 import { usePluginsStore } from "../../store/usePluginsStore";
+import { formatBytes } from "../../lib/format";
 import type { SfzPackQuality } from "../../types/daw";
 
-function formatMb(bytes: number): string {
-  if (bytes >= 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
+const formatMb = formatBytes;
 
 export function PluginsDock() {
   const soundfont = useDawStore((s) => s.soundfont);

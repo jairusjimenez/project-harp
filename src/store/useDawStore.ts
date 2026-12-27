@@ -504,6 +504,74 @@ function isUntouchedBlankProject(tracks: Track[]): boolean {
   );
 }
 
+async function applyHydratedProject(
+  project: ProjectFile,
+  folderPath: string | null,
+  set: (partial: Partial<DawState>) => void,
+  get: () => DawState
+): Promise<number> {
+  const hydratedTracks: Track[] = project.tracks.map((t) => ({
+    ...t,
+    pan: typeof t.pan === "number" ? t.pan : 0,
+    controlEvents: Array.isArray(t.controlEvents) ? t.controlEvents : [],
+    fx: normalizeFxParams(t.fx),
+    mic: { ...DEFAULT_MIC, ...t.mic },
+  }));
+
+  const nextBpm = Math.round(Math.min(240, Math.max(40, project.bpm || 120)));
+  const nextMaster = Math.round(
+    Math.min(100, Math.max(0, project.masterVolume ?? 88))
+  );
+  const nextLoopEnabled = Boolean(project.loopEnabled);
+  const nextLoopStart =
+    typeof project.loopStartBeat === "number"
+      ? Math.max(0, project.loopStartBeat)
+      : 0;
+  const nextLoopEnd =
+    typeof project.loopEndBeat === "number" &&
+    project.loopEndBeat > nextLoopStart
+      ? project.loopEndBeat
+      : 16;
+
+  audioApi.setProjectDir(folderPath);
+  syncSequencer(hydratedTracks);
+  audioApi.setMasterVolume(nextMaster);
+  await audioApi.setBpm(nextBpm);
+  const snap = await audioApi.setLoop(
+    nextLoopEnabled,
+    nextLoopStart,
+    nextLoopEnd
+  );
+  playbackClock.applySnapshot(snap);
+
+  const selectedTrackId =
+    project.defaultSelectedTrackId &&
+    hydratedTracks.some((t) => t.id === project.defaultSelectedTrackId)
+      ? project.defaultSelectedTrackId
+      : hydratedTracks[0]?.id ?? null;
+
+  set({
+    tracks: hydratedTracks,
+    selectedTrackId,
+    selectedNoteId: null,
+    selectedClipId: null,
+    bpm: nextBpm,
+    musicalKey: project.musicalKey ?? null,
+    masterVolume: nextMaster,
+    loopEnabled: snap.loopEnabled,
+    loopStartBeat: snap.loopStartBeat,
+    loopEndBeat: snap.loopEndBeat,
+    projectName: project.name || "Untitled Beat",
+    projectDir: folderPath,
+    isDirty: false,
+    extractingStemTrackIds: {},
+    past: [],
+    future: [],
+  });
+  void get().syncAllBusSfz();
+  return nextBpm;
+}
+
 const INITIAL_PROJECT = createBlankProject();
 const INITIAL_TRACKS: Track[] = INITIAL_PROJECT.tracks;
 
@@ -1079,14 +1147,14 @@ export const useDawStore = create<DawState>((set, get) => ({
 
   updateTrackFx: (trackId: string, patch: Partial<FxParams>) => {
     set((state) => {
-      const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, fx: { ...t.fx, ...patch } } : t
-      );
-      const updated = nextTracks.find((t) => t.id === trackId);
-      if (updated) {
-        audioApi.setTrackFx(updated.midiChannel, updated.fx);
-      }
-      return { tracks: nextTracks, isDirty: true };
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target) return state;
+      const nextFx: FxParams = { ...target.fx, ...patch };
+      audioApi.setTrackFx(target.midiChannel, nextFx);
+      return {
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, fx: nextFx } : t)),
+        isDirty: true,
+      };
     });
   },
 
@@ -1106,14 +1174,11 @@ export const useDawStore = create<DawState>((set, get) => ({
         bypassed: false,
         slots: [...existing, createFxSlot(effect)],
       };
-      const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, fx: nextFx } : t
-      );
       audioApi.setTrackFx(target.midiChannel, nextFx);
       return {
         past: pushPast(state),
         future: [],
-        tracks: nextTracks,
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, fx: nextFx } : t)),
         isDirty: true,
       };
     });
@@ -1127,16 +1192,15 @@ export const useDawStore = create<DawState>((set, get) => ({
       const target = state.tracks.find((t) => t.id === trackId);
       if (!target) return state;
       const normalized = normalizeFxParams(target.fx);
-      const nextSlots = (normalized.slots ?? []).filter((s) => s.id !== slotId);
-      const nextFx: FxParams = { ...normalized, slots: nextSlots };
-      const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, fx: nextFx } : t
-      );
+      const nextFx: FxParams = {
+        ...normalized,
+        slots: (normalized.slots ?? []).filter((s) => s.id !== slotId),
+      };
       audioApi.setTrackFx(target.midiChannel, nextFx);
       return {
         past: pushPast(state),
         future: [],
-        tracks: nextTracks,
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, fx: nextFx } : t)),
         isDirty: true,
       };
     });
@@ -1147,15 +1211,15 @@ export const useDawStore = create<DawState>((set, get) => ({
       const target = state.tracks.find((t) => t.id === trackId);
       if (!target) return state;
       const normalized = normalizeFxParams(target.fx);
-      const nextSlots = (normalized.slots ?? []).map((s) =>
-        s.id === slotId ? { ...s, ...patch } : s
-      );
-      const nextFx: FxParams = { ...normalized, slots: nextSlots };
-      const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, fx: nextFx } : t
-      );
+      const nextFx: FxParams = {
+        ...normalized,
+        slots: (normalized.slots ?? []).map((s) => (s.id === slotId ? { ...s, ...patch } : s)),
+      };
       audioApi.setTrackFx(target.midiChannel, nextFx);
-      return { tracks: nextTracks, isDirty: true };
+      return {
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, fx: nextFx } : t)),
+        isDirty: true,
+      };
     });
   },
 
@@ -1171,14 +1235,11 @@ export const useDawStore = create<DawState>((set, get) => ({
       const [item] = slots.splice(idx, 1);
       slots.splice(nextIdx, 0, item);
       const nextFx: FxParams = { ...normalized, slots };
-      const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, fx: nextFx } : t
-      );
       audioApi.setTrackFx(target.midiChannel, nextFx);
       return {
         past: pushPast(state),
         future: [],
-        tracks: nextTracks,
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, fx: nextFx } : t)),
         isDirty: true,
       };
     });
@@ -1193,21 +1254,16 @@ export const useDawStore = create<DawState>((set, get) => ({
       const target = state.tracks.find((t) => t.id === trackId);
       if (!target) return state;
       appliedTargetName = target.name;
-      const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, fx: nextFx } : t
-      );
       audioApi.setTrackFx(target.midiChannel, nextFx);
       return {
         past: pushPast(state),
         future: [],
-        tracks: nextTracks,
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, fx: nextFx } : t)),
         isDirty: true,
       };
     });
     if (appliedTargetName) {
-      get().showToast(
-        `Applied "${presetMeta.name}" FX preset to ${appliedTargetName}`
-      );
+      get().showToast(`Applied "${presetMeta.name}" FX preset to ${appliedTargetName}`);
     }
   },
 
@@ -1216,14 +1272,11 @@ export const useDawStore = create<DawState>((set, get) => ({
       const target = state.tracks.find((t) => t.id === trackId);
       if (!target) return state;
       const nextFx: FxParams = { ...DEFAULT_FX, slots: [] };
-      const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, fx: nextFx } : t
-      );
       audioApi.setTrackFx(target.midiChannel, nextFx);
       return {
         past: pushPast(state),
         future: [],
-        tracks: nextTracks,
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, fx: nextFx } : t)),
         isDirty: true,
       };
     });
@@ -1374,68 +1427,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         await get().stopTransport();
       }
       const res = await audioApi.loadProject(picked);
-      const hydratedTracks: Track[] = res.project.tracks.map((t) => ({
-        ...t,
-        pan: typeof t.pan === "number" ? t.pan : 0,
-        controlEvents: Array.isArray(t.controlEvents) ? t.controlEvents : [],
-        fx: normalizeFxParams(t.fx),
-        mic: { ...DEFAULT_MIC, ...t.mic },
-      }));
-
-      const nextBpm = Math.round(
-        Math.min(240, Math.max(40, res.project.bpm || 120))
-      );
-      const nextMaster = Math.round(
-        Math.min(100, Math.max(0, res.project.masterVolume ?? 88))
-      );
-
-      const nextLoopEnabled = Boolean(res.project.loopEnabled);
-      const nextLoopStart =
-        typeof res.project.loopStartBeat === "number"
-          ? Math.max(0, res.project.loopStartBeat)
-          : 0;
-      const nextLoopEnd =
-        typeof res.project.loopEndBeat === "number" &&
-        res.project.loopEndBeat > nextLoopStart
-          ? res.project.loopEndBeat
-          : 16;
-
-      audioApi.setMasterVolume(nextMaster);
-      await audioApi.setBpm(nextBpm);
-      audioApi.setProjectDir(res.folderPath);
-      syncSequencer(hydratedTracks);
-      const snap = await audioApi.setLoop(
-        nextLoopEnabled,
-        nextLoopStart,
-        nextLoopEnd
-      );
-      playbackClock.applySnapshot(snap);
-
-      const defaultSel =
-        res.project.defaultSelectedTrackId &&
-        hydratedTracks.some((t) => t.id === res.project.defaultSelectedTrackId)
-          ? res.project.defaultSelectedTrackId
-          : hydratedTracks[0]?.id ?? null;
-
-      set({
-        tracks: hydratedTracks,
-        selectedTrackId: defaultSel,
-        selectedNoteId: null,
-        selectedClipId: null,
-        bpm: nextBpm,
-        musicalKey: res.project.musicalKey ?? null,
-        masterVolume: nextMaster,
-        loopEnabled: snap.loopEnabled,
-        loopStartBeat: snap.loopStartBeat,
-        loopEndBeat: snap.loopEndBeat,
-        projectName: res.project.name || "Untitled Beat",
-        projectDir: res.folderPath,
-        isDirty: false,
-        extractingStemTrackIds: {},
-        past: [],
-        future: [],
-      });
-      void get().syncAllBusSfz();
+      await applyHydratedProject(res.project, res.folderPath, set, get);
 
       if (res.missingAudioFiles.length > 0) {
         get().showToast(
@@ -1484,61 +1476,7 @@ export const useDawStore = create<DawState>((set, get) => ({
     }
 
     const project = meta.buildProject();
-    const hydratedTracks: Track[] = project.tracks.map((t) => ({
-      ...t,
-      pan: typeof t.pan === "number" ? t.pan : 0,
-      controlEvents: Array.isArray(t.controlEvents) ? t.controlEvents : [],
-      fx: normalizeFxParams(t.fx),
-      mic: { ...DEFAULT_MIC, ...t.mic },
-    }));
-
-    const nextBpm = Math.round(Math.min(240, Math.max(40, project.bpm || 120)));
-    const nextMaster = Math.round(
-      Math.min(100, Math.max(0, project.masterVolume ?? 88))
-    );
-    const nextLoopEnabled = Boolean(project.loopEnabled);
-    const nextLoopStart = Math.max(0, project.loopStartBeat ?? 0);
-    const nextLoopEnd =
-      project.loopEndBeat && project.loopEndBeat > nextLoopStart
-        ? project.loopEndBeat
-        : 16;
-
-    audioApi.setProjectDir(null);
-    syncSequencer(hydratedTracks);
-    audioApi.setMasterVolume(nextMaster);
-    await audioApi.setBpm(nextBpm);
-    const snap = await audioApi.setLoop(
-      nextLoopEnabled,
-      nextLoopStart,
-      nextLoopEnd
-    );
-    playbackClock.applySnapshot(snap);
-
-    const selectedTrackId =
-      project.defaultSelectedTrackId &&
-      hydratedTracks.some((t) => t.id === project.defaultSelectedTrackId)
-        ? project.defaultSelectedTrackId
-        : hydratedTracks[0]?.id ?? null;
-
-    set({
-      tracks: hydratedTracks,
-      selectedTrackId,
-      selectedNoteId: null,
-      selectedClipId: null,
-      bpm: nextBpm,
-      musicalKey: project.musicalKey ?? null,
-      masterVolume: nextMaster,
-      loopEnabled: snap.loopEnabled,
-      loopStartBeat: snap.loopStartBeat,
-      loopEndBeat: snap.loopEndBeat,
-      projectName: project.name,
-      projectDir: null,
-      isDirty: false,
-      extractingStemTrackIds: {},
-      past: [],
-      future: [],
-    });
-    void get().syncAllBusSfz();
+    const nextBpm = await applyHydratedProject(project, null, set, get);
 
     if (templateId === "blank") {
       get().showToast("Started a Blank Project (120 BPM).");

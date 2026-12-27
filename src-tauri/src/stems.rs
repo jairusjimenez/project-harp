@@ -12,6 +12,10 @@ use crate::audio::{
     analysis::{analyze_audio_file, detect_bpm, transcribe_melodic_stem, TranscribedNote},
     clips::{compute_waveform_peaks, load_wav_mono},
     mic::project_audio_dir,
+    stem_scorer::{
+        render_stem_midi_preview_mono, score_stem_midi_against_wav,
+        DEFAULT_SMART_HYBRID_THRESHOLD, PREVIEW_SAMPLE_RATE,
+    },
     AudioEngine,
 };
 #[cfg(desktop)]
@@ -112,6 +116,83 @@ fn default_true() -> bool {
     true
 }
 
+fn default_smart_hybrid_threshold() -> f32 {
+    DEFAULT_SMART_HYBRID_THRESHOLD
+}
+
+/// Clamps a user-configured Smart Hybrid MIDI confidence threshold into `[50.0, 99.0]`,
+/// falling back to `82.0` for non-finite inputs.
+pub fn clamp_smart_hybrid_threshold(raw: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(50.0, 99.0)
+    } else {
+        DEFAULT_SMART_HYBRID_THRESHOLD
+    }
+}
+
+/// Selects the primary editable `ParsedMidiTrack` representing a single Demucs stem in Smart Hybrid
+/// mode (picking the non-empty track with the most notes, and always returning `None` for vocals).
+pub fn select_primary_stem_midi_track(
+    stem_kind: &str,
+    tracks: Vec<ParsedMidiTrack>,
+) -> Option<ParsedMidiTrack> {
+    if stem_kind.eq_ignore_ascii_case("vocals") {
+        return None;
+    }
+    tracks
+        .into_iter()
+        .filter(|t| !t.notes.is_empty())
+        .max_by_key(|t| t.notes.len())
+}
+
+/// Evaluates candidate MIDI tracks for one Smart Hybrid stem by rendering an in-memory `22_050 Hz`
+/// preview buffer and scoring it against the stem's Demucs `.wav` audio.
+/// Returns `(midi_match_score, default_to_midi, selected_track)`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_smart_hybrid_candidate(
+    stem_kind: &str,
+    ref_samples: &[f32],
+    ref_sr: u32,
+    bpm: f32,
+    first_downbeat_sec: f64,
+    threshold: f32,
+    candidate_tracks: Vec<ParsedMidiTrack>,
+    soundfont: Option<Arc<rustysynth::SoundFont>>,
+    sfz_registry: Option<Arc<crate::audio::sfz::SfzRegistry>>,
+) -> (Option<f32>, bool, Option<ParsedMidiTrack>) {
+    if stem_kind.eq_ignore_ascii_case("vocals") {
+        return (None, false, None);
+    }
+    let Some(track) = select_primary_stem_midi_track(stem_kind, candidate_tracks) else {
+        return (Some(0.0), false, None);
+    };
+    let safe_threshold = clamp_smart_hybrid_threshold(threshold);
+    let trimmed_secs = ((ref_samples.len() as f64 / ref_sr.max(1) as f64)
+        - first_downbeat_sec.max(0.0))
+    .max(0.5);
+    let preview = render_stem_midi_preview_mono(
+        &track,
+        bpm,
+        trimmed_secs,
+        PREVIEW_SAMPLE_RATE,
+        soundfont,
+        sfz_registry,
+    );
+    let score = score_stem_midi_against_wav(
+        stem_kind,
+        ref_samples,
+        ref_sr,
+        first_downbeat_sec,
+        &preview,
+        PREVIEW_SAMPLE_RATE,
+        &track,
+        bpm,
+    );
+    let default_to_midi = score.should_use_midi(stem_kind, safe_threshold);
+    let rounded_score = (score.overall_score * 10.0).round() / 10.0;
+    (Some(rounded_score), default_to_midi, Some(track))
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StemMode {
@@ -176,6 +257,9 @@ pub struct SongImportRequest {
     /// Enable audio-guided dynamics, sustain phrasing, drum cleanup, and studio FX mix defaults.
     #[serde(default = "default_true", alias = "autoEnhance")]
     pub auto_apply_fx: bool,
+    /// Confidence threshold (`50..=99`, default `82`) above which Smart Hybrid Mode activates MIDI.
+    #[serde(default = "default_smart_hybrid_threshold")]
+    pub smart_hybrid_threshold: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -206,6 +290,12 @@ pub struct ImportedStemClip {
     pub duration_secs: f64,
     pub peaks: Vec<f32>,
     pub midi_notes: Vec<TranscribedNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_match_score: Option<f32>,
+    #[serde(default)]
+    pub default_to_midi: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_track: Option<ParsedMidiTrack>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4060,6 +4150,9 @@ async fn run_song_import_inner(
                 duration_secs,
                 peaks,
                 midi_notes: Vec::new(),
+                midi_match_score: None,
+                default_to_midi: false,
+                midi_track: None,
             }],
             midi_tracks: Vec::new(),
             auto_apply_fx: request.auto_apply_fx,
@@ -4152,8 +4245,11 @@ async fn run_song_import_inner(
     // Step 4: Run shared Demucs stem separation (auto CUDA GPU first, fallback to CPU)
     let model = request.stem_mode.demucs_model();
     let demucs_out = work_dir.join("demucs_out");
-    let (demucs_base, demucs_span) = if request.stem_mode == StemMode::StemsAndMidi {
-        (30.0, 26.0)
+    let (demucs_base, demucs_span) = if matches!(
+        request.stem_mode,
+        StemMode::StemsAndMidi | StemMode::Hybrid
+    ) {
+        (30.0, 30.0)
     } else {
         (30.0, 52.0)
     };
@@ -4276,10 +4372,37 @@ async fn run_song_import_inner(
             duration_secs,
             peaks,
             midi_notes,
+            midi_match_score: None,
+            default_to_midi: false,
+            midi_track: None,
         });
     }
 
-    // Step 6 (StemsAndMidi): Reuse the 4 saved stem WAVs when Demucs is available, else fallback
+    // Step 6a (Smart Hybrid): Transcribe non-vocal stems, render quick mono preview buffers,
+    // score each against its Demucs `.wav`, and activate MIDI for stems >= threshold.
+    let mut smart_hybrid_engine: Option<String> = None;
+    if request.stem_mode == StemMode::Hybrid && !imported_stems.is_empty() {
+        let threshold = clamp_smart_hybrid_threshold(request.smart_hybrid_threshold);
+        let hybrid_engine_label = evaluate_smart_hybrid_stems_in_place(
+            app,
+            manager,
+            engine,
+            &normalized_wav,
+            &work_dir,
+            &final_dir,
+            &mut imported_stems,
+            analysis_bpm,
+            detected_key.as_deref(),
+            first_downbeat_sec,
+            request.drum_and_bass_boost,
+            request.auto_apply_fx,
+            threshold,
+        )
+        .await?;
+        smart_hybrid_engine = Some(hybrid_engine_label);
+    }
+
+    // Step 6b (StemsAndMidi): Reuse the 4 saved stem WAVs when Demucs is available, else fallback
     let (midi_tracks, ai_engine_used) = if request.stem_mode == StemMode::StemsAndMidi {
         let adtof_src = saved_drums_wav.as_deref().unwrap_or(&normalized_wav);
         let ai_opts = AiMidiPipelineOptions {
@@ -4309,7 +4432,7 @@ async fn run_song_import_inner(
         };
         (tracks, Some(engine_label))
     } else {
-        (Vec::new(), None)
+        (Vec::new(), smart_hybrid_engine)
     };
 
     // Clean up temporary job folder (final stems live safely in `final_dir`).
@@ -4319,7 +4442,13 @@ async fn run_song_import_inner(
         return Err("No stem audio files or MIDI tracks were produced.".to_string());
     }
 
-    let done_msg = if !midi_tracks.is_empty() {
+    let done_msg = if request.stem_mode == StemMode::Hybrid {
+        let midi_active = imported_stems.iter().filter(|s| s.default_to_midi).count();
+        let audio_active = imported_stems.len().saturating_sub(midi_active);
+        format!(
+            "Smart Hybrid ready for \"{song_name}\" ({midi_active} MIDI, {audio_active} Audio Stems)!"
+        )
+    } else if !midi_tracks.is_empty() {
         format!(
             "Imported {} stems + {} MIDI tracks for \"{song_name}\"!",
             imported_stems.len(),
@@ -4342,6 +4471,479 @@ async fn run_song_import_inner(
         auto_apply_fx: request.auto_apply_fx,
         ai_engine_used,
     })
+}
+
+/// Runs Smart Hybrid per-stem MIDI transcription + preview confidence gating in-place on
+/// `imported_stems`. Vocals are always kept as synced Audio Stems; non-vocal stems (`drums`,
+/// `bass`, `piano`, `guitar`, `other`) are transcribed, enhanced using the full 6-stem dynamics
+/// map, preview-rendered at `22_050 Hz`, and scored against their own Demucs `.wav` stems.
+#[cfg(desktop)]
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_smart_hybrid_stems_in_place(
+    app: &AppHandle,
+    manager: &SongImportManager,
+    engine: &AudioEngine,
+    mix_wav: &Path,
+    work_dir: &Path,
+    final_dir: &Path,
+    imported_stems: &mut [ImportedStemClip],
+    analysis_bpm: f32,
+    detected_key: Option<&str>,
+    first_downbeat_sec: f64,
+    drum_and_bass_boost: bool,
+    auto_apply_fx: bool,
+    threshold: f32,
+) -> Result<String, String> {
+    let safe_bpm = analysis_bpm.clamp(40.0, 240.0);
+    let safe_db = first_downbeat_sec.max(0.0);
+    let downbeat_offset_beats = safe_db * (safe_bpm as f64 / 60.0);
+
+    let models_dir = ensure_mt3_models_dir(app).ok();
+    let uv_ok = tokio::task::spawn_blocking(|| which_exists("uvx", &["--version"]))
+        .await
+        .unwrap_or(false);
+    let yourmt3_ready = uv_ok
+        && models_dir
+            .as_deref()
+            .map(has_yourmt3_checkpoint)
+            .unwrap_or(false);
+    let adtof_ready = drum_and_bass_boost
+        && uv_ok
+        && models_dir
+            .as_deref()
+            .map(has_adtof_marker)
+            .unwrap_or(false);
+
+    let mut engine_parts: Vec<String> = vec!["Smart Hybrid".to_string()];
+    let mut collected_tracks: Vec<ParsedMidiTrack> = Vec::new();
+    let total_stems = imported_stems.len().max(1);
+
+    for (idx, stem) in imported_stems.iter().enumerate() {
+        if manager.is_cancelled() {
+            return Err("Import cancelled.".to_string());
+        }
+        let kind = stem.stem_kind.as_str();
+        if kind == "vocals" {
+            continue;
+        }
+        let wav_path = PathBuf::from(&stem.file_path);
+        if !wav_path.is_file() {
+            continue;
+        }
+        let pct_base = 63.0 + (idx as f32 / total_stems as f32) * 22.0;
+        emit_progress(
+            app,
+            "transcribing",
+            pct_base,
+            format!("Transcribing {} stem for confidence check...", display_stem_name(kind)),
+            None,
+        );
+
+        match kind {
+            "drums" => {
+                let d_path = wav_path.clone();
+                let (rust_drums, active_win, drums_env) = tokio::task::spawn_blocking(move || {
+                    let (samples, sr) = load_wav_mono(&d_path)?;
+                    let active_win = detect_drum_active_window(&samples, sr);
+                    let drums_env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+                    Ok::<_, String>((
+                        transcribe_drum_stem_hybrid(&samples, sr, safe_bpm, safe_db),
+                        active_win,
+                        drums_env,
+                    ))
+                })
+                .await
+                .map_err(|e| format!("Smart Hybrid drum worker failed: {e}"))??;
+
+                let mut adtof_hits: Vec<TranscribedNote> = Vec::new();
+                if adtof_ready {
+                    if let Some(ref m_dir) = models_dir {
+                        let adtof_mid = work_dir.join("smart_hybrid_adtof_drums.mid");
+                        if invoke_adtof_drums(
+                            app,
+                            manager,
+                            &wav_path,
+                            &adtof_mid,
+                            m_dir,
+                            pct_base + 1.5,
+                            SONG_IMPORT_PROGRESS_EVENT,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            let adtof_opts = MidiPostProcessOptions {
+                                target_bpm: Some(safe_bpm),
+                                first_downbeat_sec: safe_db,
+                                min_note_duration_ms: 20.0,
+                                dedup_window_ms: 20.0,
+                                min_track_notes: 1,
+                                smart_bass_split: false,
+                                quantize_grid_beats: None,
+                            };
+                            if let Ok(Ok(ap)) = tokio::task::spawn_blocking(move || {
+                                parse_midi_file(&adtof_mid, &adtof_opts)
+                            })
+                            .await
+                            {
+                                adtof_hits = ap.tracks.into_iter().flat_map(|t| t.notes).collect();
+                            }
+                        } else if manager.is_cancelled() {
+                            return Err("Import cancelled.".to_string());
+                        }
+                    }
+                }
+
+                let mut fused_notes = fuse_hybrid_drums_with_env(
+                    &adtof_hits,
+                    &rust_drums.notes,
+                    &[],
+                    Some(&drums_env),
+                    safe_bpm,
+                    safe_db,
+                    rust_drums.is_electronic_trap,
+                );
+                if let Some((win_start, win_end)) = active_win {
+                    let secs_per_beat = 60.0 / (safe_bpm as f64);
+                    fused_notes.retain(|n| {
+                        let t_sec = n.start_beat * secs_per_beat + safe_db;
+                        t_sec >= (win_start - 0.15) && t_sec <= (win_end + 0.25)
+                    });
+                }
+                if !fused_notes.is_empty() {
+                    let (bank, program, name, fx) = if rust_drums.is_electronic_trap {
+                        (
+                            HARP_STUDIO_SYNTH_BANK,
+                            STUDIO_TRAP_DRUMS_PROGRAM,
+                            "Trap / 808 Drums",
+                            "trap-808-drums",
+                        )
+                    } else {
+                        (128, 0, "Drum Kit", "cinematic-drums")
+                    };
+                    collected_tracks.push(ParsedMidiTrack {
+                        name: name.to_string(),
+                        preset: "drums".to_string(),
+                        is_drum: true,
+                        bank,
+                        program,
+                        suggested_fx_preset: Some(fx.to_string()),
+                        suggested_fx_params: None,
+                        sfz_instrument_id: None,
+                        default_sidechain_duck: 0,
+                        default_hall_send: 0,
+                        source_stem: Some("drums".to_string()),
+                        notes: fused_notes,
+                        control_events: Vec::new(),
+                        default_volume: 86,
+                        default_pan: 0,
+                    });
+                }
+            }
+            "bass" => {
+                let b_path = wav_path.clone();
+                let tracks = tokio::task::spawn_blocking(move || {
+                    let (samples, sr) = load_wav_mono(&b_path)?;
+                    extract_pure_rust_stem_tracks("bass", &samples, sr, safe_bpm, safe_db)
+                })
+                .await
+                .map_err(|e| format!("Smart Hybrid bass worker failed: {e}"))??;
+                collected_tracks.extend(tracks);
+            }
+            "piano" | "guitar" | "other" => {
+                if yourmt3_ready {
+                    if let Some(ref m_dir) = models_dir {
+                        let out_mid = work_dir.join(format!("smart_hybrid_{kind}.mid"));
+                        if let Ok(used_cuda) = run_yourmt3_transcribe(
+                            app,
+                            manager,
+                            &YourMt3RunOptions {
+                                input_wav: &wav_path,
+                                output_mid: &out_mid,
+                                models_dir: m_dir,
+                                progress: ProgressRange {
+                                    base: pct_base,
+                                    span: 3.5,
+                                },
+                                event_channel: SONG_IMPORT_PROGRESS_EVENT,
+                            },
+                        )
+                        .await
+                        {
+                            let tag = if used_cuda {
+                                "YourMT3+ (CUDA)"
+                            } else {
+                                "YourMT3+ (CPU)"
+                            };
+                            if !engine_parts.iter().any(|p| p == tag) {
+                                engine_parts.push(tag.to_string());
+                            }
+                            let guitar_timbre = if kind == "guitar" {
+                                let g_path = wav_path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    load_wav_mono(&g_path)
+                                        .map(|(s, sr)| classify_guitar_stem_timbre(&s, sr))
+                                        .unwrap_or(GuitarTimbre::AcousticNylon)
+                                })
+                                .await
+                                .unwrap_or(GuitarTimbre::AcousticNylon)
+                            } else {
+                                GuitarTimbre::AcousticNylon
+                            };
+
+                            let parse_opts = MidiPostProcessOptions {
+                                target_bpm: Some(safe_bpm),
+                                first_downbeat_sec: safe_db,
+                                min_note_duration_ms: 35.0,
+                                dedup_window_ms: 25.0,
+                                min_track_notes: 4,
+                                smart_bass_split: false,
+                                quantize_grid_beats: None,
+                            };
+                            if let Ok(Ok(parsed)) = tokio::task::spawn_blocking(move || {
+                                parse_midi_file(&out_mid, &parse_opts)
+                            })
+                            .await
+                            {
+                                let has_distorted_guitar_lead = kind == "guitar"
+                                    && guitar_timbre == GuitarTimbre::DistortedElectric
+                                    && parsed.tracks.iter().any(|t| {
+                                        !t.is_drum
+                                            && matches!(t.program, 24..=31 | 56..=67 | 80..=81)
+                                    });
+                                for mut tr in parsed.tracks {
+                                    if tr.is_drum || (kind == "guitar" && tr.preset == "bass") {
+                                        continue;
+                                    }
+                                    if has_distorted_guitar_lead {
+                                        if matches!(tr.program, 24..=31 | 56..=67 | 80..=81) {
+                                            tr.program = 30;
+                                            tr.preset = "guitar".to_string();
+                                            tr.name = "Rock Electric Guitar".to_string();
+                                            tr.suggested_fx_preset =
+                                                Some("rock-lead-amp".to_string());
+                                        } else {
+                                            continue;
+                                        }
+                                    } else if kind == "guitar"
+                                        && guitar_timbre == GuitarTimbre::AcousticNylon
+                                        && matches!(tr.program, 0..=7 | 24..=25)
+                                    {
+                                        tr.program = 24;
+                                        tr.preset = "guitar".to_string();
+                                        tr.name = "Nylon Guitar".to_string();
+                                        tr.suggested_fx_preset =
+                                            Some("nylon-oud-pluck".to_string());
+                                    } else if kind == "guitar"
+                                        && guitar_timbre == GuitarTimbre::CleanElectric
+                                        && matches!(tr.program, 0..=7 | 24..=28)
+                                    {
+                                        tr.program = 27;
+                                        tr.preset = "guitar".to_string();
+                                        tr.name = "Clean Electric Guitar".to_string();
+                                        tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
+                                    }
+                                    tr.source_stem = Some(kind.to_string());
+                                    collected_tracks.push(tr);
+                                }
+                            }
+                            continue;
+                        } else if manager.is_cancelled() {
+                            return Err("Import cancelled.".to_string());
+                        }
+                    }
+                }
+
+                // Pure-Rust fallback when YourMT3+ is unavailable
+                let m_path = wav_path.clone();
+                let kind_owned = kind.to_string();
+                let fallback_notes = tokio::task::spawn_blocking(move || {
+                    let (samples, sr) = load_wav_mono(&m_path)?;
+                    let (lo, hi) = match kind_owned.as_str() {
+                        "guitar" => (40, 84),
+                        "piano" => (36, 96),
+                        _ => (48, 84),
+                    };
+                    let raw = transcribe_melodic_stem(&samples, sr, safe_bpm, lo, hi);
+                    let shifted: Vec<TranscribedNote> = if downbeat_offset_beats > 0.001 {
+                        raw.into_iter()
+                            .filter_map(|mut n| {
+                                let end = n.start_beat + n.duration_beats - downbeat_offset_beats;
+                                if end <= 0.05 {
+                                    return None;
+                                }
+                                let s = (n.start_beat - downbeat_offset_beats).max(0.0);
+                                n.start_beat = s;
+                                n.duration_beats = (end - s).max(0.125);
+                                Some(n)
+                            })
+                            .collect()
+                    } else {
+                        raw
+                    };
+                    Ok::<_, String>(shifted)
+                })
+                .await
+                .map_err(|e| format!("Smart Hybrid fallback worker failed: {e}"))??;
+
+                if !fallback_notes.is_empty() {
+                    let (preset, program, name, fx) = match kind {
+                        "piano" => ("piano", 0, "Acoustic Grand Piano", "warm-piano-hall"),
+                        "guitar" => ("guitar", 27, "Electric Guitar", "dreamy-guitar"),
+                        _ => ("synth", 81, "Lead Synth", "lush-synth-space"),
+                    };
+                    collected_tracks.push(ParsedMidiTrack {
+                        name: name.to_string(),
+                        preset: preset.to_string(),
+                        is_drum: false,
+                        bank: 0,
+                        program,
+                        suggested_fx_preset: Some(fx.to_string()),
+                        suggested_fx_params: None,
+                        sfz_instrument_id: None,
+                        default_sidechain_duck: 0,
+                        default_hall_send: 15,
+                        source_stem: Some(kind.to_string()),
+                        notes: fallback_notes,
+                        control_events: Vec::new(),
+                        default_volume: 76,
+                        default_pan: 0,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Enhance all candidate tracks together against the full 6-stem dynamics map
+    let mut enhanced_tracks = if auto_apply_fx && !collected_tracks.is_empty() {
+        let mix_owned = mix_wav.to_path_buf();
+        let dir_owned = final_dir.to_path_buf();
+        let key_owned = detected_key.map(|s| s.to_string());
+        tokio::task::spawn_blocking(move || {
+            let candidates = [
+                ("drums", dir_owned.join("drums.wav")),
+                ("bass", dir_owned.join("bass.wav")),
+                ("guitar", dir_owned.join("guitar.wav")),
+                ("piano", dir_owned.join("piano.wav")),
+                ("other", dir_owned.join("other.wav")),
+                ("vocals", dir_owned.join("vocals.wav")),
+            ];
+            let stem_refs: Vec<(&str, &Path)> = candidates
+                .iter()
+                .filter(|(_, p)| p.is_file())
+                .map(|(k, p)| (*k, p.as_path()))
+                .collect();
+            match crate::audio::dynamics::StemDynamicsMap::from_mix_and_stems(
+                &mix_owned,
+                &stem_refs,
+            ) {
+                Ok(stem_map) => crate::midi_import::enhance_ai_midi_tracks_with_stems(
+                    collected_tracks,
+                    &stem_map,
+                    safe_bpm,
+                    safe_db,
+                    key_owned.as_deref(),
+                ),
+                Err(_) => collected_tracks,
+            }
+        })
+        .await
+        .map_err(|e| format!("Smart Hybrid enhancement failed: {e}"))?
+    } else {
+        collected_tracks
+    };
+
+    let sfz_reg = engine.sfz_registry();
+    if let Ok((storage, _)) = crate::sfz_packs::resolve_pack_storage_dir(app) {
+        let is_trap = enhanced_tracks
+            .iter()
+            .any(|t| t.is_drum && t.bank == HARP_STUDIO_SYNTH_BANK);
+        let installed = crate::sfz_packs::list_installed_sfz_instrument_ids(&storage);
+        apply_installed_sfz_routing(&mut enhanced_tracks, &installed, is_trap);
+        // Ensure any routed SFZ instruments are cached in `sfz_reg` so preview scoring uses
+        // the exact same SFZ samples as live playback.
+        for tr in &enhanced_tracks {
+            if let Some(ref sfz_id) = tr.sfz_instrument_id {
+                if sfz_reg.get_cached(sfz_id).is_none() {
+                    if let Some(entry) =
+                        crate::sfz_packs::resolve_sfz_instrument(&storage, sfz_id)
+                    {
+                        let _ = sfz_reg.get_or_load(
+                            &entry.id,
+                            &entry.name,
+                            &entry.sfz_path,
+                            &entry.pack_root,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let sf_rom = engine.active_soundfont_rom();
+
+    // Score each non-vocal stem's rendered MIDI preview against its Demucs WAV
+    for (idx, stem) in imported_stems.iter_mut().enumerate() {
+        if manager.is_cancelled() {
+            return Err("Import cancelled.".to_string());
+        }
+        if stem.stem_kind == "vocals" {
+            stem.midi_match_score = None;
+            stem.default_to_midi = false;
+            stem.midi_track = None;
+            continue;
+        }
+        let pct = 86.0 + (idx as f32 / total_stems as f32) * 12.0;
+        emit_progress(
+            app,
+            "analyzing",
+            pct,
+            format!(
+                "Scoring {} MIDI accuracy against audio stem...",
+                display_stem_name(&stem.stem_kind)
+            ),
+            None,
+        );
+
+        let stem_tracks: Vec<ParsedMidiTrack> = enhanced_tracks
+            .iter()
+            .filter(|t| t.source_stem.as_deref() == Some(stem.stem_kind.as_str()))
+            .cloned()
+            .collect();
+        if stem_tracks.is_empty() {
+            stem.midi_match_score = Some(0.0);
+            stem.default_to_midi = false;
+            stem.midi_track = None;
+            continue;
+        }
+
+        let wav_path = PathBuf::from(&stem.file_path);
+        let kind_owned = stem.stem_kind.clone();
+        let sf_clone = sf_rom.clone();
+        let sfz_clone = sfz_reg.clone();
+        let (score, default_midi, picked_track) = tokio::task::spawn_blocking(move || {
+            let (samples, sr) = load_wav_mono(&wav_path)?;
+            Ok::<_, String>(evaluate_smart_hybrid_candidate(
+                &kind_owned,
+                &samples,
+                sr,
+                safe_bpm,
+                safe_db,
+                threshold,
+                stem_tracks,
+                sf_clone,
+                Some(sfz_clone),
+            ))
+        })
+        .await
+        .map_err(|e| format!("Smart Hybrid scoring worker failed: {e}"))??;
+
+        stem.midi_match_score = score;
+        stem.default_to_midi = default_midi;
+        stem.midi_track = picked_track;
+    }
+
+    Ok(engine_parts.join(" + "))
 }
 
 fn build_bass_track_from_stem(bass_res: BassStemTranscription) -> ParsedMidiTrack {
@@ -4931,6 +5533,101 @@ mod tests {
         assert_eq!(serialized, "\"hybrid\"");
         let parsed: StemMode = serde_json::from_str("\"hybrid\"").expect("deserialize hybrid");
         assert_eq!(parsed, StemMode::Hybrid);
+    }
+
+    #[test]
+    fn smart_hybrid_request_defaults_threshold_to_82() {
+        let json = r#"{
+            "source": { "kind": "localFile", "path": "C:/music/test.mp3" },
+            "stemMode": "hybrid"
+        }"#;
+        let req: SongImportRequest = serde_json::from_str(json).expect("parse hybrid req");
+        assert!((req.smart_hybrid_threshold - 82.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn smart_hybrid_clamp_threshold_bounds() {
+        assert!((clamp_smart_hybrid_threshold(f32::NAN) - 82.0).abs() < 1e-5);
+        assert!((clamp_smart_hybrid_threshold(10.0) - 50.0).abs() < 1e-5);
+        assert!((clamp_smart_hybrid_threshold(82.0) - 82.0).abs() < 1e-5);
+        assert!((clamp_smart_hybrid_threshold(105.0) - 99.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn smart_hybrid_select_primary_stem_midi_track_picks_dominant_non_empty_track() {
+        let make = |name: &str, count: usize| ParsedMidiTrack {
+            name: name.to_string(),
+            preset: "strings".to_string(),
+            is_drum: false,
+            bank: 0,
+            program: 48,
+            suggested_fx_preset: None,
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            default_hall_send: 20,
+            source_stem: Some("other".to_string()),
+            notes: (0..count)
+                .map(|i| TranscribedNote {
+                    pitch: 60,
+                    start_beat: i as f64,
+                    duration_beats: 0.5,
+                    velocity: 90,
+                    label: "C4".to_string(),
+                })
+                .collect(),
+            control_events: Vec::new(),
+            default_volume: 76,
+            default_pan: 0,
+        };
+        assert!(select_primary_stem_midi_track("other", Vec::new()).is_none());
+        assert!(select_primary_stem_midi_track("vocals", vec![make("Lead", 10)]).is_none());
+        let picked = select_primary_stem_midi_track("other", vec![make("Pad", 4), make("Strings", 18)])
+            .expect("should pick dominant track");
+        assert_eq!(picked.name, "Strings");
+        assert_eq!(picked.notes.len(), 18);
+    }
+
+    #[test]
+    fn smart_hybrid_gate_always_keeps_vocals_as_audio() {
+        let samples = vec![0.25f32; 48_000 * 3];
+        let dummy = ParsedMidiTrack {
+            name: "Lead".to_string(),
+            preset: "synth".to_string(),
+            is_drum: false,
+            bank: 0,
+            program: 80,
+            suggested_fx_preset: None,
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            default_hall_send: 0,
+            source_stem: Some("vocals".to_string()),
+            notes: vec![TranscribedNote {
+                pitch: 60,
+                start_beat: 0.0,
+                duration_beats: 2.0,
+                velocity: 100,
+                label: "C4".to_string(),
+            }],
+            control_events: Vec::new(),
+            default_volume: 80,
+            default_pan: 0,
+        };
+        let (score, default_midi, track) = evaluate_smart_hybrid_candidate(
+            "vocals",
+            &samples,
+            48_000,
+            120.0,
+            0.0,
+            82.0,
+            vec![dummy],
+            None,
+            None,
+        );
+        assert!(score.is_none());
+        assert!(!default_midi);
+        assert!(track.is_none());
     }
 
     #[test]

@@ -573,7 +573,7 @@ export const FX_PRESETS: FxPresetDefinition[] = [
     tagline: "High-gain tube sustain + 4x12 cabinet + stereo delay & hall",
     slots: [
       { effect: "guitarAmp", mix: 100, param1: 68, param2: 58, param3: 52 },
-      { effect: "eq3", mix: 100, param1: 50, param2: 56, param3: 48 },
+      { effect: "eq3", mix: 100, param1: 52, param2: 50, param3: 48 },
       { effect: "pingPongDelay", mix: 28, param1: 42, param2: 40 },
       { effect: "reverb", mix: 30, param1: 74, param2: 52 },
     ],

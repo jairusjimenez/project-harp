@@ -2896,7 +2896,7 @@ pub fn build_base_fx_params(preset_id: &str) -> crate::audio::fx::FxParams {
         ],
         "rock-lead-amp" => vec![
             mk(0, FxEffectType::GuitarAmp, 100, 68, 58, 52),
-            mk(1, FxEffectType::Eq3, 100, 50, 56, 48),
+            mk(1, FxEffectType::Eq3, 100, 52, 50, 48),
             mk(2, FxEffectType::PingPongDelay, 28, 42, 40, 50),
             mk(3, FxEffectType::Reverb, 30, 74, 52, 50),
         ],
@@ -2986,7 +2986,7 @@ pub fn compute_reference_auto_mix(
             track.default_volume = track.default_volume.clamp(42, 54);
         }
         if preset_id == "rock-lead-amp" {
-            track.default_volume = track.default_volume.clamp(76, 88);
+            track.default_volume = track.default_volume.clamp(68, 74);
         } else if track.is_drum && preset_id == "cinematic-drums" {
             track.default_volume = track.default_volume.clamp(86, 92);
         }
@@ -4239,7 +4239,7 @@ pub fn apply_installed_sfz_routing(
                     if matches!(tr.program, 29..=31) {
                         let uses_lead_amp = tr.suggested_fx_preset.as_deref() == Some("rock-lead-amp");
                         if uses_lead_amp && installed_sfz_ids.contains("rock-band:clean-guitar") {
-                            tr.default_volume = tr.default_volume.clamp(76, 82);
+                            tr.default_volume = tr.default_volume.clamp(68, 72);
                             Some("rock-band:clean-guitar")
                         } else if installed_sfz_ids.contains("rock-band:distorted-guitar") {
                             tr.default_volume = tr.default_volume.min(60);
@@ -6287,8 +6287,8 @@ mod tests {
         // Rock Electric Guitar with rock-lead-amp routes clean looped guitar into the 4x12 tube amp
         assert_eq!(rock_tracks[1].sfz_instrument_id.as_deref(), Some("rock-band:clean-guitar"));
         assert!(
-            (76..=82).contains(&rock_tracks[1].default_volume),
-            "amp-driven rock guitar must sit prominently at 76..=82, got {}",
+            (68..=72).contains(&rock_tracks[1].default_volume),
+            "amp-driven rock guitar must sit balanced at 68..=72, got {}",
             rock_tracks[1].default_volume
         );
         // Without rock-lead-amp FX, GM prog 30 still uses distorted-guitar SFZ
@@ -7008,8 +7008,8 @@ mod tests {
             rock_gtr.notes.len()
         );
         assert!(
-            rock_gtr.default_volume >= 76,
-            "Rock Electric Guitar volume floor must be >= 76, got {}",
+            rock_gtr.default_volume >= 68,
+            "Rock Electric Guitar volume floor must be >= 68, got {}",
             rock_gtr.default_volume
         );
 

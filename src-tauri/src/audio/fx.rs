@@ -1362,7 +1362,7 @@ impl SlotDsp {
                 let stage2_gain = 1.15 + drive_norm * 2.55;
                 let asym_bias = 0.05 + drive_norm * 0.09;
                 let bias_offset = asym_bias.tanh();
-                let amp_level = 0.44 / (1.0 + drive_norm * 0.22);
+                let amp_level = 0.34 / (1.0 + drive_norm * 0.22);
                 // Fast pre-gain optical/FET sustainer: lifts decaying clean notes smoothly into
                 // tube saturation so rock leads sing instead of thinning out, gated near silence.
                 let atk_c = (-1.0 / (0.004 * sr)).exp();
@@ -2801,8 +2801,8 @@ mod tests {
         let sustain_lift = out_tail_rms / in_tail_rms.max(1e-6);
         let sustain_ratio = out_tail_rms / out_early_rms.max(1e-6);
         assert!(
-            sustain_lift >= 2.6 && sustain_ratio >= 0.65 && out_tail_rms >= 0.16,
-            "high-gain pre-compressed GuitarAmp must sing and hold sustain (lift={sustain_lift:.2}x >= 2.6, tail/early={sustain_ratio:.2} >= 0.65, out_tail={out_tail_rms:.4} >= 0.16)"
+            sustain_lift >= 2.6 && sustain_ratio >= 0.65 && out_tail_rms >= 0.13,
+            "high-gain pre-compressed GuitarAmp must sing and hold sustain (lift={sustain_lift:.2}x >= 2.6, tail/early={sustain_ratio:.2} >= 0.65, out_tail={out_tail_rms:.4} >= 0.13)"
         );
     }
 

@@ -1696,6 +1696,10 @@ pub fn enhance_ai_midi_tracks_with_stems(
         .map(|t| t.notes.len())
         .sum();
 
+    let guitar_stem_profile = stem_map
+        .stem_profile(Some("guitar"))
+        .filter(|p| p.p95_rms > 0.0);
+
     // 1a. Harsh GM patch softening (unmerged, preserving each track's exact `source_stem`)
     let mut softened_tracks: Vec<ParsedMidiTrack> = Vec::with_capacity(tracks.len());
     for mut tr in tracks {
@@ -1734,6 +1738,30 @@ pub fn enhance_ai_midi_tracks_with_stems(
             } else {
                 0.0
             };
+            let guitar_overlap_ratio = if has_distorted_guitar
+                && matches!(tr.program, 56..=67)
+                && !tr.notes.is_empty()
+            {
+                if let Some(gp) = guitar_stem_profile {
+                    let hot_count = tr
+                        .notes
+                        .iter()
+                        .filter(|n| {
+                            let t_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                            gp.envelope.raw_rms(
+                                crate::audio::dynamics::DynamicsBand::Full,
+                                (t_sec - 0.04).max(0.0),
+                                t_sec + 0.08,
+                            ) >= gp.p95_rms * 0.18
+                        })
+                        .count();
+                    hot_count as f64 / tr.notes.len() as f64
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
 
             let new_program = match tr.program {
                 0..=5 if median_pitch >= 72 && density < 1.8 => {
@@ -1762,10 +1790,19 @@ pub fn enhance_ai_midi_tracks_with_stems(
                     // Distorted lead guitar melodies misclassified as Brass/Trumpet/Sax -> Lead Electric Guitar (30)
                     30
                 }
-                56 | 59 | 62..=63 if has_distorted_guitar && median_pitch >= 60 => {
-                    // High-register Trumpet / Synth Brass hallucinations in rock-lead mixes:
-                    // route melodic lead phrases strictly to Lead Electric Guitar (30), chordal bleed to Strings (48)
-                    if poly_ratio < 0.40 { 30 } else { 48 }
+                56..=63
+                    if has_distorted_guitar
+                        && (guitar_overlap_ratio >= 0.40
+                            || (matches!(tr.program, 56 | 59 | 62..=63) && median_pitch >= 56)) =>
+                {
+                    // Any GM Brass (Trumpet, Trombone, Tuba, French Horn, Brass Section, Synth Brass)
+                    // overlapping high-energy distorted guitar solo sections:
+                    // route melodic solo lines strictly to Lead Electric Guitar (30), chordal bleed to Sustain Strings (48)
+                    if poly_ratio < 0.40 && median_pitch >= 52 {
+                        30
+                    } else {
+                        48
+                    }
                 }
                 60 if median_dur < 0.75 => {
                     // Fast/short French Horn riffs sound nasal -> punchy Brass Section (61)
@@ -2316,11 +2353,13 @@ pub fn enhance_ai_midi_tracks_with_stems(
             .collect();
 
         if !lead_intervals.is_empty() {
-            let solo_pad_beats = 0.50 * beats_per_sec;
+            let solo_pad_beats = 0.65 * beats_per_sec;
             let unison_beats = 0.15 * beats_per_sec;
+            let rescue_dedup_beats = 0.09 * beats_per_sec;
             let gtr_profile = stem_map
                 .stem_profile(Some("guitar"))
                 .filter(|p| p.p95_rms > 0.0);
+            let mut rescued_lead_notes: Vec<TranscribedNote> = Vec::new();
 
             for tr in &mut stage_tracks {
                 if tr.is_drum || tr.preset != "brass" {
@@ -2336,7 +2375,7 @@ pub fn enhance_ai_midi_tracks_with_stems(
                             crate::audio::dynamics::DynamicsBand::Full,
                             (t_sec - 0.04).max(0.0),
                             t_sec + 0.08,
-                        ) >= gp.p95_rms * 0.22
+                        ) >= gp.p95_rms * 0.18
                     });
                     if !(in_solo_window || gtr_stem_hot) {
                         return true;
@@ -2346,7 +2385,16 @@ pub fn enhance_ai_midi_tracks_with_stems(
                             && (gp % 12 == bn.pitch % 12
                                 || ((gp as i16 - bn.pitch as i16).abs() % 12) == 7)
                     });
-                    if doubles_lead || bn.pitch >= 60 {
+                    if doubles_lead {
+                        return false;
+                    }
+                    if bn.pitch >= 55 {
+                        let already_covered = lead_intervals.iter().any(|&(gs, _ge, gp)| {
+                            (gs - bn.start_beat).abs() <= rescue_dedup_beats && gp == bn.pitch
+                        });
+                        if !already_covered {
+                            rescued_lead_notes.push(bn.clone());
+                        }
                         return false;
                     }
                     bn.velocity = ((bn.velocity as f32) * 0.55).round().max(32.0) as u8;
@@ -2354,6 +2402,21 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 });
                 if tr.notes.len() < 6 {
                     tr.notes.clear();
+                }
+            }
+            if !rescued_lead_notes.is_empty() {
+                if let Some(lead_tr) = stage_tracks.iter_mut().find(|t| {
+                    !t.is_drum
+                        && t.preset == "guitar"
+                        && (matches!(t.program, 29..=31)
+                            || t.suggested_fx_preset.as_deref() == Some("rock-lead-amp"))
+                }) {
+                    lead_tr.notes.extend(rescued_lead_notes);
+                    lead_tr.notes.sort_by(|a, b| {
+                        a.start_beat
+                            .total_cmp(&b.start_beat)
+                            .then_with(|| a.pitch.cmp(&b.pitch))
+                    });
                 }
             }
             stage_tracks.retain(|t| !t.notes.is_empty());
@@ -2920,6 +2983,9 @@ pub fn compute_reference_auto_mix(
             }
         } else if is_808_sub {
             track.default_volume = track.default_volume.clamp(42, 54);
+        }
+        if preset_id == "rock-lead-amp" {
+            track.default_volume = track.default_volume.clamp(76, 88);
         }
 
         let baseline: [f32; 3] = match track.preset.as_str() {
@@ -4165,7 +4231,7 @@ pub fn apply_installed_sfz_routing(
                     if matches!(tr.program, 29..=31) {
                         let uses_lead_amp = tr.suggested_fx_preset.as_deref() == Some("rock-lead-amp");
                         if uses_lead_amp && installed_sfz_ids.contains("rock-band:clean-guitar") {
-                            tr.default_volume = tr.default_volume.min(64);
+                            tr.default_volume = tr.default_volume.clamp(76, 82);
                             Some("rock-band:clean-guitar")
                         } else if installed_sfz_ids.contains("rock-band:distorted-guitar") {
                             tr.default_volume = tr.default_volume.min(60);
@@ -6212,7 +6278,11 @@ mod tests {
         assert_eq!(rock_tracks[0].sfz_instrument_id.as_deref(), Some("studio-drums:rock-kit"));
         // Rock Electric Guitar with rock-lead-amp routes clean looped guitar into the 4x12 tube amp
         assert_eq!(rock_tracks[1].sfz_instrument_id.as_deref(), Some("rock-band:clean-guitar"));
-        assert!(rock_tracks[1].default_volume <= 66, "amp-driven rock guitar must leave headroom, got {}", rock_tracks[1].default_volume);
+        assert!(
+            (76..=82).contains(&rock_tracks[1].default_volume),
+            "amp-driven rock guitar must sit prominently at 76..=82, got {}",
+            rock_tracks[1].default_volume
+        );
         // Without rock-lead-amp FX, GM prog 30 still uses distorted-guitar SFZ
         assert_eq!(rock_tracks[2].sfz_instrument_id.as_deref(), Some("rock-band:distorted-guitar"));
         assert_eq!(rock_tracks[3].sfz_instrument_id.as_deref(), Some("rock-band:clean-guitar"));
@@ -6830,6 +6900,178 @@ mod tests {
         assert_eq!(
             drone.default_hall_send, 0,
             "Bass drone must stay dry (0% hall send) to avoid sub mud"
+        );
+    }
+
+    #[test]
+    fn distorted_guitar_remaps_all_gm_brass_56_to_63_overlapping_solo_energy() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let samples = vec![0.40f32; sr as usize * 12];
+        let env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+        let mut map = StemDynamicsMap::from_mix_only(env.clone());
+        map.stems.insert("guitar".into(), StemAudioProfile::from_envelope(env.clone()));
+        map.stems.insert("other".into(), StemAudioProfile::from_envelope(env));
+
+        // Active distorted lead guitar during 0..10s (0..20 beats at 120 BPM)
+        let mut lead_gtr = make_test_track(
+            "Rock Electric Guitar",
+            "guitar",
+            false,
+            0,
+            30,
+            Some("guitar"),
+            Some("rock-lead-amp"),
+        );
+        lead_gtr.notes = (0..10)
+            .map(|i| TranscribedNote {
+                pitch: 67 + (i % 5) as u8,
+                start_beat: i as f64 * 2.0,
+                duration_beats: 1.5,
+                velocity: 100,
+                label: "G4".into(),
+            })
+            .collect();
+
+        // French Horn (prog 60) single-voice melody leaking on other.wav during guitar solo
+        let mut horn_lead = make_test_track(
+            "French Horn",
+            "brass",
+            false,
+            0,
+            60,
+            Some("other"),
+            Some("epic-brass"),
+        );
+        horn_lead.notes = (0..8)
+            .map(|i| TranscribedNote {
+                pitch: 62 + (i % 4) as u8,
+                start_beat: 0.5 + i as f64 * 2.0,
+                duration_beats: 1.0,
+                velocity: 92,
+                label: "D4".into(),
+            })
+            .collect();
+
+        // Brass Section (prog 61) chordal harmony leaking on other.wav during guitar solo
+        let mut brass_chords = make_test_track(
+            "Brass Section",
+            "brass",
+            false,
+            0,
+            61,
+            Some("other"),
+            Some("epic-brass"),
+        );
+        brass_chords.notes = vec![
+            TranscribedNote { pitch: 55, start_beat: 2.0, duration_beats: 2.0, velocity: 88, label: "G3".into() },
+            TranscribedNote { pitch: 62, start_beat: 2.0, duration_beats: 2.0, velocity: 88, label: "D4".into() },
+            TranscribedNote { pitch: 55, start_beat: 6.0, duration_beats: 2.0, velocity: 88, label: "G3".into() },
+            TranscribedNote { pitch: 62, start_beat: 6.0, duration_beats: 2.0, velocity: 88, label: "D4".into() },
+            TranscribedNote { pitch: 55, start_beat: 10.0, duration_beats: 2.0, velocity: 88, label: "G3".into() },
+            TranscribedNote { pitch: 62, start_beat: 10.0, duration_beats: 2.0, velocity: 88, label: "D4".into() },
+        ];
+
+        let out = enhance_ai_midi_tracks_with_stems(
+            vec![lead_gtr, horn_lead, brass_chords],
+            &map,
+            120.0,
+            0.0,
+            Some("G Minor"),
+        );
+
+        let surviving_brass: usize = out
+            .iter()
+            .filter(|t| t.preset == "brass")
+            .map(|t| t.notes.len())
+            .sum();
+        assert_eq!(
+            surviving_brass, 0,
+            "GM Brass 56..=63 overlapping distorted guitar solo energy must be remapped/suppressed, got {surviving_brass}"
+        );
+
+        let rock_gtr = out
+            .iter()
+            .find(|t| t.preset == "guitar" && t.program == 30)
+            .expect("Rock Electric Guitar track must exist");
+        assert!(
+            rock_gtr.notes.len() >= 14,
+            "melodic French Horn solo phrases should merge into Rock Electric Guitar, got {} notes",
+            rock_gtr.notes.len()
+        );
+        assert!(
+            rock_gtr.default_volume >= 76,
+            "Rock Electric Guitar volume floor must be >= 76, got {}",
+            rock_gtr.default_volume
+        );
+
+        let strings_notes: usize = out
+            .iter()
+            .filter(|t| t.preset == "strings")
+            .map(|t| t.notes.len())
+            .sum();
+        assert!(
+            strings_notes >= 4,
+            "chordal Brass Section bleed during guitar solo should remap to Sustain Strings, got {strings_notes}"
+        );
+    }
+
+    #[test]
+    fn non_rock_orchestral_arrangement_preserves_legitimate_brass_section() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let samples = vec![0.40f32; sr as usize * 8];
+        let env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+        let mut map = StemDynamicsMap::from_mix_only(env.clone());
+        map.stems.insert("other".into(), StemAudioProfile::from_envelope(env));
+
+        let mut strings = make_test_track(
+            "String Ensemble",
+            "strings",
+            false,
+            0,
+            48,
+            Some("other"),
+            Some("cinematic-strings"),
+        );
+        strings.notes = vec![
+            TranscribedNote { pitch: 67, start_beat: 0.0, duration_beats: 4.0, velocity: 90, label: "G4".into() },
+        ];
+
+        let mut brass = make_test_track(
+            "Brass Section",
+            "brass",
+            false,
+            0,
+            61,
+            Some("other"),
+            Some("epic-brass"),
+        );
+        brass.notes = (0..8)
+            .map(|i| TranscribedNote {
+                pitch: 55 + (i % 3) as u8 * 4,
+                start_beat: i as f64 * 1.5,
+                duration_beats: 1.0,
+                velocity: 96,
+                label: "G3".into(),
+            })
+            .collect();
+
+        let out = enhance_ai_midi_tracks_with_stems(
+            vec![strings, brass],
+            &map,
+            120.0,
+            0.0,
+            Some("G Minor"),
+        );
+        let brass_notes: usize = out
+            .iter()
+            .filter(|t| t.preset == "brass")
+            .map(|t| t.notes.len())
+            .sum();
+        assert!(
+            brass_notes >= 6,
+            "non-rock orchestral arrangement must preserve legitimate Brass Section, got {brass_notes}"
         );
     }
 }

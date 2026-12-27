@@ -217,6 +217,29 @@ pub struct SongImportToolsStatus {
     pub mt3_models_dir: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractStemMidiRequest {
+    pub file_path: String,
+    #[serde(default)]
+    pub stem_kind: Option<String>,
+    pub bpm: f32,
+    #[serde(default)]
+    pub detected_key: Option<String>,
+    #[serde(default)]
+    pub first_downbeat_sec: f64,
+    #[serde(default = "default_true")]
+    pub auto_apply_fx: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractStemMidiResult {
+    pub stem_kind: String,
+    pub tracks: Vec<ParsedMidiTrack>,
+    pub ai_engine_used: String,
+}
+
 pub struct SongImportManager {
     cancelled: Arc<AtomicBool>,
     is_running: Arc<AtomicBool>,
@@ -4332,6 +4355,480 @@ fn build_bass_track_from_stem(bass_res: BassStemTranscription) -> ParsedMidiTrac
     }
 }
 
+/// Infers a canonical stem kind (`drums`, `bass`, `guitar`, `piano`, `vocals`, or `other`)
+/// from a stem audio file's filename so legacy saved projects without explicit `stemKind`
+/// metadata still work seamlessly with per-track "Extract MIDI".
+pub fn infer_stem_kind_from_path(path: &Path) -> &'static str {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if stem.contains("drum") || stem.contains("perc") {
+        "drums"
+    } else if stem.contains("bass") {
+        "bass"
+    } else if stem.contains("guitar") {
+        "guitar"
+    } else if stem.contains("piano") || stem.contains("keys") {
+        "piano"
+    } else if stem.contains("vocal") || stem.contains("vox") {
+        "vocals"
+    } else {
+        "other"
+    }
+}
+
+/// Pure-Rust single-stem MIDI extractor for `"drums"` and `"bass"`, aligned to `first_downbeat_sec`.
+#[cfg(desktop)]
+pub fn extract_pure_rust_stem_tracks(
+    stem_kind: &str,
+    samples: &[f32],
+    sr: u32,
+    bpm: f32,
+    first_downbeat_sec: f64,
+) -> Result<Vec<ParsedMidiTrack>, String> {
+    let safe_bpm = bpm.clamp(40.0, 240.0);
+    let safe_db = first_downbeat_sec.max(0.0);
+    match stem_kind {
+        "bass" => {
+            let bass_res = transcribe_bass_stem_808(samples, sr, safe_bpm, safe_db);
+            if bass_res.notes.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![build_bass_track_from_stem(bass_res)])
+            }
+        }
+        "drums" => {
+            let rust_drums = transcribe_drum_stem_hybrid(samples, sr, safe_bpm, safe_db);
+            let active_win = detect_drum_active_window(samples, sr);
+            let drums_env = AudioDynamicsEnvelope::from_samples(samples, sr);
+            let mut fused_notes = fuse_hybrid_drums_with_env(
+                &[],
+                &rust_drums.notes,
+                &[],
+                Some(&drums_env),
+                safe_bpm,
+                safe_db,
+                rust_drums.is_electronic_trap,
+            );
+            if let Some((win_start, win_end)) = active_win {
+                let secs_per_beat = 60.0 / (safe_bpm as f64);
+                fused_notes.retain(|n| {
+                    let t_sec = n.start_beat * secs_per_beat + safe_db;
+                    t_sec >= (win_start - 0.15) && t_sec <= (win_end + 0.25)
+                });
+            }
+            if fused_notes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let (bank, program, name, fx) = if rust_drums.is_electronic_trap {
+                (
+                    HARP_STUDIO_SYNTH_BANK,
+                    STUDIO_TRAP_DRUMS_PROGRAM,
+                    "Trap / 808 Drums",
+                    "trap-808-drums",
+                )
+            } else {
+                (128, 0, "Drum Kit", "cinematic-drums")
+            };
+            Ok(vec![ParsedMidiTrack {
+                name: name.to_string(),
+                preset: "drums".to_string(),
+                is_drum: true,
+                bank,
+                program,
+                suggested_fx_preset: Some(fx.to_string()),
+                suggested_fx_params: None,
+                sfz_instrument_id: None,
+                default_sidechain_duck: 0,
+                default_hall_send: 0,
+                source_stem: Some("drums".to_string()),
+                notes: fused_notes,
+                control_events: Vec::new(),
+                default_volume: 86,
+                default_pan: 0,
+            }])
+        }
+        _ => Err(format!(
+            "Stem kind '{stem_kind}' requires AI melodic transcription."
+        )),
+    }
+}
+
+/// Runs single-stem MIDI transcription for Hybrid Mode's per-track "Extract MIDI" button.
+/// Aligns all extracted notes to `request.first_downbeat_sec` using `request.bpm`, applies
+/// stem-guided dynamics/FX enhancement and installed SFZ routing, and returns editable MIDI tracks.
+pub async fn extract_single_stem_midi(
+    app: AppHandle,
+    request: ExtractStemMidiRequest,
+) -> Result<ExtractStemMidiResult, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, request);
+        return Err("Single-stem MIDI extraction is available on desktop builds.".to_string());
+    }
+
+    #[cfg(desktop)]
+    {
+        let wav_path = PathBuf::from(request.file_path.trim());
+        if !wav_path.is_file() {
+            return Err(format!("Stem audio file not found: {}", wav_path.display()));
+        }
+
+        let canonical_kind = request
+            .stem_kind
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "full")
+            .unwrap_or_else(|| infer_stem_kind_from_path(&wav_path).to_string());
+        let safe_bpm = if request.bpm.is_finite() && request.bpm > 1.0 {
+            request.bpm.clamp(40.0, 240.0)
+        } else {
+            120.0
+        };
+        let safe_db = if request.first_downbeat_sec.is_finite() {
+            request.first_downbeat_sec.max(0.0)
+        } else {
+            0.0
+        };
+
+        let imports_root = project_audio_dir(&app)?.join("imports");
+        std::fs::create_dir_all(&imports_root)
+            .map_err(|e| format!("Failed to create imports folder: {e}"))?;
+        let work_dir = imports_root.join(format!("extract-{}", timestamp_ms()));
+        std::fs::create_dir_all(&work_dir)
+            .map_err(|e| format!("Failed to create extract job folder: {e}"))?;
+        let _work_dir_guard = TempDirGuard(work_dir.clone());
+        let local_manager = SongImportManager::new();
+
+        let mut engine_parts: Vec<String> = Vec::new();
+        let mut collected_tracks: Vec<ParsedMidiTrack> = Vec::new();
+
+        match canonical_kind.as_str() {
+            "drums" => {
+                let d_path = wav_path.clone();
+                let (rust_drums, active_win, drums_env) = tokio::task::spawn_blocking(move || {
+                    let (samples, sr) = load_wav_mono(&d_path)?;
+                    let active_win = detect_drum_active_window(&samples, sr);
+                    let drums_env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+                    Ok::<_, String>((
+                        transcribe_drum_stem_hybrid(&samples, sr, safe_bpm, safe_db),
+                        active_win,
+                        drums_env,
+                    ))
+                })
+                .await
+                .map_err(|e| format!("Drum extraction worker failed: {e}"))??;
+                engine_parts.push("Hybrid Drums".to_string());
+
+                let mut adtof_hits: Vec<TranscribedNote> = Vec::new();
+                if let Ok(models_dir) = ensure_mt3_models_dir(&app) {
+                    if has_adtof_marker(&models_dir) {
+                        let adtof_mid = work_dir.join("adtof_single_drums.mid");
+                        if invoke_adtof_drums(
+                            &app,
+                            &local_manager,
+                            &wav_path,
+                            &adtof_mid,
+                            &models_dir,
+                            65.0,
+                            SONG_IMPORT_PROGRESS_EVENT,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            let adtof_opts = MidiPostProcessOptions {
+                                target_bpm: Some(safe_bpm),
+                                first_downbeat_sec: safe_db,
+                                min_note_duration_ms: 20.0,
+                                dedup_window_ms: 20.0,
+                                min_track_notes: 1,
+                                smart_bass_split: false,
+                                quantize_grid_beats: None,
+                            };
+                            if let Ok(Ok(ap)) = tokio::task::spawn_blocking(move || {
+                                parse_midi_file(&adtof_mid, &adtof_opts)
+                            })
+                            .await
+                            {
+                                adtof_hits = ap.tracks.into_iter().flat_map(|t| t.notes).collect();
+                                if !adtof_hits.is_empty() {
+                                    engine_parts.push("ADTOF".to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut fused_notes = fuse_hybrid_drums_with_env(
+                    &adtof_hits,
+                    &rust_drums.notes,
+                    &[],
+                    Some(&drums_env),
+                    safe_bpm,
+                    safe_db,
+                    rust_drums.is_electronic_trap,
+                );
+                if let Some((win_start, win_end)) = active_win {
+                    let secs_per_beat = 60.0 / (safe_bpm as f64);
+                    fused_notes.retain(|n| {
+                        let t_sec = n.start_beat * secs_per_beat + safe_db;
+                        t_sec >= (win_start - 0.15) && t_sec <= (win_end + 0.25)
+                    });
+                }
+                if !fused_notes.is_empty() {
+                    let (bank, program, name, fx) = if rust_drums.is_electronic_trap {
+                        (
+                            HARP_STUDIO_SYNTH_BANK,
+                            STUDIO_TRAP_DRUMS_PROGRAM,
+                            "Trap / 808 Drums",
+                            "trap-808-drums",
+                        )
+                    } else {
+                        (128, 0, "Drum Kit", "cinematic-drums")
+                    };
+                    collected_tracks.push(ParsedMidiTrack {
+                        name: name.to_string(),
+                        preset: "drums".to_string(),
+                        is_drum: true,
+                        bank,
+                        program,
+                        suggested_fx_preset: Some(fx.to_string()),
+                        suggested_fx_params: None,
+                        sfz_instrument_id: None,
+                        default_sidechain_duck: 0,
+                        default_hall_send: 0,
+                        source_stem: Some("drums".to_string()),
+                        notes: fused_notes,
+                        control_events: Vec::new(),
+                        default_volume: 86,
+                        default_pan: 0,
+                    });
+                }
+            }
+            "bass" => {
+                let b_path = wav_path.clone();
+                let tracks = tokio::task::spawn_blocking(move || {
+                    let (samples, sr) = load_wav_mono(&b_path)?;
+                    extract_pure_rust_stem_tracks("bass", &samples, sr, safe_bpm, safe_db)
+                })
+                .await
+                .map_err(|e| format!("Bass extraction worker failed: {e}"))??;
+                engine_parts.push("Rust Bass Tracker".to_string());
+                collected_tracks.extend(tracks);
+            }
+            _ => {
+                let uv_ok = tokio::task::spawn_blocking(|| which_exists("uvx", &["--version"]))
+                    .await
+                    .unwrap_or(false);
+                if !uv_ok {
+                    return Err(
+                        "Extracting melodic MIDI requires `uv` (`uvx` not found). Install `uv` or set up the AI MIDI Engine in the Plugins tab."
+                            .to_string(),
+                    );
+                }
+                let models_dir = ensure_mt3_models_dir(&app)?;
+                if !has_yourmt3_checkpoint(&models_dir) {
+                    return Err(
+                        "AI MIDI Engine (YourMT3+) is not installed yet. Open the Plugins tab to install it first."
+                            .to_string(),
+                    );
+                }
+
+                let out_mid = work_dir.join(format!("extract_{canonical_kind}.mid"));
+                let used_cuda = run_yourmt3_transcribe(
+                    &app,
+                    &local_manager,
+                    &YourMt3RunOptions {
+                        input_wav: &wav_path,
+                        output_mid: &out_mid,
+                        models_dir: &models_dir,
+                        progress: ProgressRange {
+                            base: 10.0,
+                            span: 75.0,
+                        },
+                        event_channel: SONG_IMPORT_PROGRESS_EVENT,
+                    },
+                )
+                .await?;
+                engine_parts.push(if used_cuda {
+                    "YourMT3+ (CUDA)".to_string()
+                } else {
+                    "YourMT3+ (CPU)".to_string()
+                });
+
+                let guitar_timbre = if canonical_kind == "guitar" {
+                    let g_path = wav_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        load_wav_mono(&g_path)
+                            .map(|(s, sr)| classify_guitar_stem_timbre(&s, sr))
+                            .unwrap_or(GuitarTimbre::AcousticNylon)
+                    })
+                    .await
+                    .unwrap_or(GuitarTimbre::AcousticNylon)
+                } else {
+                    GuitarTimbre::AcousticNylon
+                };
+
+                let parse_opts = MidiPostProcessOptions {
+                    target_bpm: Some(safe_bpm),
+                    first_downbeat_sec: safe_db,
+                    min_note_duration_ms: 35.0,
+                    dedup_window_ms: 25.0,
+                    min_track_notes: 4,
+                    smart_bass_split: false,
+                    quantize_grid_beats: None,
+                };
+                let parsed = tokio::task::spawn_blocking(move || {
+                    parse_midi_file(&out_mid, &parse_opts)
+                })
+                .await
+                .map_err(|e| format!("MIDI parser worker failed: {e}"))??;
+
+                let has_distorted_guitar_lead = canonical_kind == "guitar"
+                    && guitar_timbre == GuitarTimbre::DistortedElectric
+                    && parsed.tracks.iter().any(|t| {
+                        !t.is_drum && matches!(t.program, 24..=31 | 56..=67 | 80..=81)
+                    });
+
+                for mut tr in parsed.tracks {
+                    if tr.is_drum || (canonical_kind == "guitar" && tr.preset == "bass") {
+                        continue;
+                    }
+                    if has_distorted_guitar_lead {
+                        if matches!(tr.program, 24..=31 | 56..=67 | 80..=81) {
+                            tr.program = 30;
+                            tr.preset = "guitar".to_string();
+                            tr.name = "Rock Electric Guitar".to_string();
+                            tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
+                        } else {
+                            continue;
+                        }
+                    } else if canonical_kind == "guitar"
+                        && guitar_timbre == GuitarTimbre::AcousticNylon
+                        && matches!(tr.program, 0..=7 | 24..=25)
+                    {
+                        tr.program = 24;
+                        tr.preset = "guitar".to_string();
+                        tr.name = "Nylon Guitar".to_string();
+                        tr.suggested_fx_preset = Some("nylon-oud-pluck".to_string());
+                    } else if canonical_kind == "guitar"
+                        && guitar_timbre == GuitarTimbre::CleanElectric
+                        && matches!(tr.program, 0..=7 | 24..=28)
+                    {
+                        tr.program = 27;
+                        tr.preset = "guitar".to_string();
+                        tr.name = "Clean Electric Guitar".to_string();
+                        tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
+                    } else if canonical_kind == "guitar"
+                        && guitar_timbre == GuitarTimbre::DistortedElectric
+                        && matches!(tr.program, 0..=7 | 24..=31 | 56..=67 | 80..=81)
+                    {
+                        tr.program = 30;
+                        tr.preset = "guitar".to_string();
+                        tr.name = "Rock Electric Guitar".to_string();
+                        tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
+                    } else if canonical_kind == "vocals" {
+                        tr.name = format!("Lead / {}", tr.name);
+                    }
+                    tr.source_stem = Some(canonical_kind.clone());
+                    collected_tracks.push(tr);
+                }
+
+                if canonical_kind == "guitar" && has_basic_pitch_marker(&models_dir) {
+                    let bp_mid = work_dir.join("basic_pitch_single_guitar.mid");
+                    if invoke_basic_pitch_guitar(
+                        &app,
+                        &local_manager,
+                        &wav_path,
+                        &bp_mid,
+                        &models_dir,
+                        safe_bpm,
+                        90.0,
+                        SONG_IMPORT_PROGRESS_EVENT,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        let bp_opts = MidiPostProcessOptions {
+                            target_bpm: Some(safe_bpm),
+                            first_downbeat_sec: safe_db,
+                            min_note_duration_ms: 30.0,
+                            dedup_window_ms: 20.0,
+                            min_track_notes: 4,
+                            smart_bass_split: false,
+                            quantize_grid_beats: None,
+                        };
+                        if let Ok(Ok(bp_parsed)) = tokio::task::spawn_blocking(move || {
+                            parse_midi_file(&bp_mid, &bp_opts)
+                        })
+                        .await
+                        {
+                            if bp_parsed.tracks.iter().any(|t| !t.is_drum && !t.notes.is_empty()) {
+                                collected_tracks = crate::midi_import::fuse_guitar_transcriptions(
+                                    collected_tracks,
+                                    &bp_parsed.tracks,
+                                    safe_bpm,
+                                    guitar_timbre,
+                                );
+                                engine_parts.push("Basic Pitch".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut final_tracks = if request.auto_apply_fx && !collected_tracks.is_empty() {
+            let env_wav = wav_path.clone();
+            let kind_owned = canonical_kind.clone();
+            let key_owned = request.detected_key.clone();
+            tokio::task::spawn_blocking(move || {
+                let stem_refs = [(kind_owned.as_str(), env_wav.as_path())];
+                match crate::audio::dynamics::StemDynamicsMap::from_mix_and_stems(
+                    &env_wav,
+                    &stem_refs,
+                ) {
+                    Ok(stem_map) => crate::midi_import::enhance_ai_midi_tracks_with_stems(
+                        collected_tracks,
+                        &stem_map,
+                        safe_bpm,
+                        safe_db,
+                        key_owned.as_deref(),
+                    ),
+                    Err(_) => collected_tracks,
+                }
+            })
+            .await
+            .map_err(|e| format!("Stem MIDI enhancement worker failed: {e}"))?
+        } else {
+            collected_tracks
+        };
+
+        if let Ok((storage, _)) = crate::sfz_packs::resolve_pack_storage_dir(&app) {
+            let is_trap = final_tracks
+                .iter()
+                .any(|t| t.is_drum && t.bank == HARP_STUDIO_SYNTH_BANK);
+            let installed = crate::sfz_packs::list_installed_sfz_instrument_ids(&storage);
+            apply_installed_sfz_routing(&mut final_tracks, &installed, is_trap);
+        }
+
+        final_tracks.retain(|t| !t.notes.is_empty());
+        if final_tracks.is_empty() {
+            return Err(format!(
+                "No playable MIDI notes were detected in the {canonical_kind} stem."
+            ));
+        }
+
+        Ok(ExtractStemMidiResult {
+            stem_kind: canonical_kind,
+            tracks: final_tracks,
+            ai_engine_used: engine_parts.join(" + "),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4653,5 +5150,85 @@ mod tests {
         assert_eq!(finger_tr.program, 33);
         assert_eq!(finger_tr.name, "Finger Bass");
         assert_eq!(finger_tr.suggested_fx_preset.as_deref(), Some("electric-bass-punch"));
+    }
+
+    #[test]
+    fn infer_stem_kind_from_path_handles_standard_and_fallback_names() {
+        assert_eq!(infer_stem_kind_from_path(Path::new("C:/audio/drums.wav")), "drums");
+        assert_eq!(infer_stem_kind_from_path(Path::new("/tmp/song/bass.wav")), "bass");
+        assert_eq!(infer_stem_kind_from_path(Path::new("guitar.wav")), "guitar");
+        assert_eq!(infer_stem_kind_from_path(Path::new("Song - Piano.WAV")), "piano");
+        assert_eq!(infer_stem_kind_from_path(Path::new("vocals.wav")), "vocals");
+        assert_eq!(infer_stem_kind_from_path(Path::new("custom_mix.wav")), "other");
+    }
+
+    #[test]
+    fn extract_single_stem_pure_rust_aligns_bass_and_drums_to_first_downbeat() {
+        let sr = 48_000u32;
+        let bpm = 120.0f32;
+        let first_downbeat_sec = 0.50f64;
+        // 2.0s mono bass clip: silent 0.0..0.5s, steady A1 (55 Hz) 0.50..1.50s
+        let total = (sr as usize) * 2;
+        let mut bass_samples = vec![0.0f32; total];
+        for (i, s) in bass_samples.iter_mut().enumerate() {
+            let t = i as f64 / sr as f64;
+            if (0.50..1.50).contains(&t) {
+                let env = ((t - 0.50) / 0.015).min(1.0) * ((1.50 - t) / 0.03).min(1.0);
+                *s = (2.0 * std::f64::consts::PI * 55.0 * t).sin() as f32 * 0.65 * env as f32;
+            }
+        }
+        let bass_tracks = extract_pure_rust_stem_tracks(
+            "bass",
+            &bass_samples,
+            sr,
+            bpm,
+            first_downbeat_sec,
+        )
+        .expect("bass extraction");
+        assert_eq!(bass_tracks.len(), 1);
+        assert!(
+            !bass_tracks[0].notes.is_empty(),
+            "expected detected bass note"
+        );
+        let first_beat = bass_tracks[0].notes[0].start_beat;
+        assert!(
+            first_beat <= 0.15,
+            "expected bass note aligned to Bar 1 (beat ~0.0), got beat {first_beat:.3}"
+        );
+
+        // 2.0s mono drum clip: punchy 70 Hz kick burst at t = 0.50s and t = 1.00s
+        let mut drum_samples = vec![0.0f32; total];
+        for hit_t in [0.50f64, 1.00f64] {
+            let start = (hit_t * sr as f64) as usize;
+            let len = (0.14 * sr as f64) as usize;
+            for k in 0..len {
+                if start + k >= total {
+                    break;
+                }
+                let dt = k as f64 / sr as f64;
+                let decay = (-dt * 26.0).exp();
+                let freq = 60.0 + 95.0 * (-dt * 45.0).exp();
+                drum_samples[start + k] +=
+                    (2.0 * std::f64::consts::PI * freq * dt).sin() as f32 * 0.85 * decay as f32;
+            }
+        }
+        let drum_tracks = extract_pure_rust_stem_tracks(
+            "drums",
+            &drum_samples,
+            sr,
+            bpm,
+            first_downbeat_sec,
+        )
+        .expect("drum extraction");
+        assert_eq!(drum_tracks.len(), 1);
+        assert!(
+            !drum_tracks[0].notes.is_empty(),
+            "expected detected drum hits"
+        );
+        let first_hit = drum_tracks[0].notes[0].start_beat;
+        assert!(
+            first_hit <= 0.15,
+            "expected first drum hit aligned to Bar 1 (beat ~0.0), got beat {first_hit:.3}"
+        );
     }
 }

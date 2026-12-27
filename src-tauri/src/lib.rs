@@ -134,6 +134,7 @@ pub fn run() {
             commands::song_import_install_ytdlp,
             commands::song_import_start,
             commands::song_import_cancel,
+            commands::song_import_extract_stem_midi,
             commands::song_import_install_ai_midi_engine,
             commands::song_import_cancel_ai_midi_install,
             commands::analyze_song_track,

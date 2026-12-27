@@ -40,9 +40,9 @@ use crate::soundpacks::{
     SoundPackItem, SoundPackManager,
 };
 use crate::stems::{
-    check_song_import_tools, install_ai_midi_engine, install_ytdlp, start_song_import,
-    AiMidiInstallManager, ImportedSongResult, SongImportManager, SongImportRequest,
-    SongImportToolsStatus,
+    check_song_import_tools, extract_single_stem_midi, install_ai_midi_engine, install_ytdlp,
+    start_song_import, AiMidiInstallManager, ExtractStemMidiRequest, ExtractStemMidiResult,
+    ImportedSongResult, SongImportManager, SongImportRequest, SongImportToolsStatus,
 };
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
@@ -685,6 +685,14 @@ pub async fn song_import_start(
 #[tauri::command]
 pub fn song_import_cancel(manager: State<'_, SongImportManager>) {
     manager.cancel();
+}
+
+#[tauri::command]
+pub async fn song_import_extract_stem_midi(
+    request: ExtractStemMidiRequest,
+    app: AppHandle,
+) -> Result<ExtractStemMidiResult, String> {
+    extract_single_stem_midi(app, request).await
 }
 
 #[tauri::command]

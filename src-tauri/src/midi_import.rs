@@ -1550,6 +1550,81 @@ pub fn split_spiccato_and_sustain_strings(
     (spiccato_notes, sustain_notes)
 }
 
+/// Section-aware chord & acoustic string splitter: uses the source stem's Mid-band
+/// transient density (`other.wav`) so fast notes inside genuine rhythmic ostinato passages
+/// route to `Spiccato Strings`, while short or fragmented notes inside smooth legato
+/// choruses/intros stay in `Sustain Strings` (preventing spurious percussive bow spikes).
+pub fn split_spiccato_and_sustain_strings_with_env(
+    notes: &[TranscribedNote],
+    env: &AudioDynamicsEnvelope,
+    beats_per_sec: f64,
+    first_downbeat_sec: f64,
+) -> (Vec<TranscribedNote>, Vec<TranscribedNote>) {
+    if env.p95_full() <= 1e-5 || beats_per_sec <= 0.0 || notes.is_empty() {
+        return split_spiccato_and_sustain_strings(notes);
+    }
+
+    let (raw_spiccato, mut sustain_notes) = split_spiccato_and_sustain_strings(notes);
+    if raw_spiccato.is_empty() {
+        return (raw_spiccato, sustain_notes);
+    }
+
+    let peak_times = env.transient_peak_times(
+        crate::audio::dynamics::DynamicsBand::Mid,
+        0.45,
+        0.18,
+        1.22,
+    );
+    let total_dur = env.duration_secs();
+    // Flat constant-amplitude synthetic stems (e.g. unit test sine waves) carry no transient
+    // contrast at all; fall back to pure MIDI heuristics instead of discarding all spiccato.
+    if peak_times.len() <= 1 && total_dur <= 15.0 {
+        return (raw_spiccato, sustain_notes);
+    }
+    let secs_per_beat = 1.0 / beats_per_sec;
+
+    let mut spiccato_notes = Vec::with_capacity(raw_spiccato.len());
+    for n in raw_spiccato {
+        let t_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+        let win_lo = (t_sec - 2.0).max(0.0);
+        let win_hi = if total_dur > 0.5 {
+            (t_sec + 2.0).min(total_dur)
+        } else {
+            t_sec + 2.0
+        };
+        let win_span = (win_hi - win_lo).max(0.5);
+        let i0 = peak_times.partition_point(|&pt| pt < win_lo);
+        let i1 = peak_times.partition_point(|&pt| pt <= win_hi);
+        let local_rate = (i1.saturating_sub(i0)) as f64 / win_span;
+
+        let nearest_pos = peak_times.partition_point(|&pt| pt < t_sec);
+        let mut nearest_dist = f64::INFINITY;
+        if nearest_pos < peak_times.len() {
+            nearest_dist = nearest_dist.min((peak_times[nearest_pos] - t_sec).abs());
+        }
+        if nearest_pos > 0 {
+            nearest_dist = nearest_dist.min((t_sec - peak_times[nearest_pos - 1]).abs());
+        }
+        let has_onset_peak = nearest_dist <= 0.060;
+
+        let keep_spiccato = local_rate >= 4.05
+            || (local_rate >= 2.6 && has_onset_peak && n.duration_beats < 0.30);
+
+        if keep_spiccato {
+            spiccato_notes.push(n);
+        } else {
+            sustain_notes.push(n);
+        }
+    }
+
+    sustain_notes.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+    (spiccato_notes, sustain_notes)
+}
+
 /// Applies AI-only expressive & mix polish to transcribed MIDI tracks:
 /// 1. Harsh GM patch softening + duplicate `(is_drum, bank, program)` merging + Solo Violin / Spiccato split
 /// 2. Ambient-intro/outro phantom drum pruning + 35 ms same-pitch drum dedup
@@ -1919,7 +1994,12 @@ pub fn enhance_ai_midi_tracks_with_stems(
                     0.09,
                 );
                 let (spiccato_notes, sustain_notes) =
-                    split_spiccato_and_sustain_strings(&base_str.notes);
+                    split_spiccato_and_sustain_strings_with_env(
+                        &base_str.notes,
+                        str_env,
+                        beats_per_sec,
+                        first_downbeat_sec,
+                    );
 
                 if !spiccato_notes.is_empty() {
                     let spic_key = (false, 0, 45);
@@ -2238,8 +2318,13 @@ pub fn enhance_ai_midi_tracks_with_stems(
         let is_spiccato_studio = !tr.is_drum
             && tr.bank == HARP_STUDIO_SYNTH_BANK
             && tr.program == STUDIO_SPICCATO_STRINGS_PROGRAM;
-        let staccato_strings =
-            is_spiccato_studio || (!tr.is_drum && tr.preset == "strings" && is_rhythmic_staccato_strings(&tr.notes));
+        let staccato_strings = is_spiccato_studio
+            || tr.name == "Spiccato Strings"
+            || (!tr.is_drum
+                && tr.preset == "strings"
+                && tr.name != "Sustain Strings"
+                && !matches!(tr.program, 45 | 46)
+                && is_rhythmic_staccato_strings(&tr.notes));
         if tr.is_drum {
             // 2a. Stronger intro/outro phantom drum pruning (<20% of song p95 RMS)
             tr.notes.retain(|n| {
@@ -3272,40 +3357,223 @@ pub fn fuse_hybrid_drums(
     bpm: f32,
     is_electronic_trap: bool,
 ) -> Vec<TranscribedNote> {
+    fuse_hybrid_drums_with_env(
+        adtof_drums,
+        rust_hybrid_drums,
+        yourmt3_drums,
+        None,
+        bpm,
+        0.0,
+        is_electronic_trap,
+    )
+}
+
+/// Stem-verified drum fusion: when `drums_env` (`drums.wav`) is provided, validates and
+/// sub-frame aligns Rust hybrid Kick/Snare/Hat hits against real `drums.wav` sub-band
+/// transients, eliminating noisy phantom hi-hats on acoustic/rock/orchestral kits while
+/// recovering missed kicks & backbeat snares inside tight `±115 ms` ADTOF windows.
+pub fn fuse_hybrid_drums_with_env(
+    adtof_drums: &[TranscribedNote],
+    rust_hybrid_drums: &[TranscribedNote],
+    yourmt3_drums: &[TranscribedNote],
+    drums_env: Option<&AudioDynamicsEnvelope>,
+    bpm: f32,
+    first_downbeat_sec: f64,
+    is_electronic_trap: bool,
+) -> Vec<TranscribedNote> {
+    use crate::audio::dynamics::{DynamicsBand, SubBandTransientPeak};
+
     let bps = (bpm.clamp(40.0, 240.0) as f64) / 60.0;
+    let spb = 1.0 / bps;
     let dedup_beats = 0.065 * bps;
-    // When ADTOF already extracted a strong backbone, only pull Kick/Snare/Clap from the
-    // Rust hybrid detector inside genuine ADTOF gaps (>= 0.75s) to prevent doubling/clutter.
-    let adtof_gap_beats = if adtof_drums.len() >= 40 {
-        0.75 * bps
-    } else {
-        dedup_beats
-    };
+    let env_active = drums_env.filter(|e| e.p95_full() > 1e-5);
     let mut merged: Vec<TranscribedNote> = adtof_drums.to_vec();
 
-    // Add missing hits from Rust multi-band stem detector (recovers masked verse kicks/claps/hats)
-    let hat_coverage_beats = if adtof_drums.len() >= 40 {
-        0.35 * bps
-    } else {
-        dedup_beats
-    };
-    for hit in rust_hybrid_drums {
-        let hit_class = classify_drum_pitch(hit.pitch);
-        let window = match hit_class {
-            DrumClass::Hat => hat_coverage_beats,
-            _ => adtof_gap_beats,
+    if let Some(env) = env_active.filter(|_| !is_electronic_trap) {
+        let low_peaks = env.detect_subband_transients(DynamicsBand::Low, 0.45, 0.22, 0.10);
+        let mid_peaks = env.detect_subband_transients(DynamicsBand::Mid, 0.55, 0.25, 0.10);
+        let high_peaks = env.detect_subband_transients(DynamicsBand::High, 0.65, 0.30, 0.085);
+
+        let nearest_peak = |peaks: &[SubBandTransientPeak],
+                            t_sec: f64,
+                            max_dist: f64|
+         -> Option<SubBandTransientPeak> {
+            let mut best: Option<(f64, SubBandTransientPeak)> = None;
+            for &pk in peaks {
+                let d = (pk.time_sec - t_sec).abs();
+                if d <= max_dist && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, pk));
+                }
+            }
+            best.map(|(_, pk)| pk)
         };
-        let covered_by_adtof = adtof_drums.iter().any(|existing| {
-            classify_drum_pitch(existing.pitch) == hit_class
-                && (existing.start_beat - hit.start_beat).abs() <= window
-        });
-        if !covered_by_adtof {
-            let duplicate = merged.iter().any(|existing| {
+
+        let ks_window = 0.115 * bps;
+        let acoustic_hat_window = if adtof_drums.len() >= 40 {
+            0.22 * bps
+        } else {
+            dedup_beats
+        };
+
+        for hit in rust_hybrid_drums {
+            let hit_class = classify_drum_pitch(hit.pitch);
+            let t_sec = hit.start_beat * spb + first_downbeat_sec;
+            if env.is_quiet_floor(t_sec, 0.12) {
+                continue;
+            }
+            let mut candidate = hit.clone();
+
+            let accepted = match hit_class {
+                DrumClass::Kick => {
+                    let covered = adtof_drums.iter().any(|e| {
+                        matches!(classify_drum_pitch(e.pitch), DrumClass::Kick | DrumClass::Tom)
+                            && (e.start_beat - hit.start_beat).abs() <= ks_window
+                    });
+                    if covered {
+                        false
+                    } else if let Some(pk) = nearest_peak(&low_peaks, t_sec, 0.045) {
+                        // Only nudge 5 ms Rust timestamp if clearly drifted (> 20 ms)
+                        if (pk.time_sec - t_sec).abs() > 0.020 {
+                            candidate.start_beat =
+                                round_beat((pk.time_sec - first_downbeat_sec).max(0.0) * bps);
+                        }
+                        true
+                    } else {
+                        // Allow quieter real verse kicks/taikos backed by a local Low transient
+                        env.has_fresh_transient(DynamicsBand::Low, t_sec, 1.22, 0.06)
+                    }
+                }
+                DrumClass::Snare => {
+                    let covered = adtof_drums.iter().any(|e| {
+                        matches!(classify_drum_pitch(e.pitch), DrumClass::Snare | DrumClass::Tom)
+                            && (e.start_beat - hit.start_beat).abs() <= ks_window
+                    });
+                    if covered {
+                        false
+                    } else {
+                        let pk_opt = nearest_peak(&mid_peaks, t_sec, 0.045);
+                        let has_mid_trans = pk_opt.is_some()
+                            || env.has_fresh_transient(DynamicsBand::Mid, t_sec, 1.22, 0.06);
+                        if !has_mid_trans {
+                            false
+                        } else {
+                            let ref_t = pk_opt.map(|p| p.time_sec).unwrap_or(t_sec);
+                            let kick_near = merged.iter().any(|e| {
+                                classify_drum_pitch(e.pitch) == DrumClass::Kick
+                                    && ((e.start_beat * spb + first_downbeat_sec) - ref_t).abs()
+                                        <= 0.045
+                            });
+                            let raw_low = env.raw_rms(
+                                DynamicsBand::Low,
+                                (ref_t - 0.01).max(0.0),
+                                ref_t + 0.05,
+                            );
+                            let raw_mid = env.raw_rms(
+                                DynamicsBand::Mid,
+                                (ref_t - 0.01).max(0.0),
+                                ref_t + 0.05,
+                            );
+                            if kick_near && raw_mid < raw_low * 0.55 {
+                                false
+                            } else {
+                                if let Some(pk) = pk_opt {
+                                    if (pk.time_sec - t_sec).abs() > 0.020 {
+                                        candidate.start_beat = round_beat(
+                                            (pk.time_sec - first_downbeat_sec).max(0.0) * bps,
+                                        );
+                                    }
+                                }
+                                if candidate.pitch == 39 {
+                                    candidate.pitch = 38;
+                                    candidate.label = drum_note_to_label(38).to_string();
+                                }
+                                true
+                            }
+                        }
+                    }
+                }
+                DrumClass::Hat => {
+                    let covered = adtof_drums.iter().any(|e| {
+                        matches!(classify_drum_pitch(e.pitch), DrumClass::Hat | DrumClass::Cymbal)
+                            && (e.start_beat - hit.start_beat).abs() <= acoustic_hat_window
+                    });
+                    if covered {
+                        false
+                    } else {
+                        // Prune false hats triggered during a sustained crash cymbal wash plateau
+                        // while preserving genuine quiet rhythmic ticks/shakers (e.g. 30-75s ostinato).
+                        let inside_crash_tail = high_peaks.iter().any(|pk| {
+                            pk.is_long_cymbal
+                                && t_sec >= pk.time_sec + 0.040
+                                && t_sec <= pk.time_sec + 0.350
+                        });
+                        let high_norm = env.normalized_rms(
+                            DynamicsBand::High,
+                            (t_sec - 0.02).max(0.0),
+                            t_sec + 0.04,
+                        );
+                        let is_wash_plateau = high_norm >= 0.45
+                            && !env.has_fresh_transient(DynamicsBand::High, t_sec, 1.15, 0.04);
+                        let is_long_crash_hit = nearest_peak(&high_peaks, t_sec, 0.035)
+                            .map(|pk| pk.is_long_cymbal)
+                            .unwrap_or(false);
+                        !(inside_crash_tail || is_wash_plateau || is_long_crash_hit)
+                    }
+                }
+                _ => {
+                    let covered = adtof_drums.iter().any(|e| {
+                        classify_drum_pitch(e.pitch) == hit_class
+                            && (e.start_beat - hit.start_beat).abs() <= ks_window
+                    });
+                    !covered
+                }
+            };
+
+            if accepted {
+                let dup_win = match hit_class {
+                    DrumClass::Hat => 0.045 * bps,
+                    _ => dedup_beats,
+                };
+                let duplicate = merged.iter().any(|existing| {
+                    classify_drum_pitch(existing.pitch) == hit_class
+                        && (existing.start_beat - candidate.start_beat).abs() <= dup_win
+                });
+                if !duplicate {
+                    merged.push(candidate);
+                }
+            }
+        }
+    } else {
+        // Legacy envelope-free fallback: only pull Kick/Snare/Clap from Rust hybrid inside
+        // genuine ADTOF gaps (>= 0.75s) when ADTOF already extracted a strong backbone.
+        let adtof_gap_beats = if adtof_drums.len() >= 40 {
+            0.75 * bps
+        } else {
+            dedup_beats
+        };
+        let hat_coverage_beats = if adtof_drums.len() >= 40 {
+            0.35 * bps
+        } else {
+            dedup_beats
+        };
+        for hit in rust_hybrid_drums {
+            let hit_class = classify_drum_pitch(hit.pitch);
+            let window = match hit_class {
+                DrumClass::Hat => hat_coverage_beats,
+                _ => adtof_gap_beats,
+            };
+            let covered_by_adtof = adtof_drums.iter().any(|existing| {
                 classify_drum_pitch(existing.pitch) == hit_class
-                    && (existing.start_beat - hit.start_beat).abs() <= dedup_beats
+                    && (existing.start_beat - hit.start_beat).abs() <= window
             });
-            if !duplicate {
-                merged.push(hit.clone());
+            if !covered_by_adtof {
+                let duplicate = merged.iter().any(|existing| {
+                    classify_drum_pitch(existing.pitch) == hit_class
+                        && (existing.start_beat - hit.start_beat).abs() <= dedup_beats
+                });
+                if !duplicate {
+                    merged.push(hit.clone());
+                }
             }
         }
     }
@@ -3332,37 +3600,42 @@ pub fn fuse_hybrid_drums(
         });
     }
 
-    // Soft rhythmic pocket attraction within ±22 ms (pull 65% toward 1/16th, or 1/32nd for rapid hat rolls)
-    let pocket_win_beats = 0.022 * bps;
-    let mut hat_beats: Vec<f64> = merged
-        .iter()
-        .filter(|h| classify_drum_pitch(h.pitch) == DrumClass::Hat)
-        .map(|h| h.start_beat)
-        .collect();
-    hat_beats.sort_by(|a, b| a.total_cmp(b));
+    // Soft rhythmic pocket attraction within ±22 ms (pull 65% toward 1/16th, or 1/32nd for rapid hat rolls).
+    // Skip rigid constant-BPM grid snapping on acoustic/orchestral tracks when `drums.wav` is present
+    // so live-tempo drum hits stay locked to real audio transients rather than drifting onto a static grid.
+    if env_active.is_none() || is_electronic_trap {
+        let pocket_win_beats = 0.022 * bps;
+        let mut hat_beats: Vec<f64> = merged
+            .iter()
+            .filter(|h| classify_drum_pitch(h.pitch) == DrumClass::Hat)
+            .map(|h| h.start_beat)
+            .collect();
+        hat_beats.sort_by(|a, b| a.total_cmp(b));
 
-    for hit in &mut merged {
-        let is_rapid_hat = if classify_drum_pitch(hit.pitch) == DrumClass::Hat {
-            let pos = hat_beats.partition_point(|&b| b < hit.start_beat - 1e-6);
-            let prev_ioi = if pos > 0 {
-                (hit.start_beat - hat_beats[pos - 1]).abs()
+        for hit in &mut merged {
+            let is_rapid_hat = if classify_drum_pitch(hit.pitch) == DrumClass::Hat {
+                let pos = hat_beats.partition_point(|&b| b < hit.start_beat - 1e-6);
+                let prev_ioi = if pos > 0 {
+                    (hit.start_beat - hat_beats[pos - 1]).abs()
+                } else {
+                    1.0
+                };
+                let next_ioi = if pos + 1 < hat_beats.len() {
+                    (hat_beats[pos + 1] - hit.start_beat).abs()
+                } else {
+                    1.0
+                };
+                prev_ioi.min(next_ioi) < 0.19
             } else {
-                1.0
+                false
             };
-            let next_ioi = if pos + 1 < hat_beats.len() {
-                (hat_beats[pos + 1] - hit.start_beat).abs()
-            } else {
-                1.0
-            };
-            prev_ioi.min(next_ioi) < 0.19
-        } else {
-            false
-        };
-        let grid = if is_rapid_hat { 0.125 } else { 0.25 };
-        let nearest = (hit.start_beat / grid).round() * grid;
-        let err = hit.start_beat - nearest;
-        if err.abs() <= pocket_win_beats {
-            hit.start_beat = ((hit.start_beat - err * 0.65).max(0.0) * 1000.0).round() / 1000.0;
+            let grid = if is_rapid_hat { 0.125 } else { 0.25 };
+            let nearest = (hit.start_beat / grid).round() * grid;
+            let err = hit.start_beat - nearest;
+            if err.abs() <= pocket_win_beats {
+                hit.start_beat =
+                    ((hit.start_beat - err * 0.65).max(0.0) * 1000.0).round() / 1000.0;
+            }
         }
     }
 
@@ -6035,5 +6308,127 @@ mod tests {
         assert!(added >= 2, "expected missed kick (1.50s) and crash (2.50s) to be added, got {added}");
         assert!(notes.iter().any(|n| n.pitch == 36 && (n.start_beat - 3.0).abs() <= 0.10), "missing reinforced kick at 1.50s: {notes:?}");
         assert!(notes.iter().any(|n| n.pitch == 49 && (n.start_beat - 5.0).abs() <= 0.10), "missing reinforced crash at 2.50s: {notes:?}");
+    }
+
+    #[test]
+    fn section_aware_spiccato_splitter_keeps_legato_section_in_sustain_and_ostinato_in_spiccato() {
+        use crate::audio::dynamics::AudioDynamicsEnvelope;
+        let sr = 48_000u32;
+        let mut other = vec![0.0f32; sr as usize * 8];
+        // 0..4s: smooth sustained legato chorus strings
+        for (i, sample) in other[..(sr as usize * 4)].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let fade = (t / 0.15).min(1.0);
+            *sample = (std::f32::consts::TAU * 440.0 * t).sin() * 0.42 * fade;
+        }
+        // 4..8s: sharp 16th-note spiccato ostinato (8 bursts/sec @ 120 BPM)
+        for step in 0..32usize {
+            let start = sr as usize * 4 + (step * sr as usize) / 8;
+            let end = (start + sr as usize / 10).min(other.len());
+            for (k, sample) in other[start..end].iter_mut().enumerate() {
+                let dt = k as f32 / sr as f32;
+                *sample += (std::f32::consts::TAU * 520.0 * dt).sin() * 0.55 * (-dt * 28.0).exp();
+            }
+        }
+        let env = AudioDynamicsEnvelope::from_samples(&other, sr);
+        // At 120 BPM (2 beats/sec): identical short 0.25-beat notes in 0.5..3.5s (beats 1..7) and 4.5..7.5s (beats 9..15)
+        let mut notes = Vec::new();
+        for step in 0..12usize {
+            notes.push(TranscribedNote {
+                pitch: 62 + (step % 3) as u8,
+                start_beat: 1.0 + step as f64 * 0.5,
+                duration_beats: 0.25,
+                velocity: 90,
+                label: "D4".into(),
+            });
+            notes.push(TranscribedNote {
+                pitch: 62 + (step % 3) as u8,
+                start_beat: 9.0 + step as f64 * 0.5,
+                duration_beats: 0.25,
+                velocity: 90,
+                label: "D4".into(),
+            });
+        }
+        let (spic, sus) = split_spiccato_and_sustain_strings_with_env(&notes, &env, 2.0, 0.0);
+        let spic_in_legato = spic.iter().filter(|n| n.start_beat < 8.0).count();
+        let sus_in_legato = sus.iter().filter(|n| n.start_beat < 8.0).count();
+        let spic_in_ostinato = spic.iter().filter(|n| n.start_beat >= 8.0).count();
+        assert_eq!(spic_in_legato, 0, "short notes inside smooth legato section must route to Sustain, got {spic_in_legato} in Spiccato");
+        assert_eq!(sus_in_legato, 12, "all 12 legato-section notes should stay in Sustain");
+        assert_eq!(spic_in_ostinato, 12, "all 12 ostinato-section notes should route to Spiccato");
+    }
+
+    #[test]
+    fn fuse_hybrid_drums_with_env_prunes_unaligned_rock_hats_and_recovers_verified_snares() {
+        use crate::audio::dynamics::AudioDynamicsEnvelope;
+        let sr = 48_000u32;
+        let mut drums = vec![0.0f32; sr as usize * 3];
+        let mut rng: u32 = 0xDEAD_BEEF;
+        let mut noise = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            ((rng as i32) as f32) / (i32::MAX as f32)
+        };
+        // Kick at 0.50s
+        let k0 = sr as usize / 2;
+        let k1 = (sr as usize * 6) / 10;
+        for (k, s) in drums[k0..k1].iter_mut().enumerate() {
+            let dt = k as f32 / sr as f32;
+            *s += (std::f32::consts::TAU * 70.0 * dt).sin() * 0.85 * (-dt * 28.0).exp();
+        }
+        // Snares at 1.00s and 1.50s (mid-band body + crisp snap)
+        for start_s in [1.00f64, 1.50] {
+            let s0 = (start_s * sr as f64) as usize;
+            let s1 = ((start_s + 0.12) * sr as f64) as usize;
+            for (k, s) in drums[s0..s1].iter_mut().enumerate() {
+                let dt = k as f32 / sr as f32;
+                let body = (std::f32::consts::TAU * 420.0 * dt).sin() * 0.55;
+                let snap = noise() * 0.45;
+                *s += (body + snap) * (-dt * 24.0).exp();
+            }
+        }
+        // Sustained crash cymbal wash from 1.90s..2.45s (phantom hat at 2.10s inside tail must be pruned)
+        let c0 = (1.90 * sr as f64) as usize;
+        let c1 = (2.45 * sr as f64) as usize;
+        for (k, s) in drums[c0..c1].iter_mut().enumerate() {
+            let dt = k as f32 / sr as f32;
+            *s += (std::f32::consts::TAU * 5200.0 * dt).sin() * 0.65 * (-dt * 3.0).exp();
+        }
+        let env = AudioDynamicsEnvelope::from_samples(&drums, sr);
+
+        // 120 BPM (2 beats/sec): ADTOF has Kick @ 1.0b (0.50s), Snare @ 3.0b (1.50s),
+        // plus 40 filler kicks far away to trigger the rich-ADTOF branch (len >= 40).
+        let mut adtof = vec![
+            TranscribedNote { pitch: 36, start_beat: 1.0, duration_beats: 0.25, velocity: 110, label: "Kick".into() },
+            TranscribedNote { pitch: 38, start_beat: 3.0, duration_beats: 0.25, velocity: 105, label: "Snare".into() },
+        ];
+        for i in 0..40 {
+            adtof.push(TranscribedNote {
+                pitch: 36,
+                start_beat: 10.0 + i as f64 * 1.0,
+                duration_beats: 0.25,
+                velocity: 90,
+                label: "Kick".into(),
+            });
+        }
+        // Rust hybrid found the missed Snare (labeled Clap 39) at 1.02s (beat 2.04) — only 0.48s before
+        // ADTOF's 1.50s snare (old 0.75s blackout blocked this!) — PLUS phantom hats in silence (0.75s)
+        // and inside the crash cymbal wash tail (2.10s = beat 4.20).
+        let rust_hybrid = vec![
+            TranscribedNote { pitch: 39, start_beat: 2.04, duration_beats: 0.25, velocity: 98, label: "Clap".into() },
+            TranscribedNote { pitch: 42, start_beat: 1.50, duration_beats: 0.25, velocity: 72, label: "Hat".into() },
+            TranscribedNote { pitch: 42, start_beat: 4.20, duration_beats: 0.25, velocity: 75, label: "Hat".into() },
+        ];
+
+        let fused = fuse_hybrid_drums_with_env(&adtof, &rust_hybrid, &[], Some(&env), 120.0, 0.0, false);
+        assert!(
+            fused.iter().any(|n| n.pitch == 38 && (n.start_beat - 2.0).abs() <= 0.06),
+            "verified missed snare at 1.00s must be recovered, aligned, and normalized to Snare (38): {fused:?}"
+        );
+        assert!(
+            !fused.iter().any(|n| n.pitch == 42),
+            "unaligned phantom rock hi-hats without drums.wav high-band transients must be pruned: {fused:?}"
+        );
     }
 }

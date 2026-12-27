@@ -422,6 +422,65 @@ impl AudioDynamicsEnvelope {
         }
     }
 
+    /// Total duration covered by this envelope in seconds.
+    pub fn duration_secs(&self) -> f64 {
+        self.full.len() as f64 * self.hop_secs
+    }
+
+    /// Returns sorted timestamps (seconds) of positive RMS onset-flux peaks in `band`
+    /// meeting `flux_p95_ratio`, `env_p95_ratio`, and 40 ms pre-rise ratio `rise_ratio`.
+    /// Used for section-aware articulation gating (e.g. spiccato ostinato vs legato strings).
+    pub fn transient_peak_times(
+        &self,
+        band: DynamicsBand,
+        flux_p95_ratio: f32,
+        env_p95_ratio: f32,
+        rise_ratio: f32,
+    ) -> Vec<f64> {
+        if self.is_silent || self.full.len() < 4 || self.p95_full <= SILENT_RMS_FLOOR {
+            return Vec::new();
+        }
+        let (series, p95_env) = match band {
+            DynamicsBand::Low if self.p95_low > SILENT_RMS_FLOOR => (&self.low, self.p95_low),
+            DynamicsBand::Mid if self.p95_mid > SILENT_RMS_FLOOR => (&self.mid, self.p95_mid),
+            DynamicsBand::High if self.p95_high > SILENT_RMS_FLOOR => (&self.high, self.p95_high),
+            _ => (&self.full, self.p95_full),
+        };
+        if series.len() < 4 || p95_env <= SILENT_RMS_FLOOR {
+            return Vec::new();
+        }
+        let mut flux = vec![0.0f32; series.len()];
+        for i in 1..series.len() {
+            let d = series[i] - series[i - 1];
+            if d.is_finite() && d > 0.0 {
+                flux[i] = d;
+            }
+        }
+        let p95_flux = percentile_95(&flux);
+        if p95_flux <= SILENT_RMS_FLOOR {
+            return Vec::new();
+        }
+        let flux_thresh = p95_flux * flux_p95_ratio.max(0.05);
+        let env_thresh = p95_env * env_p95_ratio.max(0.05);
+        let min_rise = rise_ratio.max(1.0);
+
+        let mut times = Vec::new();
+        for i in 2..series.len() - 1 {
+            let f = flux[i];
+            if f < flux_thresh || series[i] < env_thresh {
+                continue;
+            }
+            if f < flux[i - 1] || f < flux[i + 1] {
+                continue;
+            }
+            if series[i] < series[i - 2] * min_rise {
+                continue;
+            }
+            times.push(i as f64 * self.hop_secs);
+        }
+        times
+    }
+
     /// Mean linear RMS across active frames where `full[i] >= p95_full * 0.25`.
     pub fn active_rms(&self) -> f32 {
         if self.is_silent || self.full.is_empty() || self.p95_full <= SILENT_RMS_FLOOR {
@@ -970,6 +1029,40 @@ mod tests {
                 .iter()
                 .any(|p| (p.time_sec - 1.50).abs() <= 0.04 && p.is_long_cymbal),
             "expected long cymbal crash peak near 1.50s, got {high_pks:?}"
+        );
+    }
+
+    #[test]
+    fn transient_peak_times_detects_rhythmic_staccato_and_stays_quiet_on_legato() {
+        let sr = 48_000u32;
+        let mut samples = vec![0.0f32; sr as usize * 4];
+        // 0.0..2.0s: smooth sustained 440 Hz legato string chord (no re-attacks after 0.15s)
+        for (i, sample) in samples[..(sr as usize * 2)].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let fade_in = (t / 0.15).min(1.0);
+            *sample = (std::f32::consts::TAU * 440.0 * t).sin() * 0.40 * fade_in;
+        }
+        // 2.0..4.0s: fast 16th-note spiccato ostinato (sharp bow attack every 125 ms = 8/sec)
+        for step in 0..16usize {
+            let start = sr as usize * 2 + (step * sr as usize) / 8;
+            let end = (start + sr as usize / 10).min(samples.len());
+            for (k, sample) in samples[start..end].iter_mut().enumerate() {
+                let dt = k as f32 / sr as f32;
+                let env = (-dt * 28.0).exp();
+                *sample += (std::f32::consts::TAU * 520.0 * dt).sin() * 0.55 * env;
+            }
+        }
+        let env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+        let peaks = env.transient_peak_times(DynamicsBand::Mid, 0.45, 0.18, 1.22);
+        let legato_peaks = peaks.iter().filter(|&&t| (0.25..1.90).contains(&t)).count();
+        let ostinato_peaks = peaks.iter().filter(|&&t| (2.0..4.0).contains(&t)).count();
+        assert!(
+            legato_peaks <= 1,
+            "smooth legato section should have <=1 transient peak, got {legato_peaks} ({peaks:?})"
+        );
+        assert!(
+            ostinato_peaks >= 10,
+            "spiccato ostinato section should have >=10 transient peaks, got {ostinato_peaks} ({peaks:?})"
         );
     }
 }

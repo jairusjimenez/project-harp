@@ -13,7 +13,7 @@
 
 use project_harp_lib::audio::analysis::{analyze_audio_file, TranscribedNote};
 use project_harp_lib::audio::clips::load_wav_mono;
-use project_harp_lib::audio::dynamics::StemDynamicsMap;
+use project_harp_lib::audio::dynamics::{AudioDynamicsEnvelope, StemDynamicsMap};
 use project_harp_lib::audio::export::{
     render_mixdown_to_wav_with_sfz, MixdownRequest, MixdownTrack,
 };
@@ -29,7 +29,7 @@ use project_harp_lib::audio::studio_synth::{
 };
 use project_harp_lib::midi_import::{
     apply_installed_sfz_routing, enhance_ai_midi_tracks_with_stems, fuse_guitar_transcriptions,
-    fuse_hybrid_drums, parse_midi_file, MidiPostProcessOptions, ParsedMidiTrack,
+    fuse_hybrid_drums_with_env, parse_midi_file, MidiPostProcessOptions, ParsedMidiTrack,
 };
 use project_harp_lib::sfz_packs::{
     install_sfz_pack_to_dir, list_installed_sfz_instrument_ids, list_sfz_packs_in_dir,
@@ -402,7 +402,16 @@ fn main() {
             }
         }
 
-        let mut fused = fuse_hybrid_drums(&adtof_hits, &rust_drums.notes, &[], bpm, is_electronic_trap);
+        let drums_env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+        let mut fused = fuse_hybrid_drums_with_env(
+            &adtof_hits,
+            &rust_drums.notes,
+            &[],
+            Some(&drums_env),
+            bpm,
+            db_sec,
+            is_electronic_trap,
+        );
         if let Some((w0, w1)) = win {
             let secs_per_beat = 60.0 / bpm.clamp(40.0, 240.0) as f64;
             fused.retain(|n| {

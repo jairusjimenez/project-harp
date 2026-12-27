@@ -28,7 +28,7 @@ use crate::midi_import::{
 };
 #[cfg(desktop)]
 use crate::midi_import::{
-    apply_installed_sfz_routing, enhance_ai_midi_tracks_with_key, fuse_hybrid_drums,
+    apply_installed_sfz_routing, enhance_ai_midi_tracks_with_key, fuse_hybrid_drums_with_env,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -2912,10 +2912,16 @@ async fn run_stem_guided_full_midi_pipeline(
         let rust_drums = tokio::task::spawn_blocking(move || {
             let (samples, sr) = load_wav_mono(&d_path)?;
             let active_win = detect_drum_active_window(&samples, sr);
-            Ok::<_, String>((transcribe_drum_stem_hybrid(&samples, sr, bpm, db_sec), active_win))
+            let drums_env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+            Ok::<_, String>((
+                transcribe_drum_stem_hybrid(&samples, sr, bpm, db_sec),
+                active_win,
+                drums_env,
+            ))
         })
         .await
         .map_err(|e| format!("Drum stem worker failed: {e}"))??;
+        let drums_env = rust_drums.2;
         let drum_active_window = rust_drums.1;
         let rust_drums = rust_drums.0;
 
@@ -2958,11 +2964,13 @@ async fn run_stem_guided_full_midi_pipeline(
             }
         }
 
-        let mut fused_notes = fuse_hybrid_drums(
+        let mut fused_notes = fuse_hybrid_drums_with_env(
             &adtof_hits,
             &rust_drums.notes,
             &[],
+            Some(&drums_env),
             opts.analysis_bpm,
+            opts.first_downbeat_sec,
             rust_drums.is_electronic_trap,
         );
         if let Some((win_start, win_end)) = drum_active_window {

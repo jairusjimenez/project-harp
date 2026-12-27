@@ -4,7 +4,7 @@
 
 **A beginner-friendly, zero-clutter desktop beat-making studio built with Tauri v2, 100% pure Rust audio, and React.**
 
-[![Version](https://img.shields.io/badge/version-1.4.0-38BDF8?style=for-the-badge)](https://github.com/jairusjimenez/project-harp)
+[![Version](https://img.shields.io/badge/version-1.4.1-38BDF8?style=for-the-badge)](https://github.com/jairusjimenez/project-harp)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-FFC131?style=for-the-badge&logo=tauri&logoColor=121418)](https://v2.tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-Audio%20DSP-F97316?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![React 19](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61DAFB?style=for-the-badge&logo=react&logoColor=121418)](https://react.dev/)
@@ -59,7 +59,8 @@ Everything lives in a clean **3-zone dark hardware-console layout**:
 - **Playable QWERTY & Touch Instruments** — 12-pad drum machine and 1.5-octave melodic keyboard with **Strum**, **1-Key Chords**, **Octave Shift**, **Scale-Key Highlighting**, and fully customizable **Keybinds** (with smart conflict detection and JSON import/export).
 - **Microphone Recording (WASAPI)** — One-click mic selector, live green/yellow/red input meter, safe **Live Monitor** toggle (off by default), latency offset compensation, and real-time waveform rendering directly on the timeline.
 - **Modular Per-Track FX Rack, Shared Concert Hall & Studio Master Bus (Pure Rust DSP)** — Stackable, reorderable per-track effects (**3-Band EQ**, lush **FDN/Dattorro Hall Reverb**, **Delay**, **Ping-Pong Delay (BPM-synced)**, **Compressor ("Punch")**, multi-stage tube **Guitar Amp + 4×12 Cabinet Simulator**, **Lo-Fi / Bitcrusher**, **Tape Wobble**, **Chorus**, **Phaser / Flanger**, **Pitch Shifter**, **Stereo Widener**) + beginner FX presets, plus a **Shared Concert Hall Reverb Bus** and real-time & offline **Studio Master Bus** (bus glue compressor, analog warmth, sub-mono/stereo width, transparent soft limiter).
-- **Pitch-Preserving Time-Stretching & Disk Cache** — BPM-synced audio clips stay locked to the grid when you change tempo (`timestretch`), backed by a 2-tier RAM + `.cache/` disk cache (`blake3` + `hound` + `rayon`) for instant project reloads.
+- **Pitch-Preserving Time-Stretching & Lean Disk Storage** — BPM-synced audio clips stay locked to the grid when you change tempo (`timestretch`), backed by a 2-tier RAM + 16-bit `.cache/` disk cache (`blake3` + `hound` + `rayon`) with a **250 MiB LRU cap**, **Mono 16-bit FLAC** persistence for imported stems, and automatic orphan/temp cleanup on startup and project save.
+- **Real-Time Audio Safety & Clean Subprocess Lifecycle** — Lock-free, allocation-free `cpal` audio and mic callbacks with `NaN`/denormal protection, bounded SFZ/ZIP decompression safeguards, hardened Tauri v2 CSP/capabilities, and timeout + process-tree teardown for FFmpeg, `yt-dlp`, and AI workers so cancelling or closing the app leaves zero zombie processes.
 - **Video/Audio Clip Extractor & FX Library** — Extract audio from `.mp4`/`.mov`/`.mkv`/`.mp3`/`.wav` via FFmpeg, trim with interactive handles, preview, and drop straight onto the timeline.
 - **Offline MP3 Export & Folder Projects** — Render full multi-track mixdowns (respecting mixer levels, panning, mute/solo, time-stretch, FX chains, and Master Bus) to high-quality MP3, and save/load self-contained project folders (`project.json` + `audio/`).
 

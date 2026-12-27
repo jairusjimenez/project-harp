@@ -1820,7 +1820,17 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 }
             }
             if !celesta_notes.is_empty() {
-                stitch_sustained_notes(&mut celesta_notes, 0.140 * beats_per_sec);
+                let other_env = stem_map.envelope_for(Some("other"));
+                merge_same_pitch_legato_notes(
+                    &mut celesta_notes,
+                    other_env,
+                    DynamicsBand::Full,
+                    beats_per_sec,
+                    first_downbeat_sec,
+                    140.0,
+                    1.85,
+                    0.16,
+                );
                 extra_tracks.push(ParsedMidiTrack {
                     name: "Atmospheric Pad".to_string(),
                     preset: "synth".to_string(),
@@ -1839,7 +1849,17 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 });
             }
             if !body_notes.is_empty() {
-                stitch_sustained_notes(&mut body_notes, 0.045 * beats_per_sec);
+                let other_env = stem_map.envelope_for(Some("other"));
+                merge_same_pitch_legato_notes(
+                    &mut body_notes,
+                    other_env,
+                    DynamicsBand::Mid,
+                    beats_per_sec,
+                    first_downbeat_sec,
+                    80.0,
+                    1.28,
+                    0.08,
+                );
                 extra_tracks.push(ParsedMidiTrack {
                     name: "String Ensemble".to_string(),
                     preset: "strings".to_string(),
@@ -1884,9 +1904,20 @@ pub fn enhance_ai_midi_tracks_with_stems(
     if let Some((str_tr, _)) = merged_by_key.get(&(false, 0, 48)) {
         if str_tr.notes.len() >= 12 {
             if let Some((mut base_str, _)) = merged_by_key.remove(&(false, 0, 48)) {
-                // Stitch YourMT3+ zero-gap (<= 45 ms) frame-chunked sustained chords BEFORE splitting,
-                // so held symphonic chords land in Sustain Strings while true rhythmic ostinatos stay Spiccato.
-                stitch_sustained_notes(&mut base_str.notes, 0.045 * beats_per_sec);
+                // Transient-aware legato note-merging BEFORE splitting: heals YourMT3+ fragmented
+                // sustained chords (<= 80 ms gaps with no stem transient) so they land in Sustain
+                // Strings while genuine re-bowed spiccato strokes with fresh transients stay crisp.
+                let str_env = stem_map.envelope_for(base_str.source_stem.as_deref());
+                merge_same_pitch_legato_notes(
+                    &mut base_str.notes,
+                    str_env,
+                    crate::audio::dynamics::DynamicsBand::Mid,
+                    beats_per_sec,
+                    first_downbeat_sec,
+                    95.0,
+                    1.32,
+                    0.09,
+                );
                 let (spiccato_notes, sustain_notes) =
                     split_spiccato_and_sustain_strings(&base_str.notes);
 
@@ -2230,6 +2261,23 @@ pub fn enhance_ai_midi_tracks_with_stems(
             });
             // 2c. 35 ms same-pitch drum de-flam
             tr.notes = deduplicate_track_notes(tr.notes, drum_dedup_35ms_beats);
+            // 2d. Sub-band drum transient alignment & missed high-energy percussion reinforcement
+            // (runs before Step 5 so all existing & reinforced hits share drums.wav RMS velocity scaling)
+            if let Some(drums_profile) = stem_map
+                .stem_profile(Some("drums"))
+                .filter(|p| p.p95_rms > 0.0)
+            {
+                let is_trap_kit = tr.bank == HARP_STUDIO_SYNTH_BANK
+                    || tr.suggested_fx_preset.as_deref() == Some("trap-808-drums");
+                reinforce_drum_transients_from_stem(
+                    &mut tr.notes,
+                    &drums_profile.envelope,
+                    envelope,
+                    bpm,
+                    first_downbeat_sec,
+                    is_trap_kit,
+                );
+            }
         } else if matches!(tr.program, 24..=25 | 104..=107) {
             // 2d. Guitar / Oud de-stutter (65 ms same-pitch dedup + drop <45 ms low-vel micro-glitches)
             tr.notes = clean_plucked_guitar_notes(tr.notes, beats_per_sec);
@@ -2238,22 +2286,44 @@ pub fn enhance_ai_midi_tracks_with_stems(
         } else {
             tr.notes = deduplicate_track_notes(tr.notes, dedup_25ms_beats);
 
-            // 3. Sustained-note stitching & legato phrase bridging (runs BEFORE brass blip filter
-            // so YourMT3+ frame-chunked horn swells stitch into long notes and survive).
-            if is_sustained_track(&tr.preset, tr.program) {
-                let stitch_ms = if staccato_strings {
-                    45.0
-                } else if tr.preset == "strings" || matches!(tr.program, 52..=54 | 88..=95) {
-                    140.0
-                } else if tr.preset == "guitar" && matches!(tr.program, 29..=31) {
-                    95.0
-                } else {
-                    100.0
-                };
-                stitch_sustained_notes(&mut tr.notes, (stitch_ms / 1000.0) * beats_per_sec);
-                if !staccato_strings {
-                    bridge_legato_phrases(&mut tr.notes, beats_per_sec);
-                }
+            // 3. Transient-aware same-pitch legato note-merging & phrase bridging (runs BEFORE
+            // brass blip filter so YourMT3+ frame-chunked swells heal into continuous notes).
+            let merge_env = stem_map.envelope_for(tr.source_stem.as_deref());
+            if staccato_strings {
+                merge_same_pitch_legato_notes(
+                    &mut tr.notes,
+                    merge_env,
+                    crate::audio::dynamics::DynamicsBand::Mid,
+                    beats_per_sec,
+                    first_downbeat_sec,
+                    80.0,
+                    1.28,
+                    0.08,
+                );
+            } else if is_sustained_track(&tr.preset, tr.program) {
+                let (band, max_gap_ms, ratio_th, abs_th) =
+                    if matches!(tr.program, 52..=54 | 88..=95) {
+                        (crate::audio::dynamics::DynamicsBand::Full, 140.0, 1.85, 0.16)
+                    } else if tr.preset == "strings" {
+                        (crate::audio::dynamics::DynamicsBand::Mid, 120.0, 1.35, 0.10)
+                    } else if tr.preset == "bass" {
+                        (crate::audio::dynamics::DynamicsBand::Low, 95.0, 1.45, 0.12)
+                    } else if tr.preset == "guitar" && matches!(tr.program, 29..=31) {
+                        (crate::audio::dynamics::DynamicsBand::Mid, 95.0, 1.45, 0.12)
+                    } else {
+                        (crate::audio::dynamics::DynamicsBand::Mid, 100.0, 1.40, 0.11)
+                    };
+                merge_same_pitch_legato_notes(
+                    &mut tr.notes,
+                    merge_env,
+                    band,
+                    beats_per_sec,
+                    first_downbeat_sec,
+                    max_gap_ms,
+                    ratio_th,
+                    abs_th,
+                );
+                bridge_legato_phrases(&mut tr.notes, beats_per_sec);
             }
             if tr.preset == "brass" {
                 tr.notes.retain(|n| {
@@ -2688,34 +2758,63 @@ pub fn compute_reference_auto_mix(
     track.suggested_fx_params = Some(fx);
 }
 
-/// Merges fragmented adjacent notes of the same pitch separated by `<= max_gap_beats`.
-fn stitch_sustained_notes(notes: &mut Vec<TranscribedNote>, max_gap_beats: f64) {
+/// Transient-aware same-pitch legato note-merging for sustained melodic instruments
+/// (Strings, Atmospheric Pads, Lead Guitar, Bowed Contrabass). Merges adjacent same-pitch
+/// fragments separated by `<= max_gap_ms` unless the source stem exhibits a fresh transient
+/// spike at the second note's onset. Returns the number of merged note fragments.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_same_pitch_legato_notes(
+    notes: &mut Vec<TranscribedNote>,
+    stem_env: &AudioDynamicsEnvelope,
+    band: crate::audio::dynamics::DynamicsBand,
+    beats_per_sec: f64,
+    first_downbeat_sec: f64,
+    max_gap_ms: f64,
+    ratio_thresh: f32,
+    abs_p95_thresh: f32,
+) -> usize {
+    if notes.len() < 2 || beats_per_sec <= 0.0 {
+        return 0;
+    }
+    let secs_per_beat = 1.0 / beats_per_sec;
+    let max_gap_beats = (max_gap_ms.max(0.0) / 1000.0) * beats_per_sec;
+    let near_zero_gap_beats = 0.015 * beats_per_sec;
+
     notes.sort_by(|a, b| {
         a.pitch
             .cmp(&b.pitch)
             .then_with(|| a.start_beat.total_cmp(&b.start_beat))
     });
 
-    let mut stitched: Vec<TranscribedNote> = Vec::with_capacity(notes.len());
+    let mut merged_count = 0usize;
+    let mut out: Vec<TranscribedNote> = Vec::with_capacity(notes.len());
     for n in notes.drain(..) {
-        if let Some(prev) = stitched.last_mut() {
+        if let Some(prev) = out.last_mut() {
             let prev_end = prev.start_beat + prev.duration_beats;
-            if prev.pitch == n.pitch && n.start_beat <= prev_end + max_gap_beats {
-                let new_end = prev_end.max(n.start_beat + n.duration_beats);
-                prev.duration_beats = ((new_end - prev.start_beat).clamp(0.0625, 32.0) * 1000.0).round() / 1000.0;
-                prev.velocity = prev.velocity.max(n.velocity);
-                continue;
+            let gap = n.start_beat - prev_end;
+            let combined_dur = prev_end.max(n.start_beat + n.duration_beats) - prev.start_beat;
+            if prev.pitch == n.pitch && gap <= max_gap_beats && combined_dur <= 16.0 {
+                let t_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                let has_transient = gap > near_zero_gap_beats
+                    && stem_env.has_fresh_transient(band, t_sec, ratio_thresh, abs_p95_thresh);
+                if !has_transient {
+                    prev.duration_beats = (combined_dur.clamp(0.0625, 16.0) * 1000.0).round() / 1000.0;
+                    prev.velocity = prev.velocity.max(n.velocity);
+                    merged_count += 1;
+                    continue;
+                }
             }
         }
-        stitched.push(n);
+        out.push(n);
     }
 
-    stitched.sort_by(|a, b| {
+    out.sort_by(|a, b| {
         a.start_beat
             .total_cmp(&b.start_beat)
             .then_with(|| a.pitch.cmp(&b.pitch))
     });
-    *notes = stitched;
+    *notes = out;
+    merged_count
 }
 
 /// Extends outgoing melodic notes across tiny `0..=95 ms` phrase gaps by `~30 ms` for smooth legato.
@@ -2918,6 +3017,249 @@ pub fn merge_drum_tracks(
             .then_with(|| a.pitch.cmp(&b.pitch))
     });
     merged
+}
+
+/// Micro-aligns misplaced drum hits (`6..=38 ms`) and reinforces missed high-energy
+/// percussion impacts (low-end kick/taiko, mid-band snare/tom, high-band crash/hat) using
+/// the isolated `drums.wav` stem's sub-band onset peaks, preserving original hit velocities.
+/// Returns `(aligned_count, added_count)`.
+pub fn reinforce_drum_transients_from_stem(
+    notes: &mut Vec<TranscribedNote>,
+    drums_env: &AudioDynamicsEnvelope,
+    mix_env: &AudioDynamicsEnvelope,
+    bpm: f32,
+    first_downbeat_sec: f64,
+    is_electronic_trap: bool,
+) -> (usize, usize) {
+    use crate::audio::dynamics::DynamicsBand;
+
+    if notes.is_empty() || drums_env.p95_full() <= 1e-5 {
+        return (0, 0);
+    }
+
+    let safe_bpm = bpm.clamp(40.0, 240.0) as f64;
+    let bps = safe_bpm / 60.0;
+    let spb = 1.0 / bps;
+
+    let low_peaks = drums_env.detect_subband_transients(DynamicsBand::Low, 0.80, 0.45, 0.14);
+    let mid_peaks = drums_env.detect_subband_transients(DynamicsBand::Mid, 1.15, 0.60, 0.16);
+    let high_peaks = drums_env.detect_subband_transients(DynamicsBand::High, 1.00, 0.55, 0.16);
+
+    if low_peaks.is_empty() && mid_peaks.is_empty() && high_peaks.is_empty() {
+        return (0, 0);
+    }
+
+    let first_drum_sec = notes
+        .iter()
+        .map(|n| n.start_beat * spb + first_downbeat_sec)
+        .fold(f64::INFINITY, f64::min);
+    let last_drum_sec = notes
+        .iter()
+        .map(|n| n.start_beat * spb + first_downbeat_sec)
+        .fold(0.0f64, f64::max);
+
+    // Step A: Micro-align clearly drifted existing hits (22..=42 ms off sub-frame peak) without
+    // disturbing already-locked ADTOF hits (<= 22 ms).
+    let mut aligned_count = 0usize;
+    for hit in notes.iter_mut() {
+        let peaks = match hit.pitch {
+            35 | 36 | 41 | 43 => &low_peaks,
+            37..=40 | 45 | 47 | 48 | 50 => &mid_peaks,
+            42 | 44 | 46 | 49 | 51..=53 | 55 | 57 | 59 => &high_peaks,
+            _ => continue,
+        };
+        if peaks.is_empty() {
+            continue;
+        }
+        let t_sec = hit.start_beat * spb + first_downbeat_sec;
+        let mut best_diff = f64::INFINITY;
+        let mut best_t = t_sec;
+        for pk in peaks {
+            let diff = (pk.time_sec - t_sec).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                best_t = pk.time_sec;
+            }
+        }
+        if (0.022..=0.042).contains(&best_diff) && best_t >= first_downbeat_sec {
+            let snapped_sec = t_sec + (best_t - t_sec) * 0.50;
+            hit.start_beat = round_beat((snapped_sec - first_downbeat_sec).max(0.0) * bps);
+            aligned_count += 1;
+        }
+    }
+
+    let in_reinforce_window = |t_sec: f64, norm_flux: f32| -> bool {
+        if t_sec < first_downbeat_sec || mix_env.is_quiet_floor(t_sec, 0.22) {
+            return false;
+        }
+        if t_sec >= first_drum_sec - 0.15 && t_sec <= last_drum_sec + 0.25 {
+            return true;
+        }
+        // Rescue isolated huge orchestral taiko/snare impacts after quiet intro (>= 15.0s)
+        t_sec >= 15.0 && t_sec <= last_drum_sec + 0.25 && norm_flux >= 1.45
+    };
+
+    let vel_from_peak = |norm_rms: f32, lo: f32, hi: f32| -> u8 {
+        let r = (norm_rms / 1.15).clamp(0.0, 1.0).powf(0.80);
+        (lo + (hi - lo) * r).round().clamp(lo, hi) as u8
+    };
+
+    let mut added: Vec<TranscribedNote> = Vec::new();
+    let has_class_near = |existing: &[TranscribedNote],
+                          extra: &[TranscribedNote],
+                          t_sec: f64,
+                          tol_sec: f64,
+                          pred: fn(DrumClass) -> bool|
+     -> bool {
+        let check = |n: &TranscribedNote| {
+            pred(classify_drum_pitch(n.pitch))
+                && ((n.start_beat * spb + first_downbeat_sec) - t_sec).abs() <= tol_sec
+        };
+        existing.iter().any(check) || extra.iter().any(check)
+    };
+
+    // Step B1: Reinforce missed Low-band impacts (Kick 36 / Low Floor Tom / Taiko 41)
+    for pk in &low_peaks {
+        if !in_reinforce_window(pk.time_sec, pk.norm_flux) {
+            continue;
+        }
+        if has_class_near(notes, &added, pk.time_sec, 0.085, |c| {
+            matches!(c, DrumClass::Kick | DrumClass::Tom)
+        }) {
+            continue;
+        }
+        let raw_low = drums_env.raw_rms(
+            DynamicsBand::Low,
+            (pk.time_sec - 0.01).max(0.0),
+            pk.time_sec + 0.05,
+        );
+        let raw_mid = drums_env.raw_rms(
+            DynamicsBand::Mid,
+            (pk.time_sec - 0.01).max(0.0),
+            pk.time_sec + 0.05,
+        );
+        let pitch = if !is_electronic_trap
+            && pk.norm_rms >= 0.70
+            && raw_mid >= raw_low * 0.55
+            && pk.norm_flux < 1.20
+        {
+            41 // Low Floor Tom / Taiko boom
+        } else {
+            36 // Kick
+        };
+        let beat = round_beat((pk.time_sec - first_downbeat_sec).max(0.0) * bps);
+        added.push(TranscribedNote {
+            pitch,
+            start_beat: beat,
+            duration_beats: 0.25,
+            velocity: vel_from_peak(pk.norm_rms, 66.0, 124.0),
+            label: drum_note_to_label(pitch).to_string(),
+        });
+    }
+
+    // Step B2: Reinforce missed major Mid-band impacts (Snare 38 / Mid Tom 47)
+    for pk in &mid_peaks {
+        if !in_reinforce_window(pk.time_sec, pk.norm_flux) {
+            continue;
+        }
+        if has_class_near(notes, &added, pk.time_sec, 0.105, |c| {
+            matches!(c, DrumClass::Snare | DrumClass::Tom)
+        }) {
+            continue;
+        }
+        let raw_low = drums_env.raw_rms(
+            DynamicsBand::Low,
+            (pk.time_sec - 0.01).max(0.0),
+            pk.time_sec + 0.05,
+        );
+        let raw_mid = drums_env.raw_rms(
+            DynamicsBand::Mid,
+            (pk.time_sec - 0.01).max(0.0),
+            pk.time_sec + 0.05,
+        );
+        let raw_high = drums_env.raw_rms(
+            DynamicsBand::High,
+            (pk.time_sec - 0.01).max(0.0),
+            pk.time_sec + 0.05,
+        );
+        let kick_coincident = has_class_near(notes, &added, pk.time_sec, 0.045, |c| {
+            matches!(c, DrumClass::Kick)
+        });
+        if kick_coincident && (raw_mid < raw_low * 0.65 || raw_high < raw_mid * 0.30) {
+            continue;
+        }
+        let pitch = if is_electronic_trap || raw_high >= raw_mid * 0.25 {
+            38 // Snare
+        } else {
+            47 // Mid Tom
+        };
+        let beat = round_beat((pk.time_sec - first_downbeat_sec).max(0.0) * bps);
+        added.push(TranscribedNote {
+            pitch,
+            start_beat: beat,
+            duration_beats: 0.25,
+            velocity: vel_from_peak(pk.norm_rms, 64.0, 122.0),
+            label: drum_note_to_label(pitch).to_string(),
+        });
+    }
+
+    // Step B3: Reinforce missed High-band Crash Cymbals (49) on unmistakable phrase impacts
+    // (>= 2.0s apart so long cymbal washes never mask consecutive snare/hat onsets) and strong Hats (42).
+    let mut last_added_crash_sec = -10.0f64;
+    for pk in &high_peaks {
+        if !in_reinforce_window(pk.time_sec, pk.norm_flux) {
+            continue;
+        }
+        if pk.is_long_cymbal
+            && !is_electronic_trap
+            && pk.norm_rms >= 0.88
+            && (pk.time_sec - last_added_crash_sec) >= 2.00
+        {
+            if has_class_near(notes, &added, pk.time_sec, 0.200, |c| {
+                matches!(c, DrumClass::Cymbal)
+            }) {
+                continue;
+            }
+            let beat = round_beat((pk.time_sec - first_downbeat_sec).max(0.0) * bps);
+            added.push(TranscribedNote {
+                pitch: 49, // Crash Cymbal
+                start_beat: beat,
+                duration_beats: 0.5,
+                velocity: vel_from_peak(pk.norm_rms, 72.0, 106.0),
+                label: drum_note_to_label(49).to_string(),
+            });
+            last_added_crash_sec = pk.time_sec;
+        } else if pk.norm_flux >= 1.45 {
+            if has_class_near(notes, &added, pk.time_sec, 0.095, |c| {
+                matches!(c, DrumClass::Hat | DrumClass::Cymbal)
+            }) {
+                continue;
+            }
+            let beat = round_beat((pk.time_sec - first_downbeat_sec).max(0.0) * bps);
+            added.push(TranscribedNote {
+                pitch: 42, // Closed Hi-Hat
+                start_beat: beat,
+                duration_beats: 0.25,
+                velocity: vel_from_peak(pk.norm_rms, 54.0, 96.0),
+                label: drum_note_to_label(42).to_string(),
+            });
+        }
+    }
+
+    let added_count = added.len();
+    if added_count > 0 {
+        notes.extend(added);
+    }
+    if aligned_count > 0 || added_count > 0 {
+        *notes = deduplicate_track_notes(std::mem::take(notes), 0.035 * bps);
+        notes.sort_by(|a, b| {
+            a.start_beat
+                .total_cmp(&b.start_beat)
+                .then_with(|| a.pitch.cmp(&b.pitch))
+        });
+    }
+
+    (aligned_count, added_count)
 }
 
 /// Fuses neural `ADTOF`, pure-Rust multi-band `drums.wav` hits, and optional `YourMT3+` hits
@@ -5621,5 +5963,77 @@ mod tests {
         assert_eq!(b_out.notes.len(), 1);
         assert_eq!(b_out.notes[0].pitch, 62);
         assert!(b_out.notes[0].duration_beats >= 0.85, "expected stitched brass >= 0.85 beats, got {}", b_out.notes[0].duration_beats);
+    }
+
+    #[test]
+    fn merge_same_pitch_legato_merges_steady_fragments_and_preserves_transients() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, DynamicsBand};
+        let sr = 48_000u32;
+        let mut wav = vec![0.0f32; sr as usize * 3];
+        for (i, s) in wav.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            // 0.0..1.2s steady sustain (fragment at 0.56s should merge); 1.35..1.50s dip then sharp transient at 1.50s (must NOT merge)
+            let amp = if t < 1.25 {
+                0.35
+            } else if t < 1.50 {
+                0.04
+            } else if t < 2.20 {
+                0.70
+            } else {
+                0.0
+            };
+            *s = (std::f32::consts::TAU * 440.0 * t).sin() * amp;
+        }
+        let env = AudioDynamicsEnvelope::from_samples(&wav, sr);
+        // At 120 BPM (2 beats/sec): 0.0s..0.50s (0..1.0b), 0.56s..1.44s (1.12..2.88b, 60ms gap, steady), 1.50s..2.00s (3.0..4.0b, 60ms gap, fresh transient!)
+        let mut notes = vec![
+            TranscribedNote { pitch: 69, start_beat: 0.0, duration_beats: 1.0, velocity: 80, label: "A4".into() },
+            TranscribedNote { pitch: 69, start_beat: 1.12, duration_beats: 1.76, velocity: 90, label: "A4".into() },
+            TranscribedNote { pitch: 69, start_beat: 3.00, duration_beats: 1.0, velocity: 105, label: "A4".into() },
+        ];
+        let merged = merge_same_pitch_legato_notes(&mut notes, &env, DynamicsBand::Mid, 2.0, 0.0, 80.0, 1.28, 0.08);
+        assert_eq!(merged, 1, "expected steady fragment to merge while fresh transient stays separate");
+        assert_eq!(notes.len(), 2);
+        assert!((notes[0].duration_beats - 2.88).abs() < 0.02);
+        assert!((notes[1].start_beat - 3.00).abs() < 0.01);
+    }
+
+    #[test]
+    fn reinforce_drum_transients_aligns_drifted_hit_and_fills_missed_kick_and_crash() {
+        use crate::audio::dynamics::AudioDynamicsEnvelope;
+        let sr = 48_000u32;
+        let mut drums = vec![0.0f32; sr as usize * 4];
+        // Hit 1: Kick at t=0.50s (existing note drifted by +26 ms -> 0.526s, should align closer to 0.50s)
+        let h1_0 = sr as usize / 2;
+        let h1_1 = (sr as usize * 6) / 10;
+        for (k, sample) in drums[h1_0..h1_1].iter_mut().enumerate() {
+            let dt = k as f32 / sr as f32;
+            *sample += (std::f32::consts::TAU * 70.0 * dt).sin() * 0.85 * (-dt * 30.0).exp();
+        }
+        // Hit 2: Missed strong Kick at t=1.50s
+        let h2_0 = (sr as usize * 3) / 2;
+        let h2_1 = (sr as usize * 16) / 10;
+        for (k, sample) in drums[h2_0..h2_1].iter_mut().enumerate() {
+            let dt = k as f32 / sr as f32;
+            *sample += (std::f32::consts::TAU * 72.0 * dt).sin() * 0.90 * (-dt * 28.0).exp();
+        }
+        // Hit 3: Missed Crash Cymbal at t=2.50s (long high decay)
+        let h3_0 = (sr as usize * 5) / 2;
+        let h3_1 = (sr as usize * 29) / 10;
+        for (k, sample) in drums[h3_0..h3_1].iter_mut().enumerate() {
+            let dt = k as f32 / sr as f32;
+            *sample += (std::f32::consts::TAU * 5400.0 * dt).sin() * 0.72 * (-dt * 3.5).exp();
+        }
+        let env = AudioDynamicsEnvelope::from_samples(&drums, sr);
+        // At 120 BPM (2 beats/sec): 0.526s = 1.052 beats; anchor end at 3.0s = 6.0 beats
+        let mut notes = vec![
+            TranscribedNote { pitch: 36, start_beat: 1.052, duration_beats: 0.25, velocity: 100, label: "Kick".into() },
+            TranscribedNote { pitch: 38, start_beat: 6.0, duration_beats: 0.25, velocity: 95, label: "Snare".into() },
+        ];
+        let (aligned, added) = reinforce_drum_transients_from_stem(&mut notes, &env, &env, 120.0, 0.0, false);
+        assert!(aligned >= 1, "expected drifted kick to be micro-aligned");
+        assert!(added >= 2, "expected missed kick (1.50s) and crash (2.50s) to be added, got {added}");
+        assert!(notes.iter().any(|n| n.pitch == 36 && (n.start_beat - 3.0).abs() <= 0.10), "missing reinforced kick at 1.50s: {notes:?}");
+        assert!(notes.iter().any(|n| n.pitch == 49 && (n.start_beat - 5.0).abs() <= 0.10), "missing reinforced crash at 2.50s: {notes:?}");
     }
 }

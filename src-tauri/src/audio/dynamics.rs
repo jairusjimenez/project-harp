@@ -25,6 +25,19 @@ pub enum DynamicsBand {
     Full,
 }
 
+/// High-energy percussive transient detected from a stem's sub-band RMS envelope.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubBandTransientPeak {
+    pub time_sec: f64,
+    pub band: DynamicsBand,
+    /// Peak band RMS normalized to the band's p95 (`0.0..=3.0`).
+    pub norm_rms: f32,
+    /// Peak positive onset flux normalized to the band's flux p95 (`0.0..=6.0`).
+    pub norm_flux: f32,
+    /// True for High-band peaks whose energy sustains past 120–240 ms (Crash Cymbal vs tight Hat).
+    pub is_long_cymbal: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Biquad {
     b0: f32,
@@ -253,6 +266,152 @@ impl AudioDynamicsEnvelope {
             time_sec + 0.045,
         );
         norm < threshold_ratio.clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` when the local stem envelope exhibits a fresh percussive/bowed
+    /// transient attack around `time_sec`, indicating a genuine re-articulation rather than
+    /// a sustained-note fragmentation artifact.
+    pub fn has_fresh_transient(
+        &self,
+        band: DynamicsBand,
+        time_sec: f64,
+        ratio_thresh: f32,
+        abs_p95_thresh: f32,
+    ) -> bool {
+        if self.is_silent || self.full.is_empty() {
+            return false;
+        }
+        let (series, p95) = match band {
+            DynamicsBand::Low if self.p95_low > SILENT_RMS_FLOOR => (&self.low, self.p95_low),
+            DynamicsBand::Mid if self.p95_mid > SILENT_RMS_FLOOR => (&self.mid, self.p95_mid),
+            DynamicsBand::High if self.p95_high > SILENT_RMS_FLOOR => (&self.high, self.p95_high),
+            _ => (&self.full, self.p95_full),
+        };
+        if series.len() < 3 || p95 <= SILENT_RMS_FLOOR {
+            return false;
+        }
+        let idx = ((time_sec.max(0.0) / self.hop_secs).round() as usize).min(series.len() - 1);
+        if idx == 0 {
+            return true;
+        }
+        let pre_start = idx.saturating_sub(2);
+        let pre_slice = &series[pre_start..idx];
+        let pre_mean =
+            pre_slice.iter().copied().sum::<f32>() / pre_slice.len().max(1) as f32;
+        let post_end = (idx + 2).min(series.len());
+        let post_peak = series[idx..post_end]
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        post_peak > pre_mean * ratio_thresh && (post_peak - pre_mean) > p95 * abs_p95_thresh
+    }
+
+    /// Detects sharp high-energy percussive transient peaks in `band` using 1-frame positive
+    /// RMS onset flux, rejecting slow swells and quiet ambient floors.
+    pub fn detect_subband_transients(
+        &self,
+        band: DynamicsBand,
+        flux_p95_ratio: f32,
+        env_p95_ratio: f32,
+        min_gap_secs: f64,
+    ) -> Vec<SubBandTransientPeak> {
+        if self.is_silent || self.full.len() < 4 || self.p95_full <= SILENT_RMS_FLOOR {
+            return Vec::new();
+        }
+        let (series, p95_env) = match band {
+            DynamicsBand::Low => (&self.low, self.p95_low),
+            DynamicsBand::Mid => (&self.mid, self.p95_mid),
+            DynamicsBand::High => (&self.high, self.p95_high),
+            DynamicsBand::Full => (&self.full, self.p95_full),
+        };
+        if series.len() < 4 || p95_env <= SILENT_RMS_FLOOR {
+            return Vec::new();
+        }
+
+        let mut flux = vec![0.0f32; series.len()];
+        for i in 1..series.len() {
+            let d = series[i] - series[i - 1];
+            if d.is_finite() && d > 0.0 {
+                flux[i] = d;
+            }
+        }
+        let p95_flux = percentile_95(&flux);
+        if p95_flux <= SILENT_RMS_FLOOR {
+            return Vec::new();
+        }
+
+        let flux_thresh = p95_flux * flux_p95_ratio.max(0.05);
+        let env_thresh = p95_env * env_p95_ratio.max(0.05);
+        let full_floor = self.p95_full * 0.22;
+        let lag_comp_sec = match band {
+            DynamicsBand::Low => 0.010,
+            DynamicsBand::Mid => 0.004,
+            DynamicsBand::High => 0.0,
+            DynamicsBand::Full => 0.004,
+        };
+
+        let mut peaks: Vec<SubBandTransientPeak> = Vec::new();
+        for i in 1..series.len() - 1 {
+            let f = flux[i];
+            if f < flux_thresh || series[i] < env_thresh || self.full[i] < full_floor {
+                continue;
+            }
+            if f < flux[i - 1] || f < flux[i + 1] {
+                continue;
+            }
+            // Reject slow orchestral swells: require a genuine rise over 40 ms prior.
+            let pre_idx = i.saturating_sub(2);
+            if series[i] < series[pre_idx] * 1.28 {
+                continue;
+            }
+
+            let norm_rms = (series[i] / p95_env).clamp(0.0, 3.0);
+            let norm_flux = (f / p95_flux).clamp(0.0, 6.0);
+            let is_long_cymbal = if band == DynamicsBand::High {
+                let t0 = (i + 7).min(series.len());
+                let t1 = (i + 15).min(series.len());
+                if t1 > t0 {
+                    let tail_mean =
+                        series[t0..t1].iter().copied().sum::<f32>() / (t1 - t0) as f32;
+                    tail_mean >= series[i] * 0.36 && norm_flux >= 0.95 && norm_rms >= 0.78
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            // 3-point parabolic sub-frame refinement on onset flux for ~2-3 ms timing precision.
+            let denom = flux[i - 1] - 2.0 * f + flux[i + 1];
+            let sub_offset = if denom.abs() > 1e-9 {
+                (0.5 * (flux[i - 1] - flux[i + 1]) / denom).clamp(-0.5, 0.5) as f64
+            } else {
+                0.0
+            };
+            let time_sec = ((i as f64 + sub_offset) * self.hop_secs - lag_comp_sec).max(0.0);
+            if let Some(prev) = peaks.last_mut() {
+                if time_sec - prev.time_sec < min_gap_secs {
+                    if norm_flux > prev.norm_flux {
+                        *prev = SubBandTransientPeak {
+                            time_sec,
+                            band,
+                            norm_rms,
+                            norm_flux,
+                            is_long_cymbal,
+                        };
+                    }
+                    continue;
+                }
+            }
+            peaks.push(SubBandTransientPeak {
+                time_sec,
+                band,
+                norm_rms,
+                norm_flux,
+                is_long_cymbal,
+            });
+        }
+        peaks
     }
 
     pub fn p95_full(&self) -> f32 {
@@ -747,5 +906,70 @@ mod tests {
         // Missing stem falls back to mix envelope; silent stem profile stays finite
         assert!(map.envelope_for(Some("nonexistent")).p95_full() > 0.2);
         assert!(map.envelope_for(Some("piano")).raw_rms(DynamicsBand::Mid, 0.0, 0.5).is_finite());
+    }
+
+    #[test]
+    fn has_fresh_transient_distinguishes_steady_sustain_from_reattack() {
+        let sr = 48_000u32;
+        let n = sr as usize * 3;
+        let mut samples = vec![0.0f32; n];
+        for (i, s) in samples.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            // Steady 440 Hz tone from 0.2s..1.4s (no transient at 0.80s), then dip + sharp re-attack at 1.60s
+            let amp = if (0.2..1.4).contains(&t) {
+                0.35
+            } else if (1.4..1.6).contains(&t) {
+                0.05
+            } else if (1.6..2.4).contains(&t) {
+                0.65
+            } else {
+                0.0
+            };
+            *s = (std::f32::consts::TAU * 440.0 * t).sin() * amp;
+        }
+        let env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+        assert!(
+            !env.has_fresh_transient(DynamicsBand::Mid, 0.80, 1.28, 0.08),
+            "steady sustained note should not trigger fresh transient at 0.80s"
+        );
+        assert!(
+            env.has_fresh_transient(DynamicsBand::Mid, 1.60, 1.28, 0.08),
+            "sharp re-attack at 1.60s must be detected as a fresh transient"
+        );
+    }
+
+    #[test]
+    fn detect_subband_transients_finds_low_kick_and_high_crash_peaks() {
+        let sr = 48_000u32;
+        let mut samples = vec![0.0f32; sr as usize * 3];
+        // Low 75 Hz kick impulse at t=0.50s (80 ms decay)
+        let k0 = sr as usize / 2;
+        let k1 = (sr as usize * 6) / 10;
+        for (k, sample) in samples[k0..k1].iter_mut().enumerate() {
+            let dt = k as f32 / sr as f32;
+            let env = (-dt * 30.0).exp();
+            *sample += (std::f32::consts::TAU * 75.0 * dt).sin() * 0.85 * env;
+        }
+        // High 5 kHz crash cymbal burst at t=1.50s (350 ms slow decay)
+        let c0 = (sr as usize * 3) / 2;
+        let c1 = (sr as usize * 19) / 10;
+        for (k, sample) in samples[c0..c1].iter_mut().enumerate() {
+            let dt = k as f32 / sr as f32;
+            let env = (-dt * 3.5).exp();
+            *sample += (std::f32::consts::TAU * 5200.0 * dt).sin() * 0.70 * env;
+        }
+        let env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+        let low_pks = env.detect_subband_transients(DynamicsBand::Low, 0.60, 0.35, 0.12);
+        assert!(
+            low_pks.iter().any(|p| (p.time_sec - 0.50).abs() <= 0.04),
+            "expected low kick peak near 0.50s, got {low_pks:?}"
+        );
+        let high_pks = env.detect_subband_transients(DynamicsBand::High, 0.60, 0.35, 0.12);
+        assert!(
+            high_pks
+                .iter()
+                .any(|p| (p.time_sec - 1.50).abs() <= 0.04 && p.is_long_cymbal),
+            "expected long cymbal crash peak near 1.50s, got {high_pks:?}"
+        );
     }
 }

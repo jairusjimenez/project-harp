@@ -67,6 +67,8 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const zoom = useDawStore((s) => s.zoom);
   const micDevices = useDawStore((s) => s.micDevices);
   const liveRecording = useDawStore((s) => s.liveRecording);
+  const extractingStemTrackIds = useDawStore((s) => s.extractingStemTrackIds);
+  const extractStemMidi = useDawStore((s) => s.extractStemMidi);
   const snapKeybind = useKeybindStore((s) => s.bindings.toggleSnap);
   const loopKeybind = useKeybindStore((s) => s.bindings.toggleLoop);
 
@@ -482,6 +484,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     width={headerWidth}
                     selected={track.id === selectedTrackId}
                     isRecordingActive={isLiveRecording}
+                    isExtractingMidi={Boolean(extractingStemTrackIds[track.id])}
                     micDevices={micDevices}
                     onSelect={selectTrack}
                     onRename={renameTrack}
@@ -493,6 +496,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     onPanChange={setTrackPan}
                     onOpenFx={handleOpenFx}
                     onHumanize={(id, amt, style) => void humanizeTrack(id, amt, style)}
+                    onExtractMidi={(id) => void extractStemMidi(id)}
                     onClearNotes={clearTrackNotes}
                     onRemove={removeTrack}
                   />

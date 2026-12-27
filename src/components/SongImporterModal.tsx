@@ -63,8 +63,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
   const [sourceTab, setSourceTab] = useState<SourceTab>("file");
   const [selectedFilePath, setSelectedFilePath] = useState<string>("");
   const [urlInput, setUrlInput] = useState<string>("");
-  const [stemMode, setStemMode] = useState<StemMode>("full_midi");
-  const [detectBpmAndMidi, setDetectBpmAndMidi] = useState<boolean>(false);
+  const [stemMode, setStemMode] = useState<StemMode>("hybrid");
   const [drumAndBassBoost, setDrumAndBassBoost] = useState<boolean>(true);
   const [autoApplyFx, setAutoApplyFx] = useState<boolean>(true);
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -253,14 +252,14 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
         ? {
             source: { kind: "localFile" as const, path: selectedFilePath.trim() },
             stemMode,
-            detectBpmAndMidi,
+            detectBpmAndMidi: false,
             drumAndBassBoost,
             autoApplyFx,
           }
         : {
             source: { kind: "url" as const, url: urlInput.trim() },
             stemMode,
-            detectBpmAndMidi,
+            detectBpmAndMidi: false,
             drumAndBassBoost,
             autoApplyFx,
           };
@@ -271,7 +270,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
       percent: 2,
       message: usesAiMidi
         ? "Starting AI multi-track MIDI transcription..."
-        : "Starting song import...",
+        : "Starting Hybrid stem separation & beat analysis...",
       logLine: null,
     });
 
@@ -279,7 +278,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
       const result = await audioApi.startSongImport(request);
       await importSongStems(result, {
         applyDetectedBpm: true,
-        includeMidiTracks: stemMode !== "full" && detectBpmAndMidi,
+        includeMidiTracks: false,
       });
       setRunning(false);
       setProgress(null);
@@ -488,9 +487,9 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
             </div>
           )}
 
-          {/* Import / Stem Separation Mode Selector (hidden for direct .mid files) */}
+          {/* Import Mode Selector — Clean 2-Card Layout (hidden for direct .mid files) */}
           {!selectedIsMidi ? (
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#C9D1DF]">
                 <span className="flex items-center gap-1.5">
                   <Layers className="w-3.5 h-3.5 text-[#38BDF8]" />
@@ -501,124 +500,52 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
                 </span>
               </div>
 
-              {/* Featured AI MIDI Modes */}
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={() => setStemMode("hybrid")}
+                  className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+                    stemMode === "hybrid"
+                      ? "bg-[#38BDF8]/14 border-[#38BDF8] shadow-[0_0_0_1px_rgba(56,189,248,0.32)]"
+                      : "bg-[#121418] border-[#2E3442] hover:border-[#3D4557]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-xs font-semibold text-[#F1F4F9] flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-[#38BDF8]" />
+                      <span>Hybrid Mode</span>
+                    </span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#38BDF8]/20 text-[#BAE6FD] font-semibold">
+                      Recommended — Best Sound
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-[#9BA5B8]">
+                    Loads separated Demucs <code className="text-[#E2E8F0]">.wav</code> stems synced to BPM, Key &amp; Bar 1 via StretchCache. Click <strong className="text-[#F1F4F9]">Extract MIDI</strong> on any stem track anytime.
+                  </p>
+                </button>
+
                 <button
                   type="button"
                   disabled={running}
                   onClick={() => setStemMode("full_midi")}
-                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
                     stemMode === "full_midi"
-                      ? "bg-[#A78BFA]/14 border-[#A78BFA] shadow-[0_0_0_1px_rgba(167,139,250,0.28)]"
+                      ? "bg-[#A78BFA]/14 border-[#A78BFA] shadow-[0_0_0_1px_rgba(167,139,250,0.32)]"
                       : "bg-[#121418] border-[#2E3442] hover:border-[#3D4557]"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center justify-between gap-1.5">
                     <span className="text-xs font-semibold text-[#F1F4F9] flex items-center gap-1.5">
                       <Wand2 className="w-3.5 h-3.5 text-[#C4B5FD]" />
-                      <span>Full MIDI (AI Studio)</span>
+                      <span>Full MIDI Mode</span>
                     </span>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#A78BFA]/20 text-[#DDD6FE] font-semibold">
-                      Best
+                      Fully Editable
                     </span>
                   </div>
-                  <p className="mt-1 text-[11px] text-[#8F99AB]">
-                    Turns song into editable multi-instrument MIDI + Drums
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={running}
-                  onClick={() => setStemMode("stems_and_midi")}
-                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                    stemMode === "stems_and_midi"
-                      ? "bg-[#38BDF8]/14 border-[#38BDF8] shadow-[0_0_0_1px_rgba(56,189,248,0.28)]"
-                      : "bg-[#121418] border-[#2E3442] hover:border-[#3D4557]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-semibold text-[#F1F4F9]">
-                      Stems + Full MIDI
-                    </span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#38BDF8]/18 text-[#7DD3FC] font-medium">
-                      Pro Remix
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[11px] text-[#8F99AB]">
-                    4 audio stems + full editable AI MIDI tracks
-                  </p>
-                </button>
-              </div>
-
-              {/* Classic Audio Modes */}
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  disabled={running}
-                  onClick={() => setStemMode("full")}
-                  className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
-                    stemMode === "full"
-                      ? "bg-[#34D399]/12 border-[#34D399] shadow-[0_0_0_1px_rgba(52,211,153,0.25)]"
-                      : "bg-[#121418] border-[#2E3442] hover:border-[#3D4557]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-semibold text-[#F1F4F9]">
-                      Full Song
-                    </span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#34D399]/15 text-[#34D399] font-medium">
-                      Instant
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[10.5px] text-[#8F99AB]">
-                    Single track, grid-aligned
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={running}
-                  onClick={() => setStemMode("four")}
-                  className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
-                    stemMode === "four"
-                      ? "bg-[#38BDF8]/12 border-[#38BDF8] shadow-[0_0_0_1px_rgba(56,189,248,0.25)]"
-                      : "bg-[#121418] border-[#2E3442] hover:border-[#3D4557]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-semibold text-[#F1F4F9]">
-                      4 Stems
-                    </span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#38BDF8]/15 text-[#7DD3FC] font-medium">
-                      Cleanest
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[10.5px] text-[#8F99AB]">
-                    Drums, Bass, Vocals, Other
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={running}
-                  onClick={() => setStemMode("six")}
-                  className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
-                    stemMode === "six"
-                      ? "bg-[#A78BFA]/12 border-[#A78BFA] shadow-[0_0_0_1px_rgba(167,139,250,0.25)]"
-                      : "bg-[#121418] border-[#2E3442] hover:border-[#3D4557]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-semibold text-[#F1F4F9]">
-                      6 Stems
-                    </span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#A78BFA]/15 text-[#C4B5FD] font-medium">
-                      Full Band
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[10.5px] text-[#8F99AB]">
-                    Adds Guitar &amp; Piano
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-[#9BA5B8]">
+                    Runs our full audio-to-MIDI pipeline to generate 100% pure editable MIDI tracks for Drums, Bass, Guitar, Strings &amp; Synth.
                   </p>
                 </button>
               </div>
@@ -698,27 +625,6 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
                 </button>
               </div>
             )}
-
-          {/* Optional Legacy MIDI Conversion Checkbox (for classic 4/6 stem modes) */}
-          {!selectedIsMidi && (stemMode === "four" || stemMode === "six") && (
-            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#121418] border border-[#2E3442] cursor-pointer hover:border-[#3D4557]">
-              <input
-                type="checkbox"
-                disabled={running}
-                checked={detectBpmAndMidi}
-                onChange={(e) => setDetectBpmAndMidi(e.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded accent-[#38BDF8] cursor-pointer"
-              />
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-[#F1F4F9]">
-                  Also convert melodic stems to basic MIDI notes
-                </div>
-                <div className="text-[11px] text-[#8F99AB] mt-0.5">
-                  Tip: For full polyphonic chords &amp; drums, choose &ldquo;Full MIDI (AI Studio)&rdquo; above.
-                </div>
-              </div>
-            </label>
-          )}
 
           {/* Local Engine Readiness Strip */}
           {tools && (
@@ -924,11 +830,7 @@ export function SongImporterModal({ open, onClose }: SongImporterModalProps) {
                     ? "Import MIDI Tracks"
                     : stemMode === "full_midi"
                       ? "Convert to Full MIDI"
-                      : stemMode === "stems_and_midi"
-                        ? "Generate Stems + MIDI"
-                        : stemMode === "full"
-                          ? "Import Song"
-                          : "Split into Tracks"}
+                      : "Import Hybrid Stems"}
                 </span>
               </button>
             </>

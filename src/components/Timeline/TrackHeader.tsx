@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Eraser, Pencil, Sparkles, Trash2 } from "lucide-react";
+import { Eraser, Loader2, Pencil, Sparkles, Trash2, Wand2 } from "lucide-react";
 import { normalizeFxParams } from "../../lib/fxCatalog";
 import { PresetIcon } from "./AddTrackMenu";
 import { InstrumentPicker } from "./InstrumentPicker";
@@ -42,6 +42,7 @@ interface TrackHeaderProps {
   width: number;
   selected: boolean;
   isRecordingActive: boolean;
+  isExtractingMidi?: boolean;
   micDevices: AudioInputDevice[];
   onSelect: (id: string) => void;
   onRename: (id: string, name: string) => void;
@@ -53,6 +54,7 @@ interface TrackHeaderProps {
   onPanChange: (id: string, pan: number) => void;
   onOpenFx: (id: string) => void;
   onHumanize: (id: string, amount: number, style: HumanizeStyle) => void;
+  onExtractMidi?: (id: string) => void;
   onClearNotes: (id: string) => void;
   onRemove: (id: string) => void;
 }
@@ -62,6 +64,7 @@ export const TrackHeader = memo(function TrackHeader({
   width,
   selected,
   isRecordingActive,
+  isExtractingMidi = false,
   micDevices,
   onSelect,
   onRename,
@@ -73,6 +76,7 @@ export const TrackHeader = memo(function TrackHeader({
   onPanChange,
   onOpenFx,
   onHumanize,
+  onExtractMidi,
   onClearNotes,
   onRemove,
 }: TrackHeaderProps) {
@@ -381,6 +385,29 @@ export const TrackHeader = memo(function TrackHeader({
               </option>
             ))}
           </select>
+        ) : track.audioClips.length > 0 && onExtractMidi ? (
+          <button
+            type="button"
+            disabled={isExtractingMidi}
+            onClick={(e) => {
+              e.stopPropagation();
+              onExtractMidi(track.id);
+            }}
+            title={
+              isExtractingMidi
+                ? "Transcribing stem to editable MIDI..."
+                : "Extract editable MIDI track from this audio stem and mute the original"
+            }
+            aria-label={`Extract MIDI from ${track.name}`}
+            className="h-7 px-2 rounded bg-[#A78BFA]/15 hover:bg-[#A78BFA]/28 border border-[#A78BFA]/45 text-[10.5px] font-semibold text-[#E9D5FF] flex items-center gap-1 shrink-0 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+          >
+            {isExtractingMidi ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <Wand2 className="w-3 h-3" />
+            )}
+            <span>{isExtractingMidi ? "Extracting..." : "Extract MIDI"}</span>
+          </button>
         ) : (
           <span className="text-[11px] text-[#8F99AB] px-1.5 py-0.5 rounded bg-[#121418] border border-[#2E3442] truncate shrink-0">
             FX Track

@@ -201,6 +201,8 @@ interface DawState {
     result: ImportedSongResult,
     options?: { applyDetectedBpm?: boolean; includeMidiTracks?: boolean }
   ) => Promise<void>;
+  extractingStemTrackIds: Record<string, boolean>;
+  extractStemMidi: (trackId: string) => Promise<void>;
   importMidiFile: (
     parsed: ParsedMidiFile,
     options?: { applyDetectedBpm?: boolean; autoApplyFx?: boolean }
@@ -510,6 +512,7 @@ export const useDawStore = create<DawState>((set, get) => ({
   toastMessage: null,
   missingSfzPackIds: [],
   dismissMissingSfzBanner: () => set({ missingSfzPackIds: [] }),
+  extractingStemTrackIds: {},
   musicalKey: null,
   highlightScaleKeys: true,
 
@@ -1542,6 +1545,10 @@ export const useDawStore = create<DawState>((set, get) => ({
       applyBpm && result.detectedBpm && result.detectedBpm > 0
         ? Math.round(Math.min(240, Math.max(40, result.detectedBpm)))
         : get().bpm;
+    const exactSourceBpm =
+      result.detectedBpm && result.detectedBpm > 0
+        ? Math.min(240, Math.max(40, result.detectedBpm))
+        : nextBpm;
 
     const firstDownbeat = Math.max(0, result.firstDownbeatSec ?? 0);
     const nextKey = result.detectedKey ?? get().musicalKey;
@@ -1570,9 +1577,11 @@ export const useDawStore = create<DawState>((set, get) => ({
           trimStartSecs,
           durationSecs,
           peaks: stem.peaks,
-          originalBpm: nextBpm,
+          originalBpm: exactSourceBpm,
           syncToBpm: true,
           pitchSemitones: 0,
+          stemKind: stem.stemKind,
+          firstDownbeatSec: firstDownbeat,
         };
 
         const audioTrack: Track = {
@@ -1766,6 +1775,157 @@ export const useDawStore = create<DawState>((set, get) => ({
       parts.push("aligned to Bar 1");
     }
     get().showToast(`Imported "${result.songName}" (${parts.join(" • ")})!`);
+  },
+
+  extractStemMidi: async (trackId: string) => {
+    const current = get();
+    if (current.extractingStemTrackIds[trackId]) return;
+    const sourceTrack = current.tracks.find((t) => t.id === trackId);
+    const clip = sourceTrack?.audioClips[0];
+    if (!sourceTrack || !clip) {
+      current.showToast("No audio stem clip found on this track.");
+      return;
+    }
+
+    const extractBpm =
+      clip.originalBpm && clip.originalBpm > 1 ? clip.originalBpm : current.bpm;
+    const firstDownbeatSec =
+      typeof clip.firstDownbeatSec === "number"
+        ? Math.max(0, clip.firstDownbeatSec)
+        : Math.max(0, clip.trimStartSecs ?? 0);
+
+    set((state) => ({
+      extractingStemTrackIds: { ...state.extractingStemTrackIds, [trackId]: true },
+    }));
+    get().showToast(`Extracting editable MIDI from "${sourceTrack.name}"...`);
+
+    try {
+      const res = await audioApi.extractStemMidi({
+        filePath: clip.filePath,
+        stemKind: clip.stemKind ?? null,
+        bpm: extractBpm,
+        detectedKey: get().musicalKey,
+        firstDownbeatSec,
+        autoApplyFx: true,
+      });
+
+      const validTracks = res.tracks.filter((t) => t.notes.length > 0);
+      if (validTracks.length === 0) {
+        get().showToast(`No playable MIDI notes detected in "${sourceTrack.name}".`);
+        return;
+      }
+
+      let totalNotes = 0;
+      let firstCreatedName = validTracks[0].name;
+
+      set((state) => {
+        const nextTracks = [...state.tracks];
+        const sourceIdx = nextTracks.findIndex((t) => t.id === trackId);
+        if (sourceIdx >= 0) {
+          nextTracks[sourceIdx] = { ...nextTracks[sourceIdx], muted: true };
+        }
+
+        const insertedTracks: Track[] = [];
+        for (const parsedTrack of validTracks) {
+          const resolvedPreset: TrackPreset =
+            parsedTrack.preset in TRACK_PRESETS
+              ? (parsedTrack.preset as TrackPreset)
+              : parsedTrack.isDrum
+                ? "drums"
+                : "synth";
+          const sfzId = parsedTrack.sfzInstrumentId ?? null;
+          const instId =
+            sfzId ??
+            findInstrumentIdForGm(
+              parsedTrack.isDrum,
+              parsedTrack.bank,
+              parsedTrack.program
+            );
+          const inst = getInstrumentById(instId);
+          const presetMeta = TRACK_PRESETS[resolvedPreset];
+          const combined = [...nextTracks, ...insertedTracks];
+          const midiChannel = parsedTrack.isDrum
+            ? pickDrumChannel(combined)
+            : pickNextChannel(combined);
+          const fx =
+            parsedTrack.suggestedFxParams ??
+            (parsedTrack.suggestedFxPreset
+              ? buildFxParamsFromPreset(parsedTrack.suggestedFxPreset)
+              : null) ?? { ...DEFAULT_FX };
+
+          totalNotes += parsedTrack.notes.length;
+          insertedTracks.push({
+            id: makeId(`track-extract-${resolvedPreset}`),
+            name: parsedTrack.name,
+            preset: resolvedPreset,
+            instrumentId: inst.id,
+            sfzInstrumentId: sfzId,
+            sidechainDuck: parsedTrack.defaultSidechainDuck ?? 0,
+            hallSend: parsedTrack.defaultHallSend ?? 0,
+            midiChannel,
+            color: presetMeta.color,
+            muted: false,
+            solo: false,
+            volume:
+              typeof parsedTrack.defaultVolume === "number"
+                ? Math.max(0, Math.min(100, parsedTrack.defaultVolume))
+                : parsedTrack.isDrum
+                  ? 86
+                  : 80,
+            pan:
+              typeof parsedTrack.defaultPan === "number"
+                ? Math.max(-100, Math.min(100, parsedTrack.defaultPan))
+                : 0,
+            octave: inst.defaultOctave,
+            strumEnabled: inst.defaultStrum,
+            oneKeyChords: false,
+            chordMode: "auto",
+            notes: parsedTrack.notes.map((n) => ({
+              id: makeId("note"),
+              pitch: n.pitch,
+              startBeat: n.startBeat,
+              durationBeats: n.durationBeats,
+              velocity: n.velocity,
+              label: n.label,
+            })),
+            controlEvents: parsedTrack.controlEvents ?? [],
+            audioClips: [],
+            fx,
+            mic: { ...DEFAULT_MIC },
+          });
+        }
+
+        if (insertedTracks.length > 0) {
+          firstCreatedName = insertedTracks[0].name;
+        }
+        const insertAt = sourceIdx >= 0 ? sourceIdx + 1 : nextTracks.length;
+        nextTracks.splice(insertAt, 0, ...insertedTracks);
+        syncSequencer(nextTracks);
+
+        return {
+          past: pushPast(state),
+          future: [],
+          tracks: nextTracks,
+          selectedTrackId: insertedTracks[0]?.id ?? state.selectedTrackId,
+          selectedNoteId: null,
+          selectedClipId: null,
+          isDirty: true,
+        };
+      });
+
+      void get().syncAllBusSfz();
+      get().showToast(
+        `Extracted ${validTracks.length === 1 ? `"${firstCreatedName}"` : `${validTracks.length} MIDI tracks`} (${totalNotes.toLocaleString()} notes) — muted original stem.`
+      );
+    } catch (err) {
+      get().showToast(String(err));
+    } finally {
+      set((state) => {
+        const next = { ...state.extractingStemTrackIds };
+        delete next[trackId];
+        return { extractingStemTrackIds: next };
+      });
+    }
   },
 
   importMidiFile: async (

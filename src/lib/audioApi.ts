@@ -9,6 +9,8 @@ import type {
   ClearAudioCacheResult,
   ExportProgressEvent,
   ExportResult,
+  ExtractStemMidiRequest,
+  ExtractStemMidiResult,
   ExtractedAudioClip,
   FxLibraryItem,
   FxParams,
@@ -884,6 +886,19 @@ export const audioApi = {
     if (isTauriRuntime()) {
       await invoke("song_import_cancel");
     }
+  },
+
+  async extractStemMidi(
+    request: ExtractStemMidiRequest
+  ): Promise<ExtractStemMidiResult> {
+    if (isTauriRuntime()) {
+      return invoke<ExtractStemMidiResult>("song_import_extract_stem_midi", {
+        request,
+      });
+    }
+    throw new Error(
+      "Single-stem MIDI extraction runs inside the desktop app (run via `pnpm tauri dev`)."
+    );
   },
 
   async onSongImportProgress(

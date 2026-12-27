@@ -167,6 +167,8 @@ export interface AudioClip {
   originalBpm?: number | null;
   syncToBpm?: boolean;
   pitchSemitones?: number;
+  stemKind?: string;
+  firstDownbeatSec?: number;
 }
 
 export interface LiveRecordingClip {
@@ -391,7 +393,28 @@ export interface ClearAudioCacheResult {
   freedBytes: number;
 }
 
-export type StemMode = "full" | "four" | "six" | "full_midi" | "stems_and_midi";
+export type StemMode =
+  | "hybrid"
+  | "full"
+  | "four"
+  | "six"
+  | "full_midi"
+  | "stems_and_midi";
+
+export interface ExtractStemMidiRequest {
+  filePath: string;
+  stemKind?: string | null;
+  bpm: number;
+  detectedKey?: string | null;
+  firstDownbeatSec: number;
+  autoApplyFx?: boolean;
+}
+
+export interface ExtractStemMidiResult {
+  stemKind: string;
+  tracks: ParsedMidiTrack[];
+  aiEngineUsed: string;
+}
 
 export interface SongAnalysisResult {
   bpm: number;

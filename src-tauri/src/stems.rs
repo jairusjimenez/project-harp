@@ -22,8 +22,8 @@ use crate::audio::{
 use crate::audio::{
     dynamics::AudioDynamicsEnvelope,
     stem_midi::{
-        detect_drum_active_window, transcribe_bass_stem_808, transcribe_drum_stem_hybrid,
-        classify_guitar_stem_timbre, BassStemTranscription, GuitarTimbre,
+        classify_guitar_stem_timbre, detect_drum_active_window, transcribe_bass_stem,
+        transcribe_bass_stem_808, transcribe_drum_stem_hybrid, BassStemTranscription, GuitarTimbre,
     },
     studio_synth::{HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, STUDIO_TRAP_DRUMS_PROGRAM},
 };
@@ -131,7 +131,9 @@ pub fn clamp_smart_hybrid_threshold(raw: f32) -> f32 {
 }
 
 /// Selects the primary editable `ParsedMidiTrack` representing a single Demucs stem in Smart Hybrid
-/// mode (picking the non-empty track with the most notes, and always returning `None` for vocals).
+/// mode (picking the non-empty track with the most notes, merging split bass sub-tracks back into
+/// one unified bass track using the voice with longest total note duration, and always returning
+/// `None` for vocals).
 pub fn select_primary_stem_midi_track(
     stem_kind: &str,
     tracks: Vec<ParsedMidiTrack>,
@@ -139,10 +141,72 @@ pub fn select_primary_stem_midi_track(
     if stem_kind.eq_ignore_ascii_case("vocals") {
         return None;
     }
-    tracks
+    let mut non_empty: Vec<ParsedMidiTrack> = tracks
         .into_iter()
         .filter(|t| !t.notes.is_empty())
-        .max_by_key(|t| t.notes.len())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    if stem_kind.eq_ignore_ascii_case("bass") && non_empty.len() > 1 {
+        let best_idx = non_empty
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                let is_bass_voice = |t: &ParsedMidiTrack| {
+                    matches!(t.program, 32..=39) || t.bank == 129 || t.sfz_instrument_id.is_some()
+                };
+                let ba = is_bass_voice(a);
+                let bb = is_bass_voice(b);
+                let da: f64 = a.notes.iter().map(|n| n.duration_beats.max(0.05)).sum();
+                let db: f64 = b.notes.iter().map(|n| n.duration_beats.max(0.05)).sum();
+                ba.cmp(&bb).then_with(|| da.total_cmp(&db))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let mut primary = non_empty.swap_remove(best_idx);
+        // Strip per-subtrack CC11 Expression envelopes before merging so two independently
+        // generated curves cannot silence each other's active notes on the same MIDI channel.
+        primary.control_events.retain(|ev| {
+            !matches!(
+                ev.kind,
+                crate::audio::sequencer::ControlEventKind::Cc { controller: 11, .. }
+            )
+        });
+        for other in non_empty {
+            primary.notes.extend(other.notes);
+            primary.control_events.extend(
+                other.control_events.into_iter().filter(|ev| {
+                    !matches!(
+                        ev.kind,
+                        crate::audio::sequencer::ControlEventKind::Cc { controller: 11, .. }
+                    )
+                }),
+            );
+        }
+        primary
+            .notes
+            .sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat).then_with(|| a.pitch.cmp(&b.pitch)));
+        primary
+            .control_events
+            .sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        // When a merged bass track carries sustained notes (>= 2.5 beats), swap short-decay
+        // Picked Bass (`ampeg_decay=0.5`) to sustained Finger Bass so long bass notes ring cleanly.
+        let sustained_count = primary
+            .notes
+            .iter()
+            .filter(|n| n.duration_beats >= 2.5)
+            .count();
+        if sustained_count >= 2 && primary.program == 34 {
+            primary.program = 33;
+            primary.name = "Finger Bass".to_string();
+            if primary.sfz_instrument_id.as_deref() == Some("rock-band:picked-bass") {
+                primary.sfz_instrument_id = Some("rock-band:finger-bass".to_string());
+            }
+        }
+        return Some(primary);
+    }
+    non_empty.into_iter().max_by_key(|t| t.notes.len())
 }
 
 /// Evaluates candidate MIDI tracks for one Smart Hybrid stem by rendering an in-memory `22_050 Hz`
@@ -3190,19 +3254,21 @@ async fn run_stem_guided_full_midi_pipeline(
         let b_path = bass_wav.clone();
         let bpm = opts.analysis_bpm;
         let db_sec = opts.first_downbeat_sec;
-        if let Ok(Ok(mut bass_res)) = tokio::task::spawn_blocking(move || {
+        let has_rock_drums = collected_tracks
+            .iter()
+            .any(|t| t.is_drum && t.bank != HARP_STUDIO_SYNTH_BANK && t.notes.len() >= 16);
+        if let Ok(Ok(bass_res)) = tokio::task::spawn_blocking(move || {
             let (samples, sr) = load_wav_mono(&b_path)?;
-            Ok::<_, String>(transcribe_bass_stem_808(&samples, sr, bpm, db_sec))
+            Ok::<_, String>(transcribe_bass_stem(
+                &samples,
+                sr,
+                bpm,
+                db_sec,
+                has_rock_drums,
+            ))
         })
         .await
         {
-            let has_rock_drums = collected_tracks
-                .iter()
-                .any(|t| t.is_drum && t.bank != HARP_STUDIO_SYNTH_BANK && t.notes.len() >= 16);
-            if has_rock_drums && bass_res.is_picked {
-                bass_res.is_808_sub = false;
-                bass_res.control_events.clear();
-            }
             if !bass_res.notes.is_empty() {
                 collected_tracks.push(build_bass_track_from_stem(bass_res));
             }
@@ -4641,9 +4707,23 @@ async fn evaluate_smart_hybrid_stems_in_place(
             }
             "bass" => {
                 let b_path = wav_path.clone();
+                let prefer_discrete = collected_tracks
+                    .iter()
+                    .any(|t| t.is_drum && t.bank != HARP_STUDIO_SYNTH_BANK && t.notes.len() >= 16);
                 let tracks = tokio::task::spawn_blocking(move || {
                     let (samples, sr) = load_wav_mono(&b_path)?;
-                    extract_pure_rust_stem_tracks("bass", &samples, sr, safe_bpm, safe_db)
+                    let bass_res = transcribe_bass_stem(
+                        &samples,
+                        sr,
+                        safe_bpm,
+                        safe_db,
+                        prefer_discrete,
+                    );
+                    if bass_res.notes.is_empty() {
+                        Ok::<_, String>(Vec::new())
+                    } else {
+                        Ok(vec![build_bass_track_from_stem(bass_res)])
+                    }
                 })
                 .await
                 .map_err(|e| format!("Smart Hybrid bass worker failed: {e}"))??;
@@ -5586,6 +5666,102 @@ mod tests {
             .expect("should pick dominant track");
         assert_eq!(picked.name, "Strings");
         assert_eq!(picked.notes.len(), 18);
+    }
+
+    #[test]
+    fn smart_hybrid_select_primary_stem_midi_track_merges_split_bass_tracks() {
+        let short_bass = ParsedMidiTrack {
+            name: "Picked Bass".to_string(),
+            preset: "bass".to_string(),
+            is_drum: false,
+            bank: 0,
+            program: 34,
+            suggested_fx_preset: Some("electric-bass-punch".to_string()),
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            default_hall_send: 0,
+            source_stem: Some("bass".to_string()),
+            notes: vec![
+                TranscribedNote {
+                    pitch: 43,
+                    start_beat: 0.0,
+                    duration_beats: 0.5,
+                    velocity: 95,
+                    label: "G2".to_string(),
+                },
+                TranscribedNote {
+                    pitch: 46,
+                    start_beat: 1.0,
+                    duration_beats: 0.5,
+                    velocity: 92,
+                    label: "A#2".to_string(),
+                },
+            ],
+            control_events: vec![
+                crate::midi_import::TranscribedControlEvent {
+                    beat: 2.5,
+                    kind: crate::audio::sequencer::ControlEventKind::Cc {
+                        controller: 11,
+                        value: 10,
+                    },
+                },
+                crate::midi_import::TranscribedControlEvent {
+                    beat: 0.5,
+                    kind: crate::audio::sequencer::ControlEventKind::PitchBend { value: 8400 },
+                },
+            ],
+            default_volume: 86,
+            default_pan: 0,
+        };
+        let drone_bass = ParsedMidiTrack {
+            name: "Sub / Bowed Bass Drone".to_string(),
+            preset: "bass".to_string(),
+            is_drum: false,
+            bank: 0,
+            program: 43,
+            suggested_fx_preset: Some("sub-bass-glue".to_string()),
+            suggested_fx_params: None,
+            sfz_instrument_id: None,
+            default_sidechain_duck: 0,
+            default_hall_send: 0,
+            source_stem: Some("bass".to_string()),
+            notes: vec![TranscribedNote {
+                pitch: 43,
+                start_beat: 2.0,
+                duration_beats: 6.0,
+                velocity: 90,
+                label: "G2".to_string(),
+            }],
+            control_events: vec![crate::midi_import::TranscribedControlEvent {
+                beat: 2.0,
+                kind: crate::audio::sequencer::ControlEventKind::Cc {
+                    controller: 11,
+                    value: 120,
+                },
+            }],
+            default_volume: 78,
+            default_pan: 0,
+        };
+        let merged = select_primary_stem_midi_track("bass", vec![short_bass, drone_bass])
+            .expect("merged bass track");
+        assert_eq!(merged.notes.len(), 3, "must preserve all split bass notes");
+        // Dedicated bass instrument (Picked Bass prog 34) is preferred over bowed drone split (prog 43)
+        assert_eq!(merged.program, 34);
+        assert!(
+            !merged.control_events.iter().any(|ev| matches!(
+                ev.kind,
+                crate::audio::sequencer::ControlEventKind::Cc { controller: 11, .. }
+            )),
+            "conflicting CC11 Expression envelopes must be cleared when merging split bass tracks"
+        );
+        assert!(
+            merged.control_events.iter().any(|ev| matches!(
+                ev.kind,
+                crate::audio::sequencer::ControlEventKind::PitchBend { .. }
+            )),
+            "PitchBend glides must be preserved"
+        );
     }
 
     #[test]

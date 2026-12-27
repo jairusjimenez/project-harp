@@ -625,9 +625,15 @@ fn yin_bass_pitch_hz(frame: &[f32], sr: f32) -> Option<(f32, f32)> {
         None
     })?;
 
-    // Sub-octave preference: if `2 * chosen` is also a strong periodicity dip, prefer the lower octave
+    // Sub-octave preference: only switch to `2 * chosen` when it is genuinely MORE periodic
+    // than `chosen` (i.e., `chosen` locked onto the 2nd harmonic of a true sub fundamental).
+    // A pure wave of period T also has cmndf[2*T] ~= cmndf[T], so requiring a strictly deeper
+    // dip prevents halving clean electric/synth bass notes by an octave.
     let doubled = chosen * 2;
-    if doubled <= max_lag && cmndf[doubled] < (cmndf[chosen] + 0.12).min(0.28) {
+    if doubled <= max_lag
+        && cmndf[doubled] < (cmndf[chosen] * 0.75).min(0.20)
+        && cmndf[chosen] > 0.05
+    {
         chosen = doubled;
     }
 
@@ -656,11 +662,25 @@ fn yin_bass_pitch_hz(frame: &[f32], sr: f32) -> Option<(f32, f32)> {
 }
 
 /// Pure-Rust 808 & Sub-Bass pitch + continuous `PitchBend` glide tracker for `bass.wav`.
+/// Calls `transcribe_bass_stem` with `prefer_discrete = false` (auto-detecting 808 glides).
 pub fn transcribe_bass_stem_808(
     samples: &[f32],
     sample_rate: u32,
     bpm: f32,
     first_downbeat_sec: f64,
+) -> BassStemTranscription {
+    transcribe_bass_stem(samples, sample_rate, bpm, first_downbeat_sec, false)
+}
+
+/// Pure-Rust bass pitch tracker. When `prefer_discrete` is true (e.g. acoustic/rock/orchestral
+/// arrangements where drums are not electronic trap), forces discrete note segmentation on
+/// 1- and 2-semitone stepwise changes instead of holding a single note with 808 PitchBend glides.
+pub fn transcribe_bass_stem(
+    samples: &[f32],
+    sample_rate: u32,
+    bpm: f32,
+    first_downbeat_sec: f64,
+    prefer_discrete: bool,
 ) -> BassStemTranscription {
     if samples.len() < 4096 || sample_rate < 8_000 {
         return BassStemTranscription {
@@ -704,8 +724,8 @@ pub fn transcribe_bass_stem_808(
         }
     }
 
-    let win = ((ana_sr * 0.060).round() as usize).clamp(480, 1536); // 60 ms tracks glides cleanly
-    let hop = ((ana_sr * 0.010).round() as usize).clamp(64, 512);    // 10 ms hop
+    let win = ((ana_sr * 0.105).round() as usize).clamp(768, 2048); // 105 ms = ~3.5 periods of G1 (49 Hz)
+    let hop = ((ana_sr * 0.010).round() as usize).clamp(64, 512); // 10 ms hop
     let hop_secs = hop as f64 / ana_sr as f64;
     let beats_per_sec = bpm.clamp(40.0, 240.0) as f64 / 60.0;
 
@@ -735,7 +755,20 @@ pub fn transcribe_bass_stem_808(
             is_picked: false,
         };
     }
-    let gate_rms = (p95_rms * 0.18).max(1e-4);
+    let gate_rms = (p95_rms * 0.11).max(1e-4);
+
+    // Pre-classify 808 sub-bass vs discrete electric/synth bass before note segmentation so
+    // non-808 bass lines split cleanly on 1- and 2-semitone stepwise changes instead of holding
+    // a flat pitch while pitch bends are discarded.
+    let n_samp = samples.len().max(1) as f64;
+    let sub_rms = (sub_energy / n_samp).sqrt();
+    let harm_rms = (harm_energy / n_samp).sqrt();
+    let pick_rms = (pick_energy / n_samp).sqrt();
+    let harm_ratio = harm_rms / sub_rms.max(1e-6);
+    let pick_ratio = pick_rms / (harm_rms + sub_rms).max(1e-6);
+    let is_picked = pick_ratio >= 0.028;
+    let is_808_sub_candidate =
+        !prefer_discrete && sub_energy > mid_energy * 1.45 && harm_ratio < 0.60;
 
     // Track continuous fractional MIDI pitch per frame
     let mut raw_frame_midi: Vec<Option<(f32, f32)>> = Vec::with_capacity(num_frames);
@@ -789,37 +822,85 @@ pub fn transcribe_bass_stem_808(
             continue;
         };
         let start_frame = i;
-        // Compute rock-solid root_pitch from the median of the first 6 voiced frames (~60 ms)
-        let mut init_pitches: Vec<f32> = Vec::with_capacity(6);
-        for (mf, _) in frame_midi.iter().skip(start_frame).take(10).flatten() {
+        // Skip the first ~30 ms pluck attack transient when enough voiced frames follow so
+        // string-pluck pitch pull does not bias `root_pitch` sharp by a semitone.
+        let mut init_pitches: Vec<f32> = Vec::with_capacity(12);
+        for (mf, _) in frame_midi.iter().skip(start_frame).take(16).flatten() {
             init_pitches.push(*mf);
-            if init_pitches.len() >= 6 {
+            if init_pitches.len() >= 12 {
                 break;
             }
         }
-        init_pitches.sort_unstable_by(|a, b| a.total_cmp(b));
-        let root_pitch = init_pitches[init_pitches.len() / 2]
+        let slice_for_root = if init_pitches.len() >= 8 {
+            &mut init_pitches[3..]
+        } else {
+            &mut init_pitches[..]
+        };
+        slice_for_root.sort_unstable_by(|a, b| a.total_cmp(b));
+        let root_pitch = slice_for_root[slice_for_root.len() / 2]
             .round()
             .clamp(22.0, 55.0) as u8;
 
         let mut last_voiced = i;
         let mut gap = 0usize;
         let mut peak_rms = start_rms;
+        let mut min_rms_since_peak = start_rms;
+        let mut note_pitches: Vec<f32> = vec![frame_midi[i].map(|(m, _)| m).unwrap_or(root_pitch as f32)];
         let mut glide_points: Vec<(usize, f32)> = Vec::new();
         let mut pending_glide: Vec<(usize, f32)> = Vec::new();
+        let mut step_change_frames = 0usize;
         let mut last_emitted_bend: i32 = 8192;
 
         i += 1;
         while i < num_frames {
             if let Some((mf, rms)) = frame_midi[i] {
                 let delta = mf - root_pitch as f32;
-                // Jump > 2.0 semitones -> start a new legato bass note
+                // Jump > 2.0 semitones -> always start a new legato bass note
                 if delta.abs() > 2.0 {
                     break;
                 }
+                // Clear rhythmic re-attack on the same pitch (dip below 65% of local peak
+                // followed by a >= 1.38x jump after at least 150 ms) starts a new note.
+                if delta.abs() < 0.70
+                    && i >= start_frame + 15
+                    && min_rms_since_peak < peak_rms * 0.65
+                    && rms > min_rms_since_peak * 1.38
+                {
+                    break;
+                }
+                if rms > peak_rms {
+                    peak_rms = rms;
+                    min_rms_since_peak = rms;
+                } else if rms < min_rms_since_peak {
+                    min_rms_since_peak = rms;
+                }
+                if !is_808_sub_candidate {
+                    if delta.abs() >= 0.55 {
+                        // Allow initial 60 ms pluck transient to settle toward steady-state root_pitch
+                        if i < start_frame + 6 {
+                            last_voiced = i;
+                            gap = 0;
+                            i += 1;
+                            continue;
+                        }
+                        step_change_frames += 1;
+                        if step_change_frames >= 4 {
+                            // Rewind to the first frame of the new pitch so the new note starts on time
+                            i = i.saturating_sub(step_change_frames - 1);
+                            break;
+                        }
+                    } else {
+                        step_change_frames = 0;
+                        last_voiced = i;
+                        note_pitches.push(mf);
+                    }
+                    gap = 0;
+                    i += 1;
+                    continue;
+                }
                 gap = 0;
                 last_voiced = i;
-                peak_rms = peak_rms.max(rms);
+                note_pitches.push(mf);
                 // Only emit genuine glides (>= 0.65 semitones sustained for >= 4 consecutive frames / 40 ms)
                 if delta.abs() >= 0.65 {
                     let bend_val = (8192.0 + (delta / 2.0) * 8191.0)
@@ -840,6 +921,7 @@ pub fn transcribe_bass_stem_808(
                 }
             } else {
                 pending_glide.clear();
+                step_change_frames = 0;
                 gap += 1;
                 if gap > max_gap_frames {
                     break;
@@ -891,23 +973,25 @@ pub fn transcribe_bass_stem_808(
             });
         }
 
+        let final_pitch = if !is_808_sub_candidate && !note_pitches.is_empty() {
+            note_pitches.sort_unstable_by(|a, b| a.total_cmp(b));
+            note_pitches[note_pitches.len() / 2]
+                .round()
+                .clamp(22.0, 55.0) as u8
+        } else {
+            root_pitch
+        };
+
         notes.push(TranscribedNote {
-            pitch: root_pitch,
+            pitch: final_pitch,
             start_beat,
             duration_beats,
             velocity: vel,
-            label: midi_to_label(root_pitch),
+            label: midi_to_label(final_pitch),
         });
     }
 
-    let n_samp = samples.len().max(1) as f64;
-    let sub_rms = (sub_energy / n_samp).sqrt();
-    let harm_rms = (harm_energy / n_samp).sqrt();
-    let pick_rms = (pick_energy / n_samp).sqrt();
-    let harm_ratio = harm_rms / sub_rms.max(1e-6);
-    let pick_ratio = pick_rms / (harm_rms + sub_rms).max(1e-6);
-    let is_808_sub = !notes.is_empty() && sub_energy > mid_energy * 1.45 && harm_ratio < 0.60;
-    let is_picked = pick_ratio >= 0.028;
+    let is_808_sub = !notes.is_empty() && is_808_sub_candidate;
     if !is_808_sub {
         control_events.clear();
     }
@@ -1324,6 +1408,95 @@ mod tests {
             res.control_events.is_empty(),
             "non-808 electric bass must emit discrete notes with zero noisy YIN pitch bends: {:?}",
             res.control_events
+        );
+    }
+
+    #[test]
+    fn bass_tracker_splits_stepwise_semitone_and_whole_tone_changes_on_non_808_bass() {
+        let sr = 48_000u32;
+        let total = sr as usize * 4;
+        let mut buf = vec![0.0f32; total];
+        // Continuous legato G2(43) -> F2(41) -> Eb2(39) -> D2(38), 1 sec each, electric bass harmonics
+        let notes_midi = [43u8, 41, 39, 38];
+        let mut phase = 0.0f32;
+        for (i, s) in buf.iter_mut().enumerate() {
+            let sec = i / sr as usize;
+            let midi = notes_midi[sec.min(3)];
+            let hz = 440.0 * 2.0f32.powf((midi as f32 - 69.0) / 12.0);
+            phase += TAU * hz / sr as f32;
+            *s = 0.45 * phase.sin()
+                + 0.35 * (2.0 * phase).sin()
+                + 0.25 * (3.0 * phase).sin()
+                + 0.15 * (4.0 * phase).sin();
+        }
+        let res = transcribe_bass_stem_808(&buf, sr, 120.0, 0.0);
+        assert!(!res.is_808_sub);
+        let pitches: Vec<u8> = res.notes.iter().map(|n| n.pitch).collect();
+        for expected in notes_midi {
+            assert!(
+                pitches.contains(&expected),
+                "missing stepwise bass pitch {expected}; got {:?}",
+                pitches
+            );
+        }
+    }
+
+    #[test]
+    fn bass_tracker_splits_repeated_same_pitch_pulses() {
+        let sr = 48_000u32;
+        let total = sr as usize * 2;
+        let mut buf = vec![0.0f32; total];
+        // 4 repeated G1 (49 Hz) electric bass quarter-note pulses at 0.0, 0.5, 1.0, 1.5s
+        // decaying to ~0.30 between attacks (above noise floor so gap never triggers silence)
+        let f0 = 49.0f32;
+        let mut phase = 0.0f32;
+        for (i, s) in buf.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let local_t = t % 0.5;
+            let env = (local_t / 0.01).min(1.0) * (0.28 + 0.72 * (-local_t / 0.14).exp());
+            phase += TAU * f0 / sr as f32;
+            *s = env * (0.45 * phase.sin() + 0.35 * (2.0 * phase).sin() + 0.25 * (3.0 * phase).sin());
+        }
+        let res = transcribe_bass_stem_808(&buf, sr, 120.0, 0.0);
+        assert!(
+            res.notes.len() >= 4,
+            "expected >= 4 repeated same-pitch bass pulses; got {} ({:?})",
+            res.notes.len(),
+            res.notes
+        );
+    }
+
+    #[test]
+    fn bass_tracker_locks_to_steady_state_pitch_not_sharp_pluck_transient() {
+        let sr = 48_000u32;
+        let total = sr as usize * 2;
+        let mut buf = vec![0.0f32; total];
+        // Electric bass G1 (MIDI 31 = 49.0 Hz) whose first 55 ms pluck pulls +0.85 semitones sharp
+        let mut phase = 0.0f32;
+        for (i, s) in buf.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            if (0.1..=1.5).contains(&t) {
+                let lt = t - 0.1;
+                let sharp_semi = if lt < 0.055 { 0.85 } else { 0.0 };
+                let hz = 49.0 * 2.0f32.powf(sharp_semi / 12.0);
+                phase += TAU * hz / sr as f32;
+                *s = 0.45 * phase.sin()
+                    + 0.35 * (2.0 * phase).sin()
+                    + 0.25 * (3.0 * phase).sin()
+                    + 0.15 * (4.0 * phase).sin();
+            }
+        }
+        let res = transcribe_bass_stem_808(&buf, sr, 120.0, 0.0);
+        assert!(!res.notes.is_empty());
+        let longest = res
+            .notes
+            .iter()
+            .max_by(|a, b| a.duration_beats.total_cmp(&b.duration_beats))
+            .unwrap();
+        assert_eq!(
+            longest.pitch, 31,
+            "must lock to steady-state G1 (31), not sharp pluck transient (32); got {:?}",
+            res.notes
         );
     }
 }

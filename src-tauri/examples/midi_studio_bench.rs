@@ -12,7 +12,7 @@
 //!   - `<out_dir>/tracks_summary.json`
 
 use project_harp_lib::audio::analysis::{analyze_audio_file, TranscribedNote};
-use project_harp_lib::audio::clips::load_wav_mono;
+use project_harp_lib::audio::clips::{load_wav_mono, ScheduledAudioClipInput};
 use project_harp_lib::audio::dynamics::{AudioDynamicsEnvelope, StemDynamicsMap};
 use project_harp_lib::audio::export::{
     render_mixdown_to_wav_with_sfz, MixdownRequest, MixdownTrack,
@@ -21,8 +21,12 @@ use project_harp_lib::audio::fx::{FxEffectType, FxParams, FxSlot};
 use project_harp_lib::audio::sequencer::{ScheduledControlEvent, ScheduledNote};
 use project_harp_lib::audio::sfz::SfzRegistry;
 use project_harp_lib::audio::stem_midi::{
-    classify_guitar_stem_timbre, detect_drum_active_window, transcribe_bass_stem_808,
+    classify_guitar_stem_timbre, detect_drum_active_window, transcribe_bass_stem,
     transcribe_drum_stem_hybrid, GuitarTimbre,
+};
+use project_harp_lib::audio::stem_scorer::{
+    render_stem_midi_preview_mono, score_stem_midi_against_wav, DEFAULT_SMART_HYBRID_THRESHOLD,
+    PREVIEW_SAMPLE_RATE,
 };
 use project_harp_lib::audio::studio_synth::{
     HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, STUDIO_TRAP_DRUMS_PROGRAM,
@@ -31,6 +35,7 @@ use project_harp_lib::midi_import::{
     apply_installed_sfz_routing, enhance_ai_midi_tracks_with_stems, fuse_guitar_transcriptions,
     fuse_hybrid_drums_with_env, parse_midi_file, MidiPostProcessOptions, ParsedMidiTrack,
 };
+use project_harp_lib::stems::{clamp_smart_hybrid_threshold, select_primary_stem_midi_track};
 use project_harp_lib::sfz_packs::{
     install_sfz_pack_to_dir, list_installed_sfz_instrument_ids, list_sfz_packs_in_dir,
     resolve_sfz_instrument, SfzPackQuality, SfzPackStatus,
@@ -292,6 +297,7 @@ fn main() {
     let out_dir = PathBuf::from(&args[4]);
     let mut sfz_dir: Option<PathBuf> = None;
     let mut install_lean_packs = false;
+    let mut smart_hybrid_threshold: Option<f32> = None;
     let mut i = 5usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -301,6 +307,17 @@ fn main() {
             }
             "--install-lean-packs" => {
                 install_lean_packs = true;
+                i += 1;
+            }
+            "--smart-hybrid" => {
+                if i + 1 < args.len() {
+                    if let Ok(val) = args[i + 1].parse::<f32>() {
+                        smart_hybrid_threshold = Some(clamp_smart_hybrid_threshold(val));
+                        i += 2;
+                        continue;
+                    }
+                }
+                smart_hybrid_threshold = Some(DEFAULT_SMART_HYBRID_THRESHOLD);
                 i += 1;
             }
             _ => i += 1,
@@ -454,16 +471,11 @@ fn main() {
     let bass_wav = stems_dir.join("bass.wav");
     if bass_wav.is_file() {
         let (samples, sr) = load_wav_mono(&bass_wav).expect("load bass.wav");
-        let mut bass_res = transcribe_bass_stem_808(&samples, sr, bpm, db_sec);
-        if !is_electronic_trap
-            && bass_res.is_picked
+        let prefer_discrete = !is_electronic_trap
             && collected_tracks
                 .iter()
-                .any(|t| t.is_drum && t.notes.len() >= 16)
-        {
-            bass_res.is_808_sub = false;
-            bass_res.control_events.clear();
-        }
+                .any(|t| t.is_drum && t.notes.len() >= 16);
+        let bass_res = transcribe_bass_stem(&samples, sr, bpm, db_sec, prefer_discrete);
         is_808_sub = bass_res.is_808_sub;
         println!(
             "[bench] Rust 808 bass: {} notes, {} bends, is_808_sub={is_808_sub}",
@@ -663,6 +675,232 @@ fn main() {
                 }
             }
         }
+    }
+
+    if let Some(threshold) = smart_hybrid_threshold {
+        #[derive(Serialize)]
+        struct SmartHybridStemReport {
+            stem: String,
+            mode: String,
+            midi_name: Option<String>,
+            note_count: usize,
+            chroma_score: f32,
+            onset_score: f32,
+            dynamics_score: f32,
+            fragmentation_penalty: f32,
+            overall_score: f32,
+            active_frame_ratio: f32,
+        }
+        #[derive(Serialize)]
+        struct SmartHybridReport {
+            bpm: f32,
+            project_bpm: f32,
+            key: Option<String>,
+            first_downbeat_sec: f64,
+            threshold: f32,
+            rendered_duration_secs: f64,
+            stems: Vec<SmartHybridStemReport>,
+        }
+
+        let sf = load_sf2(&sf2_path);
+        let project_bpm = bpm.round();
+        let mut hybrid_tracks: Vec<MixdownTrack> = Vec::new();
+        let mut reports: Vec<SmartHybridStemReport> = Vec::new();
+        println!(
+            "[smart-hybrid] Evaluating 6 stems against threshold={threshold:.1}% (detected_bpm={bpm:.4}, project_bpm={project_bpm:.1})"
+        );
+        println!(
+            "[smart-hybrid] {:<8} | {:>6} | {:>6} | {:>6} | {:>6} | {:>7} | {:<10} | notes",
+            "stem", "chroma", "onset", "dyn", "frag", "overall", "mode"
+        );
+
+        for (idx, kind) in ["drums", "bass", "vocals", "guitar", "piano", "other"]
+            .iter()
+            .enumerate()
+        {
+            let wav_path = stems_dir.join(format!("{kind}.wav"));
+            if !wav_path.is_file() {
+                continue;
+            }
+            let (samples, sr) = load_wav_mono(&wav_path).expect("load stem wav");
+            let total_secs = samples.len() as f64 / sr.max(1) as f64;
+            let trim_start_secs = if db_sec > 0.005 && db_sec < total_secs - 0.25 {
+                db_sec
+            } else {
+                0.0
+            };
+            let duration_secs = (total_secs - trim_start_secs).max(0.1);
+            let bus = idx as u8;
+
+            let stem_candidates: Vec<ParsedMidiTrack> = enhanced
+                .iter()
+                .filter(|t| t.source_stem.as_deref() == Some(*kind))
+                .cloned()
+                .collect();
+
+            let primary = select_primary_stem_midi_track(kind, stem_candidates);
+            let (score, use_midi) = if let Some(ref tr) = primary {
+                let preview = render_stem_midi_preview_mono(
+                    tr,
+                    bpm,
+                    duration_secs,
+                    PREVIEW_SAMPLE_RATE,
+                    Some(Arc::clone(&sf)),
+                    Some(Arc::clone(&sfz_registry)),
+                );
+                let s = score_stem_midi_against_wav(
+                    kind,
+                    &samples,
+                    sr,
+                    trim_start_secs,
+                    &preview,
+                    PREVIEW_SAMPLE_RATE,
+                    tr,
+                    bpm,
+                );
+                (s, s.should_use_midi(kind, threshold))
+            } else {
+                (
+                    project_harp_lib::audio::stem_scorer::StemConfidenceScore::zero(),
+                    false,
+                )
+            };
+
+            let mode_str = if use_midi { "MIDI" } else { "Audio Stem" };
+            let note_count = primary.as_ref().map(|t| t.notes.len()).unwrap_or(0);
+            println!(
+                "[smart-hybrid] {:<8} | {:>6.2} | {:>6.2} | {:>6.2} | {:>6.2} | {:>7.2} | {:<10} | {}",
+                kind,
+                score.chroma_score,
+                score.onset_score,
+                score.dynamics_score,
+                score.fragmentation_penalty,
+                score.overall_score,
+                mode_str,
+                note_count
+            );
+
+            if use_midi {
+                let tr = primary.as_ref().expect("primary exists when use_midi");
+                let notes = tr
+                    .notes
+                    .iter()
+                    .map(|n| ScheduledNote {
+                        channel: bus,
+                        bank: tr.bank,
+                        program: tr.program,
+                        is_drum: tr.is_drum,
+                        note: n.pitch,
+                        velocity: n.velocity,
+                        start_beat: n.start_beat,
+                        duration_beats: n.duration_beats,
+                    })
+                    .collect();
+                let control_events = tr
+                    .control_events
+                    .iter()
+                    .map(|c| ScheduledControlEvent {
+                        channel: bus,
+                        beat: c.beat,
+                        kind: c.kind,
+                    })
+                    .collect();
+                hybrid_tracks.push(MixdownTrack {
+                    bus,
+                    volume: tr.default_volume as f32,
+                    pan: tr.default_pan as f32,
+                    muted: false,
+                    solo: false,
+                    fx: tr
+                        .suggested_fx_params
+                        .clone()
+                        .unwrap_or_else(|| fx_from_preset_id(tr.suggested_fx_preset.as_deref())),
+                    sfz_instrument_id: tr.sfz_instrument_id.clone(),
+                    sidechain_duck: tr.default_sidechain_duck as f32 / 100.0,
+                    hall_send: tr.default_hall_send as f32 / 100.0,
+                    notes,
+                    control_events,
+                    audio_clips: Vec::new(),
+                });
+            } else {
+                hybrid_tracks.push(MixdownTrack {
+                    bus,
+                    volume: 85.0,
+                    pan: 0.0,
+                    muted: false,
+                    solo: false,
+                    fx: FxParams::default(),
+                    sfz_instrument_id: None,
+                    sidechain_duck: 0.0,
+                    hall_send: 0.0,
+                    notes: Vec::new(),
+                    control_events: Vec::new(),
+                    audio_clips: vec![ScheduledAudioClipInput {
+                        clip_id: format!("clip-{kind}"),
+                        file_path: wav_path.to_string_lossy().to_string(),
+                        start_beat: 0.0,
+                        trim_start_secs,
+                        duration_secs,
+                        gain: 1.0,
+                        track_bus: bus,
+                        original_bpm: Some(bpm),
+                        sync_to_bpm: true,
+                        pitch_semitones: 0.0,
+                    }],
+                });
+            }
+
+            reports.push(SmartHybridStemReport {
+                stem: (*kind).to_string(),
+                mode: mode_str.to_string(),
+                midi_name: primary.as_ref().map(|t| t.name.clone()),
+                note_count,
+                chroma_score: score.chroma_score,
+                onset_score: score.onset_score,
+                dynamics_score: score.dynamics_score,
+                fragmentation_penalty: score.fragmentation_penalty,
+                overall_score: score.overall_score,
+                active_frame_ratio: score.active_frame_ratio,
+            });
+        }
+
+        let out_wav = out_dir.join("generated_hybrid.wav");
+        let req = MixdownRequest {
+            bpm: project_bpm,
+            master_volume: 88.0,
+            bitrate_kbps: Some(320),
+            tracks: hybrid_tracks,
+        };
+        let rendered_duration_secs = render_mixdown_to_wav_with_sfz(
+            &req,
+            Some(sf),
+            Some(sfz_registry),
+            None,
+            &out_wav,
+            48_000,
+            |pct| {
+                if pct % 25 == 0 {
+                    println!("[smart-hybrid] rendering {pct}%");
+                }
+            },
+        )
+        .expect("render smart hybrid mixdown");
+
+        print_audio_gates(&out_wav, &mix_wav, 0, 0, 0);
+        let report = SmartHybridReport {
+            bpm,
+            project_bpm,
+            key: analysis.key,
+            first_downbeat_sec: db_sec,
+            threshold,
+            rendered_duration_secs,
+            stems: reports,
+        };
+        let json = serde_json::to_string_pretty(&report).expect("serialize smart hybrid report");
+        std::fs::write(out_dir.join("smart_hybrid_summary.json"), json)
+            .expect("write smart hybrid summary");
+        println!("[smart-hybrid] Done! Wrote {}", out_wav.display());
+        return;
     }
 
     let beats_per_sec = bpm as f64 / 60.0;

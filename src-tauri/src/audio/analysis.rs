@@ -5,9 +5,10 @@
 //!
 //! Pure Rust — compiles identically on desktop and mobile.
 
+use crate::audio::clips::load_wav_mono;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use stratum_dsp::{analyze_file, AnalysisConfig, Key};
+use stratum_dsp::{analyze_audio, AnalysisConfig, Key};
 
 const NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -32,15 +33,19 @@ pub fn format_key_friendly(key: Key) -> String {
     }
 }
 
-/// Decodes an audio file (`.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, etc.) via `stratum-dsp`
-/// and detects its BPM, BPM confidence, musical key, and downbeat timestamps.
+/// Decodes an audio file (`.wav`, `.flac`, `.ogg`) via `clips::load_wav_mono`
+/// and runs `stratum-dsp` to detect BPM, confidence, musical key, and downbeat timestamps.
 pub fn analyze_audio_file(path: &Path) -> Result<SongAnalysisResult, String> {
     if !path.is_file() {
         return Err(format!("Audio file not found: {}", path.display()));
     }
 
+    let (samples, sample_rate) = load_wav_mono(path)?;
+    if samples.is_empty() {
+        return Err(format!("Audio file is empty: {}", path.display()));
+    }
     let config = AnalysisConfig::default();
-    let result = analyze_file(path, &config)
+    let result = analyze_audio(&samples, sample_rate, &config)
         .map_err(|e| format!("Audio analysis failed for {}: {e}", path.display()))?;
 
     let downbeats: Vec<f64> = result

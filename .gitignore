@@ -12,14 +12,21 @@ dist
 dist-ssr
 src-tauri/target
 src-tauri/gen
-src-tauri/binaries/*.exe
+src-tauri/binaries/ffmpeg-*
 __pycache__/
 *.pyc
 
-# Runtime audio & stretch cache
+# Runtime audio, renders & stretch cache
 /audio/
 .cache/
 .superpowers/
+--sfz-dir/
+*.wav
+*.mp3
+*.flac
+*.sf2
+*.sfz
+generated*.mp3
 
 # Editor & OS
 .DS_Store

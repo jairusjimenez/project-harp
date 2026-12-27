@@ -271,7 +271,9 @@ fn pick_band_onsets(
         if let Some(prev) = last_hit {
             if i < prev + refractory_frames {
                 // If this new hit is significantly louder and past half the refractory, replace
-                if i >= prev + refractory_frames / 2 && peak_rms > hits.last().unwrap().1 * 1.4 {
+                if i >= prev + refractory_frames / 2
+                    && hits.last().is_some_and(|&(_, prev_rms)| peak_rms > prev_rms * 1.4)
+                {
                     hits.pop();
                     hits.push((i, peak_rms));
                     last_hit = Some(i);
@@ -335,7 +337,9 @@ fn pick_hat_onsets_adaptive(
         }
         if let Some(prev) = last_hit {
             if i < prev + refractory_frames {
-                if i >= prev + refractory_frames / 2 && peak_rms > hits.last().unwrap().1 * 1.4 {
+                if i >= prev + refractory_frames / 2
+                    && hits.last().is_some_and(|&(_, prev_rms)| peak_rms > prev_rms * 1.4)
+                {
                     hits.pop();
                     hits.push((i, peak_rms));
                     last_hit = Some(i);

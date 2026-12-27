@@ -109,6 +109,7 @@ impl ActiveSeqNote {
 
 pub struct TimelineSequencer {
     notes: Vec<ScheduledNote>,
+    max_duration_beats: f64,
     controls: Vec<ScheduledControlEvent>,
     active: [ActiveSeqNote; MAX_ACTIVE_SEQ_NOTES],
     next_seq_order: u64,
@@ -118,6 +119,7 @@ impl TimelineSequencer {
     pub fn new() -> Self {
         Self {
             notes: Vec::new(),
+            max_duration_beats: 0.0,
             controls: Vec::new(),
             active: [ActiveSeqNote::empty(); MAX_ACTIVE_SEQ_NOTES],
             next_seq_order: 1,
@@ -126,6 +128,16 @@ impl TimelineSequencer {
 
     pub fn replace_notes(&mut self, mut notes: Vec<ScheduledNote>) -> Vec<ScheduledNote> {
         ensure_sorted(&mut notes);
+        self.max_duration_beats = notes
+            .iter()
+            .map(|n| {
+                if n.duration_beats.is_finite() {
+                    n.duration_beats.max(0.0625)
+                } else {
+                    0.0625
+                }
+            })
+            .fold(0.0f64, f64::max);
         std::mem::replace(&mut self.notes, notes)
     }
 
@@ -188,14 +200,27 @@ impl TimelineSequencer {
         backend: &mut SynthBackend,
     ) -> Vec<ScheduledNote> {
         ensure_sorted(&mut notes);
+        let max_dur = notes
+            .iter()
+            .map(|n| {
+                if n.duration_beats.is_finite() {
+                    n.duration_beats.max(0.0625)
+                } else {
+                    0.0625
+                }
+            })
+            .fold(0.0f64, f64::max);
+        self.max_duration_beats = max_dur;
         let old = std::mem::replace(&mut self.notes, notes);
         let upper = self.notes.partition_point(|n| n.start_beat <= current_beat);
-        let active_prefix = &self.notes[..upper];
+        let earliest = (current_beat - max_dur).max(0.0);
+        let lower = self.notes[..upper].partition_point(|n| n.start_beat < earliest);
+        let active_window = &self.notes[lower..upper];
         for slot in &mut self.active {
             if !slot.active {
                 continue;
             }
-            let still_covered = active_prefix.iter().any(|n| {
+            let still_covered = active_window.iter().any(|n| {
                 !n.is_drum
                     && ((n.channel as usize % MAX_FX_BUSES) as u8) == slot.channel
                     && n.note == slot.note

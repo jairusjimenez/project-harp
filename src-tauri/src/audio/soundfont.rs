@@ -161,13 +161,9 @@ impl SoundFontBank {
     }
 }
 
-enum SynthInner {
-    SoundFont(Box<SoundFontBank>),
-    Fallback(Box<FallbackSynth>),
-}
-
 pub struct SynthBackend {
-    inner: SynthInner,
+    soundfont: Option<Box<SoundFontBank>>,
+    fallback: Box<FallbackSynth>,
     studio: Box<Studio808Synth>,
     bus_is_studio: [bool; MAX_FX_BUSES],
     sfz: Box<SfzEngine>,
@@ -178,7 +174,8 @@ pub struct SynthBackend {
 impl SynthBackend {
     pub fn fallback() -> Self {
         Self {
-            inner: SynthInner::Fallback(Box::default()),
+            soundfont: None,
+            fallback: Box::default(),
             studio: Box::new(Studio808Synth::new()),
             bus_is_studio: [false; MAX_FX_BUSES],
             sfz: Box::new(SfzEngine::new()),
@@ -189,13 +186,30 @@ impl SynthBackend {
 
     pub fn from_bank(bank: Box<SoundFontBank>) -> Self {
         Self {
-            inner: SynthInner::SoundFont(bank),
+            soundfont: Some(bank),
+            fallback: Box::default(),
             studio: Box::new(Studio808Synth::new()),
             bus_is_studio: [false; MAX_FX_BUSES],
             sfz: Box::new(SfzEngine::new()),
             bus_is_sfz: [false; MAX_FX_BUSES],
             bus_is_drum_flag: [false; MAX_FX_BUSES],
         }
+    }
+
+    /// Zero-allocation RT swap: installs a newly loaded SoundFont bank while preserving
+    /// pre-allocated SFZ, Studio 808, and Fallback synths. Returns the replaced bank to be
+    /// dropped off the real-time audio thread.
+    pub fn install_soundfont(&mut self, bank: Box<SoundFontBank>) -> Option<Box<SoundFontBank>> {
+        self.fallback.all_notes_off();
+        self.soundfont.replace(bank)
+    }
+
+    /// Zero-allocation RT reset back to the pre-allocated fallback synth while preserving
+    /// SFZ instruments. Returns any replaced SoundFont bank to drop off the RT thread.
+    pub fn reset_to_fallback(&mut self) -> Option<Box<SoundFontBank>> {
+        self.fallback.all_notes_off();
+        self.studio.all_notes_off();
+        self.soundfont.take()
     }
 
     pub fn set_bus_sfz(
@@ -206,12 +220,6 @@ impl SynthBackend {
         let idx = bus % MAX_FX_BUSES;
         self.bus_is_sfz[idx] = inst.is_some();
         self.sfz.set_bus_instrument(idx, inst)
-    }
-
-    pub fn swap_sfz_state_from(&mut self, other: &mut SynthBackend) {
-        std::mem::swap(&mut self.sfz, &mut other.sfz);
-        self.bus_is_sfz = other.bus_is_sfz;
-        self.bus_is_drum_flag = other.bus_is_drum_flag;
     }
 
     #[inline]
@@ -258,42 +266,40 @@ impl SynthBackend {
         } else {
             bank
         };
-        match &mut self.inner {
-            SynthInner::SoundFont(sf_bank) => {
-                if is_drum {
-                    // Each bus owns an isolated Synthesizer; MIDI channel 9 inside it is GM/GS percussion (Bank 128).
-                    let switched = !sf_bank.bus_is_drum[bus]
-                        || sf_bank.channel_banks[bus] != 128
-                        || sf_bank.channel_programs[bus] != program;
-                    if switched {
-                        sf_bank.synths[bus].process_midi_message(9, 0xC0, (program & 0x7F) as i32, 0);
-                        sf_bank.channel_programs[bus] = program;
-                        sf_bank.channel_banks[bus] = 128;
-                        sf_bank.bus_is_drum[bus] = true;
-                        sf_bank.apply_bus_spatial_sends(bus);
-                    }
-                    sf_bank.synths[bus].note_on(9, note as i32, velocity as i32);
-                } else {
-                    let target_bank = effective_bank.min(127);
-                    let switched = sf_bank.bus_is_drum[bus]
-                        || sf_bank.channel_banks[bus] != target_bank
-                        || sf_bank.channel_programs[bus] != program;
-                    if switched {
-                        // CC 0 = Bank Select MSB, followed by Program Change (0xC0) on MIDI channel 0.
-                        sf_bank.synths[bus].process_midi_message(0, 0xB0, 0, target_bank as i32);
-                        sf_bank.synths[bus].process_midi_message(0, 0xC0, (program & 0x7F) as i32, 0);
-                        sf_bank.channel_banks[bus] = target_bank;
-                        sf_bank.channel_programs[bus] = program;
-                        sf_bank.bus_is_drum[bus] = false;
-                        sf_bank.apply_bus_spatial_sends(bus);
-                    }
-                    sf_bank.synths[bus].note_on(0, note as i32, velocity as i32);
+        if let Some(sf_bank) = self.soundfont.as_mut() {
+            if is_drum {
+                // Each bus owns an isolated Synthesizer; MIDI channel 9 inside it is GM/GS percussion (Bank 128).
+                let switched = !sf_bank.bus_is_drum[bus]
+                    || sf_bank.channel_banks[bus] != 128
+                    || sf_bank.channel_programs[bus] != program;
+                if switched {
+                    sf_bank.synths[bus].process_midi_message(9, 0xC0, (program & 0x7F) as i32, 0);
+                    sf_bank.channel_programs[bus] = program;
+                    sf_bank.channel_banks[bus] = 128;
+                    sf_bank.bus_is_drum[bus] = true;
+                    sf_bank.apply_bus_spatial_sends(bus);
                 }
-                sf_bank.channel_used[bus] = true;
+                sf_bank.synths[bus].note_on(9, note as i32, velocity as i32);
+            } else {
+                let target_bank = effective_bank.min(127);
+                let switched = sf_bank.bus_is_drum[bus]
+                    || sf_bank.channel_banks[bus] != target_bank
+                    || sf_bank.channel_programs[bus] != program;
+                if switched {
+                    // CC 0 = Bank Select MSB, followed by Program Change (0xC0) on MIDI channel 0.
+                    sf_bank.synths[bus].process_midi_message(0, 0xB0, 0, target_bank as i32);
+                    sf_bank.synths[bus].process_midi_message(0, 0xC0, (program & 0x7F) as i32, 0);
+                    sf_bank.channel_banks[bus] = target_bank;
+                    sf_bank.channel_programs[bus] = program;
+                    sf_bank.bus_is_drum[bus] = false;
+                    sf_bank.apply_bus_spatial_sends(bus);
+                }
+                sf_bank.synths[bus].note_on(0, note as i32, velocity as i32);
             }
-            SynthInner::Fallback(fb) => {
-                fb.note_on(bus as u8, note, velocity, program, is_drum, sample_rate);
-            }
+            sf_bank.channel_used[bus] = true;
+        } else {
+            self.fallback
+                .note_on(bus as u8, note, velocity, program, is_drum, sample_rate);
         }
     }
 
@@ -302,7 +308,7 @@ impl SynthBackend {
     #[inline]
     pub fn set_bus_fx_has_reverb(&mut self, bus: usize, has_reverb: bool) {
         let idx = bus % MAX_FX_BUSES;
-        if let SynthInner::SoundFont(sf_bank) = &mut self.inner {
+        if let Some(sf_bank) = self.soundfont.as_mut() {
             sf_bank.bus_fx_has_reverb[idx] = has_reverb;
             sf_bank.apply_bus_spatial_sends(idx);
         }
@@ -312,30 +318,24 @@ impl SynthBackend {
         let bus = (channel as usize) % MAX_FX_BUSES;
         self.sfz.note_off(bus, note);
         self.studio.note_off(bus as u8, note);
-        match &mut self.inner {
-            SynthInner::SoundFont(bank) => {
-                // Release on both melodic (0) and percussion (9) MIDI channels of this bus's isolated synth.
-                bank.synths[bus].note_off(0, note as i32);
-                bank.synths[bus].note_off(9, note as i32);
-            }
-            SynthInner::Fallback(fb) => {
-                fb.note_off(bus as u8, note);
-            }
+        if let Some(bank) = self.soundfont.as_mut() {
+            // Release on both melodic (0) and percussion (9) MIDI channels of this bus's isolated synth.
+            bank.synths[bus].note_off(0, note as i32);
+            bank.synths[bus].note_off(9, note as i32);
+        } else {
+            self.fallback.note_off(bus as u8, note);
         }
     }
 
     pub fn all_notes_off(&mut self) {
         self.sfz.all_notes_off();
         self.studio.all_notes_off();
-        match &mut self.inner {
-            SynthInner::SoundFont(bank) => {
-                for synth in &mut bank.synths {
-                    synth.note_off_all(false);
-                }
+        if let Some(bank) = self.soundfont.as_mut() {
+            for synth in &mut bank.synths {
+                synth.note_off_all(false);
             }
-            SynthInner::Fallback(fb) => {
-                fb.all_notes_off();
-            }
+        } else {
+            self.fallback.all_notes_off();
         }
     }
 
@@ -345,19 +345,16 @@ impl SynthBackend {
         let val = value.min(127);
         self.sfz.control_change(bus, cc, val);
         self.studio.control_change(bus as u8, cc, val);
-        match &mut self.inner {
-            SynthInner::SoundFont(bank) => {
-                if cc == 11 {
-                    bank.channel_expression[bus] = val;
-                } else if cc == 64 {
-                    bank.channel_sustain[bus] = val >= 64;
-                }
-                let midi_ch = if bank.bus_is_drum[bus] { 9 } else { 0 };
-                bank.synths[bus].process_midi_message(midi_ch, 0xB0, cc as i32, val as i32);
+        if let Some(bank) = self.soundfont.as_mut() {
+            if cc == 11 {
+                bank.channel_expression[bus] = val;
+            } else if cc == 64 {
+                bank.channel_sustain[bus] = val >= 64;
             }
-            SynthInner::Fallback(fb) => {
-                fb.control_change(bus as u8, cc, val);
-            }
+            let midi_ch = if bank.bus_is_drum[bus] { 9 } else { 0 };
+            bank.synths[bus].process_midi_message(midi_ch, 0xB0, cc as i32, val as i32);
+        } else {
+            self.fallback.control_change(bus as u8, cc, val);
         }
     }
 
@@ -369,7 +366,7 @@ impl SynthBackend {
         let val_i = val as i32;
         let lsb = val_i & 0x7F;
         let msb = (val_i >> 7) & 0x7F;
-        if let SynthInner::SoundFont(bank) = &mut self.inner {
+        if let Some(bank) = self.soundfont.as_mut() {
             let midi_ch = if bank.bus_is_drum[bus] { 9 } else { 0 };
             bank.synths[bus].process_midi_message(midi_ch, 0xE0, lsb, msb);
         }
@@ -377,40 +374,39 @@ impl SynthBackend {
 
     pub fn reset_controllers_all(&mut self) {
         self.studio.reset_controllers_all();
-        match &mut self.inner {
-            SynthInner::SoundFont(bank) => {
-                bank.channel_expression = [127; MAX_FX_BUSES];
-                bank.channel_sustain = [false; MAX_FX_BUSES];
-                for synth in &mut bank.synths {
-                    for midi_ch in [0, 9] {
-                        synth.process_midi_message(midi_ch, 0xB0, 64, 0);
-                        synth.process_midi_message(midi_ch, 0xB0, 11, 127);
-                        synth.process_midi_message(midi_ch, 0xB0, 1, 0);
-                        synth.process_midi_message(midi_ch, 0xE0, 0, 64); // center = 8192
-                    }
+        if let Some(bank) = self.soundfont.as_mut() {
+            bank.channel_expression = [127; MAX_FX_BUSES];
+            bank.channel_sustain = [false; MAX_FX_BUSES];
+            for synth in &mut bank.synths {
+                for midi_ch in [0, 9] {
+                    synth.process_midi_message(midi_ch, 0xB0, 64, 0);
+                    synth.process_midi_message(midi_ch, 0xB0, 11, 127);
+                    synth.process_midi_message(midi_ch, 0xB0, 1, 0);
+                    synth.process_midi_message(midi_ch, 0xE0, 0, 64); // center = 8192
                 }
             }
-            SynthInner::Fallback(fb) => {
-                fb.reset_controllers_all();
-            }
+        } else {
+            self.fallback.reset_controllers_all();
         }
     }
 
     #[cfg(test)]
     pub fn debug_channel_expression(&self, channel: u8) -> u8 {
         let bus = (channel as usize) % MAX_FX_BUSES;
-        match &self.inner {
-            SynthInner::SoundFont(bank) => bank.channel_expression[bus],
-            SynthInner::Fallback(fb) => fb.debug_channel_expression(bus as u8),
+        if let Some(bank) = self.soundfont.as_ref() {
+            bank.channel_expression[bus]
+        } else {
+            self.fallback.debug_channel_expression(bus as u8)
         }
     }
 
     #[cfg(test)]
     pub fn debug_channel_sustain(&self, channel: u8) -> bool {
         let bus = (channel as usize) % MAX_FX_BUSES;
-        match &self.inner {
-            SynthInner::SoundFont(bank) => bank.channel_sustain[bus],
-            SynthInner::Fallback(fb) => fb.debug_channel_sustain(bus as u8),
+        if let Some(bank) = self.soundfont.as_ref() {
+            bank.channel_sustain[bus]
+        } else {
+            self.fallback.debug_channel_sustain(bus as u8)
         }
     }
 
@@ -440,23 +436,20 @@ impl SynthBackend {
         );
         let inner_active = if self.bus_is_studio[bus_idx] || self.bus_is_sfz[bus_idx] {
             false
-        } else {
-            match &mut self.inner {
-                SynthInner::SoundFont(bank) => {
-                    if bus_idx >= bank.synths.len() || !bank.channel_used[bus_idx] {
-                        false
-                    } else {
-                        bank.synths[bus_idx].render(&mut left[..frames], &mut right[..frames]);
-                        true
-                    }
-                }
-                SynthInner::Fallback(fb) => fb.render_channel_block(
-                    bus_idx as u8,
-                    &mut left[..frames],
-                    &mut right[..frames],
-                    sample_rate,
-                ),
+        } else if let Some(bank) = self.soundfont.as_mut() {
+            if bus_idx >= bank.synths.len() || !bank.channel_used[bus_idx] {
+                false
+            } else {
+                bank.synths[bus_idx].render(&mut left[..frames], &mut right[..frames]);
+                true
             }
+        } else {
+            self.fallback.render_channel_block(
+                bus_idx as u8,
+                &mut left[..frames],
+                &mut right[..frames],
+                sample_rate,
+            )
         };
         sfz_active || studio_active || inner_active
     }

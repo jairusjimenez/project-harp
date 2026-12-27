@@ -157,7 +157,7 @@ pub fn stretch_clip_samples(
     };
 
     // Ensure finite inputs so timestretch never rejects NaN/Inf samples.
-    let rendered = if source_samples.iter().all(|s| s.is_finite()) {
+    let mut rendered = if source_samples.iter().all(|s| s.is_finite()) {
         timestretch::render(source_samples.as_slice(), config)
     } else {
         let clean: Vec<f32> = source_samples
@@ -167,6 +167,12 @@ pub fn stretch_clip_samples(
         timestretch::render(&clean, config)
     }
     .map_err(|e| format!("Time-stretch render failed: {e}"))?;
+
+    for s in &mut rendered.samples {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
 
     Ok((Arc::new(rendered.samples), clamped_tempo))
 }

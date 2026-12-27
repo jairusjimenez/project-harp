@@ -1068,7 +1068,12 @@ pub fn uninstall_sfz_pack(storage: &Path, pack_id: &str) -> Result<(), String> {
         if !rec.external_reference {
             let p = PathBuf::from(&rec.root_dir);
             if p.is_dir() {
-                let _ = std::fs::remove_dir_all(&p);
+                if let (Ok(canon_p), Ok(canon_storage)) = (p.canonicalize(), storage.canonicalize())
+                {
+                    if canon_p.starts_with(&canon_storage) && canon_p != canon_storage {
+                        let _ = std::fs::remove_dir_all(&canon_p);
+                    }
+                }
             }
         }
         return Ok(());
@@ -1086,6 +1091,9 @@ pub fn uninstall_sfz_pack(storage: &Path, pack_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_ZIP_ENTRIES: usize = 10_000;
+const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB Zip-Bomb ceiling
+
 fn extract_zip_file_to_dir(zip_path: &Path, dest: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dest)
         .map_err(|e| format!("Failed creating '{}': {e}", dest.display()))?;
@@ -1093,6 +1101,13 @@ fn extract_zip_file_to_dir(zip_path: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed opening ZIP '{}': {e}", zip_path.display()))?;
     let mut archive =
         ZipArchive::new(file).map_err(|e| format!("Invalid ZIP '{}': {e}", zip_path.display()))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "ZIP archive has too many entries ({} > {MAX_ZIP_ENTRIES})",
+            archive.len()
+        ));
+    }
+    let mut total_written = 0u64;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel) = entry.enclosed_name() else {
@@ -1111,6 +1126,10 @@ fn extract_zip_file_to_dir(zip_path: &Path, dest: &Path) -> Result<(), String> {
                 let n = entry.read(&mut buf).map_err(|e| e.to_string())?;
                 if n == 0 {
                     break;
+                }
+                total_written = total_written.saturating_add(n as u64);
+                if total_written > MAX_ZIP_UNCOMPRESSED_BYTES {
+                    return Err("ZIP archive exceeded maximum allowed uncompressed size".to_string());
                 }
                 std::io::Write::write_all(&mut out_file, &buf[..n]).map_err(|e| e.to_string())?;
             }

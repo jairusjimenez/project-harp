@@ -572,12 +572,16 @@ fn apply_region_opcode(draft: &mut RegionDraft, key: &str, val: &str, ignored_op
         }
         "amp_veltrack" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.amp_veltrack = v.clamp(-100.0, 100.0);
+                if v.is_finite() {
+                    draft.amp_veltrack = v.clamp(-100.0, 100.0);
+                }
             }
         }
         "tune" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.tune_cents = v;
+                if v.is_finite() {
+                    draft.tune_cents = v.clamp(-2400.0, 2400.0);
+                }
             }
         }
         "transpose" => {
@@ -587,17 +591,23 @@ fn apply_region_opcode(draft: &mut RegionDraft, key: &str, val: &str, ignored_op
         }
         "volume" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.volume_db = v;
+                if v.is_finite() {
+                    draft.volume_db = v.clamp(-144.0, 24.0);
+                }
             }
         }
         "amplitude" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.amplitude_pct = v.max(0.0);
+                if v.is_finite() {
+                    draft.amplitude_pct = v.clamp(0.0, 400.0);
+                }
             }
         }
         "pan" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.pan = (v / 100.0).clamp(-1.0, 1.0);
+                if v.is_finite() {
+                    draft.pan = (v / 100.0).clamp(-1.0, 1.0);
+                }
             }
         }
         "offset" => {
@@ -629,27 +639,37 @@ fn apply_region_opcode(draft: &mut RegionDraft, key: &str, val: &str, ignored_op
         }
         "ampeg_attack" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.ampeg_attack = v.max(0.0005);
+                if v.is_finite() {
+                    draft.ampeg_attack = v.clamp(0.0005, 30.0);
+                }
             }
         }
         "ampeg_hold" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.ampeg_hold = v.max(0.0);
+                if v.is_finite() {
+                    draft.ampeg_hold = v.clamp(0.0, 30.0);
+                }
             }
         }
         "ampeg_decay" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.ampeg_decay = v.max(0.0);
+                if v.is_finite() {
+                    draft.ampeg_decay = v.clamp(0.0, 60.0);
+                }
             }
         }
         "ampeg_sustain" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.ampeg_sustain = v.clamp(0.0, 100.0);
+                if v.is_finite() {
+                    draft.ampeg_sustain = v.clamp(0.0, 100.0);
+                }
             }
         }
         "ampeg_release" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.ampeg_release = v.max(0.002);
+                if v.is_finite() {
+                    draft.ampeg_release = v.clamp(0.002, 60.0);
+                }
             }
         }
         "trigger" => match val.to_ascii_lowercase().as_str() {
@@ -687,12 +707,16 @@ fn apply_region_opcode(draft: &mut RegionDraft, key: &str, val: &str, ignored_op
         }
         "lorand" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.lorand = v.clamp(0.0, 1.0);
+                if v.is_finite() {
+                    draft.lorand = v.clamp(0.0, 1.0);
+                }
             }
         }
         "hirand" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.hirand = v.clamp(0.0, 1.0);
+                if v.is_finite() {
+                    draft.hirand = v.clamp(0.0, 1.0);
+                }
             }
         }
         "sw_lokey" => {
@@ -709,12 +733,16 @@ fn apply_region_opcode(draft: &mut RegionDraft, key: &str, val: &str, ignored_op
         }
         "bend_up" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.bend_up_cents = v;
+                if v.is_finite() {
+                    draft.bend_up_cents = v.clamp(-2400.0, 2400.0);
+                }
             }
         }
         "bend_down" => {
             if let Ok(v) = val.parse::<f32>() {
-                draft.bend_down_cents = v;
+                if v.is_finite() {
+                    draft.bend_down_cents = v.clamp(-2400.0, 2400.0);
+                }
             }
         }
         "note_polyphony" => {

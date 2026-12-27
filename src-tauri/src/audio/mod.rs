@@ -99,6 +99,7 @@ pub struct SharedTransport {
     pending_seek_bits: AtomicU64,
     sample_rate: AtomicU32,
     shutdown: AtomicBool,
+    stream_error_flag: AtomicBool,
 }
 
 impl SharedTransport {
@@ -115,6 +116,7 @@ impl SharedTransport {
             pending_seek_bits: AtomicU64::new(0.0f64.to_bits()),
             sample_rate: AtomicU32::new(sample_rate),
             shutdown: AtomicBool::new(false),
+            stream_error_flag: AtomicBool::new(false),
         }
     }
 
@@ -217,7 +219,7 @@ pub fn beats_per_frame(bpm: f32, sample_rate: f64) -> f64 {
 /// non-RT `harp-audio-host` thread so `free()`/`VirtualFree` never runs inside `cpal`.
 #[allow(dead_code)]
 enum AudioGarbage {
-    Synth(SynthBackend),
+    SoundFont(Box<SoundFontBank>),
     Sfz(Arc<SfzInstrument>),
     Notes(Vec<ScheduledNote>),
     Controls(Vec<ScheduledControlEvent>),
@@ -303,7 +305,7 @@ impl AudioEngine {
             garbage_tx,
         };
 
-        std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("harp-audio-host".to_string())
             .spawn(move || {
                 match start_cpal_stream(
@@ -317,6 +319,12 @@ impl AudioEngine {
                             while let Ok(item) = garbage_rx.pop() {
                                 drop(item);
                             }
+                            if shared_for_thread
+                                .stream_error_flag
+                                .swap(false, Ordering::AcqRel)
+                            {
+                                eprintln!("[project-harp] audio output stream reported a device error");
+                            }
                             std::thread::sleep(Duration::from_millis(10));
                         }
                         drop(stream);
@@ -329,12 +337,14 @@ impl AudioEngine {
                         run_fallback_clock(shared_for_thread);
                     }
                 }
-            })
-            .expect("failed to spawn audio host thread");
+            });
 
-        let backend_name = init_rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap_or_else(|_| "fallback-clock".to_string());
+        let backend_name = match spawn_res {
+            Ok(_) => init_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| "fallback-clock".to_string()),
+            Err(err) => format!("unavailable ({err})"),
+        };
 
         let sfz_registry = Arc::new(SfzRegistry::new());
         let clip_tx = Arc::new(Mutex::new(clip_tx));
@@ -949,6 +959,19 @@ impl RenderState {
     }
 
     #[inline]
+    fn defer_drop(&mut self, item: AudioGarbage, garbage_tx: &mut Producer<AudioGarbage>) {
+        if let Err(rtrb::PushError::Full(rejected)) = garbage_tx.push(item) {
+            for slot in &mut self.overflow_garbage {
+                if slot.is_none() {
+                    *slot = Some(rejected);
+                    return;
+                }
+            }
+            // All 16 overflow slots + ring buffer are saturated; retain in slot 0 only as last resort.
+        }
+    }
+
+    #[inline]
     fn render_buffer<T: cpal::Sample + cpal::FromSample<f32>>(
         &mut self,
         out: &mut [T],
@@ -958,6 +981,9 @@ impl RenderState {
         mixer: &SharedMixer,
         consumers: &mut AudioConsumers,
     ) {
+        if channels == 0 {
+            return;
+        }
         // 0. Drain any previous overflow garbage into ring buffer off-thread.
         for slot in &mut self.overflow_garbage {
             if let Some(item) = slot.take() {
@@ -967,12 +993,11 @@ impl RenderState {
                 }
             }
         }
-        // 1. Hot-swap a newly loaded SoundFont synthesizer bank if available.
-        // Replaced heap allocations are pushed to `garbage_tx` to be dropped off the RT thread.
+        // 1. Hot-swap a newly loaded SoundFont synthesizer bank with ZERO heap allocations on RT thread.
         while let Ok(new_bank) = consumers.sf_rx.pop() {
-            let mut old = std::mem::replace(&mut self.backend, SynthBackend::from_bank(new_bank));
-            self.backend.swap_sfz_state_from(&mut old);
-            let _ = consumers.garbage_tx.push(AudioGarbage::Synth(old));
+            if let Some(old_bank) = self.backend.install_soundfont(new_bank) {
+                self.defer_drop(AudioGarbage::SoundFont(old_bank), &mut consumers.garbage_tx);
+            }
             for bus in 0..MAX_FX_BUSES {
                 self.backend
                     .set_bus_fx_has_reverb(bus, self.fx_chains[bus].config().has_reverb());
@@ -980,7 +1005,7 @@ impl RenderState {
         }
         while let Ok((bus, inst)) = consumers.sfz_rx.pop() {
             if let Some(old_inst) = self.backend.set_bus_sfz(bus, inst) {
-                let _ = consumers.garbage_tx.push(AudioGarbage::Sfz(old_inst));
+                self.defer_drop(AudioGarbage::Sfz(old_inst), &mut consumers.garbage_tx);
             }
         }
 
@@ -992,13 +1017,13 @@ impl RenderState {
                 &mut self.backend,
             );
             if old.capacity() > 0 {
-                let _ = consumers.garbage_tx.push(AudioGarbage::Notes(old));
+                self.defer_drop(AudioGarbage::Notes(old), &mut consumers.garbage_tx);
             }
         }
         while let Ok(new_controls) = consumers.ctrl_rx.pop() {
             let old = self.sequencer.replace_controls(new_controls);
             if old.capacity() > 0 {
-                let _ = consumers.garbage_tx.push(AudioGarbage::Controls(old));
+                self.defer_drop(AudioGarbage::Controls(old), &mut consumers.garbage_tx);
             }
             if self.was_playing {
                 self.sequencer
@@ -1008,7 +1033,7 @@ impl RenderState {
         while let Ok(new_clips) = consumers.clip_rx.pop() {
             let old = self.clip_player.replace_clips(new_clips);
             if old.capacity() > 0 {
-                let _ = consumers.garbage_tx.push(AudioGarbage::Clips(old));
+                self.defer_drop(AudioGarbage::Clips(old), &mut consumers.garbage_tx);
             }
         }
         while let Ok(fx_upd) = consumers.fx_rx.pop() {
@@ -1019,7 +1044,7 @@ impl RenderState {
         }
         while let Ok(prev_cmd) = consumers.preview_rx.pop() {
             if let Some(old_samples) = self.preview.apply(prev_cmd) {
-                let _ = consumers.garbage_tx.push(AudioGarbage::Samples(old_samples));
+                self.defer_drop(AudioGarbage::Samples(old_samples), &mut consumers.garbage_tx);
             }
         }
 
@@ -1051,17 +1076,11 @@ impl RenderState {
                 }
                 AudioCommand::ResetToFallback => {
                     self.sequencer.stop_all(&mut self.backend);
-                    let mut old = std::mem::replace(&mut self.backend, SynthBackend::fallback());
-                    self.backend.swap_sfz_state_from(&mut old);
-                    if let Err(rtrb::PushError::Full(rejected)) =
-                        consumers.garbage_tx.push(AudioGarbage::Synth(old))
-                    {
-                        for slot in &mut self.overflow_garbage {
-                            if slot.is_none() {
-                                *slot = Some(rejected);
-                                break;
-                            }
-                        }
+                    if let Some(old_bank) = self.backend.reset_to_fallback() {
+                        self.defer_drop(
+                            AudioGarbage::SoundFont(old_bank),
+                            &mut consumers.garbage_tx,
+                        );
                     }
                 }
             }
@@ -1288,15 +1307,19 @@ impl RenderState {
                 }
 
                 let metro_s = self.metronome.next_sample(sample_rate);
-                let mon_s = consumers.monitor_rx.pop().unwrap_or(0.0);
-                let prev_s = self.preview.next_sample(sample_rate);
+                let mon_raw = consumers.monitor_rx.pop().unwrap_or(0.0);
+                let mon_s = if mon_raw.is_finite() { mon_raw } else { 0.0 };
+                let prev_raw = self.preview.next_sample(sample_rate);
+                let prev_s = if prev_raw.is_finite() { prev_raw } else { 0.0 };
                 let raw_l = (self.left_chunk[i] + metro_s + mon_s + prev_s) * master_vol;
                 let raw_r = (self.right_chunk[i] + metro_s + mon_s + prev_s) * master_vol;
-                if raw_l.abs() > 0.97 || raw_r.abs() > 0.97 {
+                let safe_l = if raw_l.is_finite() { raw_l } else { 0.0 };
+                let safe_r = if raw_r.is_finite() { raw_r } else { 0.0 };
+                if safe_l.abs() > 0.97 || safe_r.abs() > 0.97 {
                     clipped = true;
                 }
-                let l = raw_l.clamp(-0.98, 0.98);
-                let r = raw_r.clamp(-0.98, 0.98);
+                let l = safe_l.clamp(-0.98, 0.98);
+                let r = safe_r.clamp(-0.98, 0.98);
                 peak_l = peak_l.max(l.abs());
                 peak_r = peak_r.max(r.abs());
 
@@ -1347,14 +1370,19 @@ fn start_cpal_stream(
 
     let sample_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
+    if channels == 0 {
+        return Err("output device reported 0 channels".to_string());
+    }
     let sample_format = supported.sample_format();
     let mut stream_config: cpal::StreamConfig = supported.into();
     stream_config.buffer_size = cpal::BufferSize::Default;
     shared.sample_rate.store(sample_rate, Ordering::Relaxed);
 
     let host_label = format!("cpal-{:?} ({}Hz)", host.id(), sample_rate);
-    let err_fn = |err| {
-        eprintln!("[project-harp audio stream error] {err}");
+    let err_shared = Arc::clone(&shared);
+    let err_fn = move |_err| {
+        // Lock-free atomic flag only — never lock stderr or allocate inside a cpal error callback.
+        err_shared.stream_error_flag.store(true, Ordering::Release);
     };
 
     let mut state = RenderState::new();

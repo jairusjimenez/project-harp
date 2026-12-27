@@ -4328,7 +4328,9 @@ async fn run_song_import_inner(
         });
     }
 
-    let runner = runner.expect("Demucs runner checked above");
+    let Some(runner) = runner else {
+        return Err("Demucs stem separator is not installed.".to_string());
+    };
 
     // Step 4: Run shared Demucs stem separation (auto CUDA GPU first, fallback to CPU)
     let model = request.stem_mode.demucs_model();

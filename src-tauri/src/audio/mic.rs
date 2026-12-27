@@ -127,6 +127,7 @@ struct SharedMicState {
     clip_hold_ticks: AtomicU32,
     sample_rate: AtomicU32,
     shutdown: AtomicBool,
+    stream_error_flag: AtomicBool,
 }
 
 impl SharedMicState {
@@ -140,6 +141,7 @@ impl SharedMicState {
             clip_hold_ticks: AtomicU32::new(0),
             sample_rate: AtomicU32::new(48_000),
             shutdown: AtomicBool::new(false),
+            stream_error_flag: AtomicBool::new(false),
         }
     }
 }
@@ -187,12 +189,17 @@ impl MicEngine {
         let shared_thread = Arc::clone(&shared);
         let status_thread = Arc::clone(&status);
 
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("harp-mic-host".to_string())
             .spawn(move || {
                 run_mic_host_thread(shared_thread, status_thread, host_rx, monitor_tx);
             })
-            .expect("failed to spawn mic host thread");
+        {
+            if let Ok(mut st) = status.lock() {
+                st.is_open = false;
+                st.error = Some(format!("Microphone thread unavailable: {err}"));
+            }
+        }
 
         Self {
             shared,
@@ -427,7 +434,6 @@ fn run_mic_host_thread(
         None,
         Arc::clone(&shared),
         Arc::clone(&monitor_slot),
-        Arc::clone(&status),
     );
     #[cfg(mobile)]
     let (mut current_stream, mut rec_swap_tx, mut rec_garbage_rx, init_status): OpenInputResult = (
@@ -451,6 +457,12 @@ fn run_mic_host_thread(
                 drop(old_prod);
             }
         }
+        if shared.stream_error_flag.swap(false, Ordering::AcqRel) {
+            if let Ok(mut st) = status.lock() {
+                st.is_open = false;
+                st.error = Some("Microphone disconnected or stream error".to_string());
+            }
+        }
         match host_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(MicHostCmd::SwitchDevice { device_name, reply }) => {
                 // Drop old stream first so monitor_tx returns cleanly to monitor_slot
@@ -464,7 +476,6 @@ fn run_mic_host_thread(
                     device_name.as_deref(),
                     Arc::clone(&shared),
                     Arc::clone(&monitor_slot),
-                    Arc::clone(&status),
                 );
                 current_stream = s_opt;
                 rec_swap_tx = sw_opt;
@@ -499,6 +510,7 @@ struct InputCallbackState {
     rec_tx: Option<Producer<f32>>,
     rec_swap_rx: Consumer<Option<Producer<f32>>>,
     rec_garbage_tx: Producer<Producer<f32>>,
+    overflow_garbage: [Option<Producer<f32>>; 8],
     monitor_tx: Option<Producer<f32>>,
     monitor_slot: Arc<Mutex<Option<Producer<f32>>>>,
 }
@@ -519,10 +531,25 @@ impl InputCallbackState {
     where
         f32: cpal::FromSample<T>,
     {
+        for slot in &mut self.overflow_garbage {
+            if let Some(item) = slot.take() {
+                if let Err(rtrb::PushError::Full(rejected)) = self.rec_garbage_tx.push(item) {
+                    *slot = Some(rejected);
+                    break;
+                }
+            }
+        }
         // Lock-free recorder attach/detach (reclaim old Producer off the RT thread)
         while let Ok(next_rec) = self.rec_swap_rx.pop() {
             if let Some(old_rec) = std::mem::replace(&mut self.rec_tx, next_rec) {
-                let _ = self.rec_garbage_tx.push(old_rec);
+                if let Err(rtrb::PushError::Full(rejected)) = self.rec_garbage_tx.push(old_rec) {
+                    for slot in &mut self.overflow_garbage {
+                        if slot.is_none() {
+                            *slot = Some(rejected);
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -543,9 +570,17 @@ impl InputCallbackState {
             let base = f * ch;
             let mut mono = 0.0f32;
             for c in 0..ch {
-                mono += cpal::Sample::to_sample::<f32>(data[base + c]);
+                let s = cpal::Sample::to_sample::<f32>(data[base + c]);
+                if s.is_finite() {
+                    mono += s;
+                }
             }
-            mono = (mono * inv_ch * gain).clamp(-1.0, 1.0);
+            let scaled = mono * inv_ch * gain;
+            mono = if scaled.is_finite() {
+                scaled.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
 
             let abs_s = mono.abs();
             if abs_s > block_peak {
@@ -566,7 +601,11 @@ impl InputCallbackState {
             }
         }
 
-        let rms = (sum_sq / frames as f32).sqrt();
+        let rms_raw = (sum_sq / frames as f32).sqrt();
+        let rms = if rms_raw.is_finite() { rms_raw } else { 0.0 };
+        if !self.smoothed_level.is_finite() {
+            self.smoothed_level = 0.0;
+        }
         // Fast attack, smooth release for an easy-to-read beginner meter
         if rms > self.smoothed_level {
             self.smoothed_level = self.smoothed_level * 0.35 + rms * 0.65;
@@ -604,7 +643,6 @@ fn open_input_stream(
     requested_name: Option<&str>,
     shared: Arc<SharedMicState>,
     monitor_slot: Arc<Mutex<Option<Producer<f32>>>>,
-    status: Arc<Mutex<MicStatus>>,
 ) -> OpenInputResult {
     let host = cpal::default_host();
 
@@ -668,21 +706,19 @@ fn open_input_stream(
         rec_tx: None,
         rec_swap_rx: swap_rx,
         rec_garbage_tx: garbage_tx,
+        overflow_garbage: std::array::from_fn(|_| None),
         monitor_tx,
         monitor_slot,
     };
 
-    let err_status = Arc::clone(&status);
+    shared.stream_error_flag.store(false, Ordering::Release);
     let err_shared = Arc::clone(&shared);
-    let err_fn = move |err| {
-        eprintln!("[project-harp mic stream error] {err}");
+    let err_fn = move |_err| {
+        // Lock-free atomic updates only — never lock a Mutex, allocate, or log inside cpal err_fn.
         err_shared.is_recording.store(false, Ordering::Release);
         err_shared.meter_level_bits.store(0, Ordering::Relaxed);
         err_shared.meter_peak_bits.store(0, Ordering::Relaxed);
-        if let Ok(mut st) = err_status.lock() {
-            st.is_open = false;
-            st.error = Some(format!("Microphone disconnected or stream error: {err}"));
-        }
+        err_shared.stream_error_flag.store(true, Ordering::Release);
     };
 
     let stream_res = match sample_format {
@@ -908,6 +944,7 @@ mod tests {
             rec_tx: None,
             rec_swap_rx: swap_rx,
             rec_garbage_tx: garbage_tx,
+            overflow_garbage: std::array::from_fn(|_| None),
             monitor_tx: Some(mon_tx),
             monitor_slot: slot,
         };
@@ -923,5 +960,40 @@ mod tests {
         cb.process_samples(&input);
         let popped = mon_rx.pop().expect("expected monitored sample when enabled");
         assert!((popped - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn nan_input_never_latches_meter_or_poisons_monitor() {
+        let shared = Arc::new(SharedMicState::new());
+        shared.monitor_enabled.store(true, Ordering::Relaxed);
+        shared.gain_milli.store(1000, Ordering::Relaxed);
+
+        let (mon_tx, mut mon_rx) = RingBuffer::<f32>::new(256);
+        let (_swap_tx, swap_rx) = RingBuffer::<Option<Producer<f32>>>::new(4);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<Producer<f32>>::new(4);
+        let slot = Arc::new(Mutex::new(None));
+
+        let mut cb = InputCallbackState {
+            shared: Arc::clone(&shared),
+            channels: 1,
+            smoothed_level: 0.0,
+            rec_tx: None,
+            rec_swap_rx: swap_rx,
+            rec_garbage_tx: garbage_tx,
+            overflow_garbage: std::array::from_fn(|_| None),
+            monitor_tx: Some(mon_tx),
+            monitor_slot: slot,
+        };
+
+        let bad_input = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        cb.process_samples(&bad_input);
+
+        let level = f32::from_bits(shared.meter_level_bits.load(Ordering::Relaxed));
+        let peak = f32::from_bits(shared.meter_peak_bits.load(Ordering::Relaxed));
+        assert!(level.is_finite() && level >= 0.0);
+        assert!(peak.is_finite() && peak >= 0.0);
+        while let Ok(sample) = mon_rx.pop() {
+            assert!(sample.is_finite(), "monitor sample must be finite");
+        }
     }
 }

@@ -697,6 +697,11 @@ impl SfzEngine {
             let rate = v.base_rate
                 * v.micro_detune_ratio
                 * 2.0f64.powf((bend_cents + vibrato_cents) as f64 / 1200.0);
+            if !rate.is_finite() || rate <= 0.0 || !v.pos.is_finite() {
+                v.active = false;
+                v.env_stage = EnvStage::Idle;
+                continue;
+            }
 
             // Block-rate musical low-pass filter from velocity + CC 11 + SFZ opcodes
             let explicit_sfz_fc = v.cutoff_hz.map(|base_sfz_fc| {

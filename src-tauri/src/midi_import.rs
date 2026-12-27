@@ -630,7 +630,9 @@ impl TempoMap {
                     segments[0].us_per_quarter = us;
                     continue;
                 }
-                let prev = segments.last().unwrap();
+                let Some(prev) = segments.last() else {
+                    continue;
+                };
                 let dt = tick.saturating_sub(prev.start_tick) as f64;
                 let sec_per_tick = (prev.us_per_quarter as f64 / 1_000_000.0) / tpq_val;
                 let next_sec = prev.start_sec + dt * sec_per_tick;
@@ -2834,8 +2836,9 @@ pub fn enhance_ai_midi_tracks_with_stems(
         .count();
     let mut family_counts: HashMap<String, usize> = HashMap::new();
     for tr in &mut out {
-        let slot_idx = *family_counts.entry(tr.preset.clone()).or_insert(0);
-        *family_counts.get_mut(&tr.preset).unwrap() += 1;
+        let slot_ref = family_counts.entry(tr.preset.clone()).or_insert(0);
+        let slot_idx = *slot_ref;
+        *slot_ref += 1;
         let (vol, pan) = if !tr.is_drum && tr.preset == "strings" && tr.bank == 0 && tr.program == 40 {
             (90, 8)
         } else if !tr.is_drum && tr.preset == "strings" && (tr.program == 45 || tr.program == STUDIO_SPICCATO_STRINGS_PROGRAM) {

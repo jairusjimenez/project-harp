@@ -93,6 +93,7 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StemMode {
+    Hybrid,
     Full,
     Four,
     Six,
@@ -105,7 +106,7 @@ impl StemMode {
         match self {
             StemMode::Full | StemMode::FullMidi => "none",
             StemMode::Four | StemMode::StemsAndMidi => "htdemucs",
-            StemMode::Six => "htdemucs_6s",
+            StemMode::Hybrid | StemMode::Six => "htdemucs_6s",
         }
     }
 
@@ -114,12 +115,17 @@ impl StemMode {
             StemMode::Full => &["full"],
             StemMode::FullMidi => &[],
             StemMode::Four | StemMode::StemsAndMidi => &["drums", "bass", "vocals", "other"],
-            StemMode::Six => &["drums", "bass", "vocals", "guitar", "piano", "other"],
+            StemMode::Hybrid | StemMode::Six => {
+                &["drums", "bass", "vocals", "guitar", "piano", "other"]
+            }
         }
     }
 
     pub fn needs_demucs(self) -> bool {
-        matches!(self, StemMode::Four | StemMode::Six | StemMode::StemsAndMidi)
+        matches!(
+            self,
+            StemMode::Hybrid | StemMode::Four | StemMode::Six | StemMode::StemsAndMidi
+        )
     }
 
     pub fn uses_ai_full_midi(self) -> bool {
@@ -2785,6 +2791,100 @@ fn stem_rms(samples: &[f32]) -> f32 {
     (sq / samples.len() as f64).sqrt() as f32
 }
 
+/// Shared Demucs stem-separation runner (CUDA GPU first, automatic CPU fallback)
+/// used by both Hybrid Mode and Full MIDI Mode so stem separation is never duplicated.
+#[cfg(desktop)]
+#[allow(clippy::too_many_arguments)]
+async fn separate_demucs_stems(
+    app: &AppHandle,
+    manager: &SongImportManager,
+    runner: &DemucsRunner,
+    model: &str,
+    input_wav: &Path,
+    demucs_out: &Path,
+    progress: ProgressRange,
+    status_message: impl Into<String>,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(demucs_out)
+        .map_err(|e| format!("Failed creating Demucs output folder: {e}"))?;
+
+    let has_cuda = tokio::task::spawn_blocking(detect_cuda_gpu)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+
+    emit_progress(
+        app,
+        "separating",
+        progress.base,
+        status_message,
+        Some(format!(
+            "Runner: {}{}",
+            runner.source_label(),
+            if has_cuda { " (CUDA GPU)" } else { "" }
+        )),
+    );
+
+    if let Err(first_err) = invoke_demucs_once(
+        app,
+        manager,
+        &DemucsRunOptions {
+            runner,
+            model,
+            input_wav,
+            out_dir: demucs_out,
+            force_cpu: false,
+            use_cuda_wheels: has_cuda,
+            progress,
+        },
+    )
+    .await
+    {
+        if manager.is_cancelled() {
+            return Err("Import cancelled.".to_string());
+        }
+        emit_progress(
+            app,
+            "separating",
+            progress.base + 2.0,
+            "GPU separation unavailable — retrying Demucs on CPU...",
+            Some(first_err),
+        );
+        invoke_demucs_once(
+            app,
+            manager,
+            &DemucsRunOptions {
+                runner,
+                model,
+                input_wav,
+                out_dir: demucs_out,
+                force_cpu: true,
+                use_cuda_wheels: false,
+                progress,
+            },
+        )
+        .await?;
+    }
+
+    if manager.is_cancelled() {
+        return Err("Import cancelled.".to_string());
+    }
+
+    let input_stem = input_wav
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("input_48k");
+    let stem_folder = demucs_out.join(model).join(input_stem);
+    if !stem_folder.is_dir() {
+        return Err(format!(
+            "Demucs finished but expected stem folder was missing: {}",
+            stem_folder.display()
+        ));
+    }
+    Ok(stem_folder)
+}
+
 /// Stem-Guided Pure-MIDI pipeline:
 /// 1. Demucs `htdemucs_6s` separates stems into temporary `work_dir` (deleted afterwards).
 /// 2. `drums.wav`: Rust multi-band hybrid detector + optional isolated `ADTOF-pytorch` fused via
@@ -2811,85 +2911,23 @@ async fn run_stem_guided_full_midi_pipeline(
             app,
             "transcribing",
             demucs_progress.base + demucs_progress.span,
-            "Reusing isolated 4-stem audio for Pro Remix MIDI...",
+            "Reusing isolated stem audio for MIDI transcription...",
             None,
         );
-        (pre_dir.to_path_buf(), vec!["Demucs 4s".to_string()])
+        (pre_dir.to_path_buf(), vec!["Demucs".to_string()])
     } else {
         let demucs_out = opts.work_dir.join("demucs_out");
-        std::fs::create_dir_all(&demucs_out)
-            .map_err(|e| format!("Failed creating Demucs work folder: {e}"))?;
-
-        let has_cuda = tokio::task::spawn_blocking(detect_cuda_gpu)
-            .await
-            .ok()
-            .flatten()
-            .is_some();
-
-        emit_progress(
-            app,
-            "separating",
-            demucs_progress.base,
-            "Isolating instruments with Demucs (6 stems) for clean MIDI...",
-            Some(format!(
-                "Runner: {}{}",
-                runner.source_label(),
-                if has_cuda { " (CUDA GPU)" } else { "" }
-            )),
-        );
-
-        if let Err(first_err) = invoke_demucs_once(
+        let folder = separate_demucs_stems(
             app,
             manager,
-            &DemucsRunOptions {
-                runner,
-                model: "htdemucs_6s",
-                input_wav: opts.mix_wav,
-                out_dir: &demucs_out,
-                force_cpu: false,
-                use_cuda_wheels: has_cuda,
-                progress: demucs_progress,
-            },
+            runner,
+            "htdemucs_6s",
+            opts.mix_wav,
+            &demucs_out,
+            demucs_progress,
+            "Isolating instruments with Demucs (6 stems) for clean MIDI...",
         )
-        .await
-        {
-            if manager.is_cancelled() {
-                return Err("Import cancelled.".to_string());
-            }
-            emit_progress(
-                app,
-                "separating",
-                demucs_progress.base + 2.0,
-                "GPU separation unavailable — retrying Demucs on CPU...",
-                Some(first_err),
-            );
-            invoke_demucs_once(
-                app,
-                manager,
-                &DemucsRunOptions {
-                    runner,
-                    model: "htdemucs_6s",
-                    input_wav: opts.mix_wav,
-                    out_dir: &demucs_out,
-                    force_cpu: true,
-                    use_cuda_wheels: false,
-                    progress: demucs_progress,
-                },
-            )
-            .await?;
-        }
-
-        if manager.is_cancelled() {
-            return Err("Import cancelled.".to_string());
-        }
-
-        let folder = demucs_out.join("htdemucs_6s").join("input_48k");
-        if !folder.is_dir() {
-            return Err(format!(
-                "Demucs finished without expected stem folder: {}",
-                folder.display()
-            ));
-        }
+        .await?;
         (folder, vec!["Demucs 6s".to_string()])
     };
 
@@ -4066,87 +4104,33 @@ async fn run_song_import_inner(
 
     let runner = runner.expect("Demucs runner checked above");
 
-    // Step 4: Run Demucs stem separation (auto CUDA GPU first, fallback to CPU if GPU errors)
+    // Step 4: Run shared Demucs stem separation (auto CUDA GPU first, fallback to CPU)
     let model = request.stem_mode.demucs_model();
     let demucs_out = work_dir.join("demucs_out");
-    std::fs::create_dir_all(&demucs_out)
-        .map_err(|e| format!("Failed to create Demucs output folder: {e}"))?;
-
-    let has_cuda = tokio::task::spawn_blocking(detect_cuda_gpu)
-        .await
-        .ok()
-        .flatten()
-        .is_some();
     let (demucs_base, demucs_span) = if request.stem_mode == StemMode::StemsAndMidi {
         (30.0, 26.0)
     } else {
         (30.0, 52.0)
     };
-
-    emit_progress(
-        app,
-        "separating",
-        demucs_base,
-        format!(
-            "Separating into {} stems ({model})...",
-            request.stem_mode.expected_stems().len()
-        ),
-        Some(format!(
-            "Runner: {}{}",
-            runner.source_label(),
-            if has_cuda { " (CUDA GPU)" } else { "" }
-        )),
-    );
-
     let demucs_progress = ProgressRange {
         base: demucs_base,
         span: demucs_span,
     };
 
-    if let Err(first_err) = invoke_demucs_once(
+    let stem_folder = separate_demucs_stems(
         app,
         manager,
-        &DemucsRunOptions {
-            runner: &runner,
-            model,
-            input_wav: &normalized_wav,
-            out_dir: &demucs_out,
-            force_cpu: false,
-            use_cuda_wheels: has_cuda,
-            progress: demucs_progress,
-        },
+        &runner,
+        model,
+        &normalized_wav,
+        &demucs_out,
+        demucs_progress,
+        format!(
+            "Separating into {} stems ({model})...",
+            request.stem_mode.expected_stems().len()
+        ),
     )
-    .await
-    {
-        if manager.is_cancelled() {
-            return Err("Import cancelled.".to_string());
-        }
-        emit_progress(
-            app,
-            "separating",
-            demucs_base + 2.0,
-            "GPU acceleration unavailable — switching to CPU mode...",
-            Some(first_err),
-        );
-        invoke_demucs_once(
-            app,
-            manager,
-            &DemucsRunOptions {
-                runner: &runner,
-                model,
-                input_wav: &normalized_wav,
-                out_dir: &demucs_out,
-                force_cpu: true,
-                use_cuda_wheels: false,
-                progress: demucs_progress,
-            },
-        )
-        .await?;
-    }
-
-    if manager.is_cancelled() {
-        return Err("Import cancelled.".to_string());
-    }
+    .await?;
 
     // Step 5: Locate stem WAVs, compute peaks, cache samples, and optionally transcribe MIDI
     let post_demucs_pct = demucs_base + demucs_span + 2.0;
@@ -4157,14 +4141,6 @@ async fn run_song_import_inner(
         "Building waveforms & aligning stems to Bar 1...",
         None,
     );
-
-    let stem_folder = demucs_out.join(model).join("input_48k");
-    if !stem_folder.is_dir() {
-        return Err(format!(
-            "Demucs finished but expected output folder was missing: {}",
-            stem_folder.display()
-        ));
-    }
 
     let expected = request.stem_mode.expected_stems();
     let mut imported_stems: Vec<ImportedStemClip> = Vec::with_capacity(expected.len());
@@ -4199,6 +4175,7 @@ async fn run_song_import_inner(
 
         let raw_midi_notes = if request.detect_bpm_and_midi
             && !request.stem_mode.uses_ai_full_midi()
+            && request.stem_mode != StemMode::Hybrid
         {
             let pct = 89.0 + ((idx as f32) / (expected.len().max(1) as f32)) * 9.0;
             match stem_kind {
@@ -4418,6 +4395,22 @@ mod tests {
             StemMode::StemsAndMidi.expected_stems(),
             &["drums", "bass", "vocals", "other"]
         );
+    }
+
+    #[test]
+    fn stem_mode_hybrid_uses_six_stem_demucs_without_full_midi() {
+        assert_eq!(StemMode::Hybrid.demucs_model(), "htdemucs_6s");
+        assert!(StemMode::Hybrid.needs_demucs());
+        assert!(!StemMode::Hybrid.uses_ai_full_midi());
+        assert_eq!(
+            StemMode::Hybrid.expected_stems(),
+            &["drums", "bass", "vocals", "guitar", "piano", "other"]
+        );
+
+        let serialized = serde_json::to_string(&StemMode::Hybrid).expect("serialize hybrid");
+        assert_eq!(serialized, "\"hybrid\"");
+        let parsed: StemMode = serde_json::from_str("\"hybrid\"").expect("deserialize hybrid");
+        assert_eq!(parsed, StemMode::Hybrid);
     }
 
     #[test]

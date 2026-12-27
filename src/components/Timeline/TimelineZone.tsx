@@ -13,6 +13,8 @@ import { formatKeybind } from "../../lib/keybinds";
 import {
   BEATS_PER_BAR,
   computeTimelineTotalBars,
+  isTrackAudioActive,
+  isTrackMidiActive,
   useDawStore,
 } from "../../store/useDawStore";
 import { useKeybindStore } from "../../store/useKeybindStore";
@@ -101,6 +103,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const deleteNote = useDawStore((s) => s.deleteNote);
   const clearTrackNotes = useDawStore((s) => s.clearTrackNotes);
   const humanizeTrack = useDawStore((s) => s.humanizeTrack);
+  const toggleHybridTrackMode = useDawStore((s) => s.toggleHybridTrackMode);
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const addTrackButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -497,6 +500,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     onOpenFx={handleOpenFx}
                     onHumanize={(id, amt, style) => void humanizeTrack(id, amt, style)}
                     onExtractMidi={(id) => void extractStemMidi(id)}
+                    onToggleHybridMode={(id) => void toggleHybridTrackMode(id)}
                     onClearNotes={clearTrackNotes}
                     onRemove={removeTrack}
                   />
@@ -553,10 +557,12 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
 
               {tracks.map((track) => {
                 const isSelected = track.id === selectedTrackId;
+                const showMidi = isTrackMidiActive(track);
+                const showAudio = isTrackAudioActive(track);
                 const inst = getInstrumentById(track.instrumentId);
                 let minPitch = 60;
                 let maxPitch = 72;
-                if (!inst.isDrum && track.notes.length > 0) {
+                if (showMidi && !inst.isDrum && track.notes.length > 0) {
                   minPitch = track.notes[0].pitch;
                   maxPitch = track.notes[0].pitch;
                   for (const n of track.notes) {
@@ -574,6 +580,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                       selectClip(null);
                     }}
                     onDoubleClick={(e) => {
+                      if (!showMidi) return;
                       const rect = e.currentTarget.getBoundingClientRect();
                       const beat = (e.clientX - rect.left) / zoom;
                       addQuickNote(track.id, beat);
@@ -587,28 +594,29 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                         : ""
                     }`}
                   >
-                    {track.audioClips.map((clip) => (
-                      <AudioClipBlock
-                        key={clip.id}
-                        clip={clip}
-                        trackId={track.id}
-                        color={track.color}
-                        muted={track.muted}
-                        selected={clip.id === selectedClipId}
-                        zoom={zoom}
-                        bpm={bpm}
-                        headerWidth={headerWidth}
-                        scrollContainerRef={scrollContainerRef}
-                        onSelect={handleSelectClip}
-                        onPushHistory={pushHistoryCheckpoint}
-                        onMove={handleMoveAudioClip}
-                        onTrim={trimAudioClip}
-                        onCommitDrag={commitSequencerSync}
-                        onToggleSyncToBpm={toggleClipSyncToBpm}
-                        onSetPitchSemitones={setClipPitchSemitones}
-                        onDelete={deleteAudioClip}
-                      />
-                    ))}
+                    {showAudio &&
+                      track.audioClips.map((clip) => (
+                        <AudioClipBlock
+                          key={clip.id}
+                          clip={clip}
+                          trackId={track.id}
+                          color={track.color}
+                          muted={track.muted}
+                          selected={clip.id === selectedClipId}
+                          zoom={zoom}
+                          bpm={bpm}
+                          headerWidth={headerWidth}
+                          scrollContainerRef={scrollContainerRef}
+                          onSelect={handleSelectClip}
+                          onPushHistory={pushHistoryCheckpoint}
+                          onMove={handleMoveAudioClip}
+                          onTrim={trimAudioClip}
+                          onCommitDrag={commitSequencerSync}
+                          onToggleSyncToBpm={toggleClipSyncToBpm}
+                          onSetPitchSemitones={setClipPitchSemitones}
+                          onDelete={deleteAudioClip}
+                        />
+                      ))}
 
                     {liveRecording && liveRecording.trackId === track.id && (
                       <LiveRecordingClipBlock
@@ -620,13 +628,13 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     )}
 
                     {isSelected &&
-                      track.notes.length === 0 &&
-                      track.audioClips.length === 0 &&
+                      (!showMidi || track.notes.length === 0) &&
+                      (!showAudio || track.audioClips.length === 0) &&
                       (!liveRecording || liveRecording.trackId !== track.id) && (
                         <div className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-[11px] text-[#7E899E]/75 select-none">
                           {track.preset === "mic"
                             ? "Arm this track below and press Record to capture vocals or audio"
-                            : track.preset === "fx"
+                            : !showMidi
                               ? "Drop trimmed sounds from Clip Extractor or FX Library here"
                               : inst.isDrum
                                 ? "Press A–K to play drums, or double-click here to add a beat"
@@ -634,7 +642,8 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                         </div>
                       )}
 
-                    {track.notes.map((note) => {
+                    {showMidi &&
+                      track.notes.map((note) => {
                       const isNoteSelected = note.id === selectedNoteId;
                       if (
                         !isNoteSelected &&

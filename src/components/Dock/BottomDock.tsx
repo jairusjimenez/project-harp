@@ -11,7 +11,7 @@ import {
 import { normalizeFxParams } from "../../lib/fxCatalog";
 import { DRUM_PADS, getInstrumentById } from "../../lib/instruments";
 import { drumActionId, formatKeycapShort } from "../../lib/keybinds";
-import { useDawStore } from "../../store/useDawStore";
+import { isTrackMidiActive, useDawStore } from "../../store/useDawStore";
 import { useKeybindStore } from "../../store/useKeybindStore";
 import { usePluginsStore } from "../../store/usePluginsStore";
 import { PresetIcon } from "../Timeline/AddTrackMenu";
@@ -51,9 +51,7 @@ export function BottomDock() {
     : null;
 
   const isInstrumentTrack =
-    selectedTrack !== null &&
-    selectedTrack.preset !== "mic" &&
-    selectedTrack.preset !== "fx";
+    selectedTrack !== null && isTrackMidiActive(selectedTrack);
 
   const hasActiveFx =
     selectedTrack !== null &&

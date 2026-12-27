@@ -202,7 +202,17 @@ pub struct ProjectLoadResult {
     pub preloaded_cache_hits: usize,
 }
 
-fn safe_wav_filename(src: &Path, fallback_id: &str) -> String {
+fn safe_audio_filename(src: &Path, fallback_id: &str) -> (String, &'static str) {
+    let ext = match src
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("flac") => "flac",
+        Some("ogg") => "ogg",
+        _ => "wav",
+    };
     let stem = src
         .file_stem()
         .and_then(|s| s.to_str())
@@ -223,7 +233,7 @@ fn safe_wav_filename(src: &Path, fallback_id: &str) -> String {
     } else {
         trimmed
     };
-    format!("{base}.wav")
+    (format!("{base}.{ext}"), ext)
 }
 
 /// Collects `(StretchKey, tempo_rate, pitch_semitones)` for every audio clip in `project`
@@ -272,9 +282,10 @@ pub fn save_project_folder(
             .to_string();
     }
 
-    // Track already-copied source files so multiple clips referencing the same WAV share one file.
+    // Track already-copied source files so multiple clips referencing the same audio share one file.
     let mut copied_map: HashMap<PathBuf, String> = HashMap::new();
     let mut used_names: HashMap<String, usize> = HashMap::new();
+    let mut referenced_audio_names: HashSet<String> = HashSet::new();
     let mut copied_audio_files = 0usize;
 
     for track in &mut project.tracks {
@@ -296,14 +307,15 @@ pub fn save_project_folder(
                 continue;
             }
 
-            let base_name = safe_wav_filename(&src, &clip.id);
+            let (base_name, ext) = safe_audio_filename(&src, &clip.id);
             let count = used_names.entry(base_name.clone()).or_insert(0);
             let final_name = if *count == 0 {
                 *count = 1;
                 base_name
             } else {
-                let stem = base_name.trim_end_matches(".wav");
-                let unique = format!("{stem}_{}.wav", *count);
+                let suffix = format!(".{ext}");
+                let stem = base_name.trim_end_matches(&suffix);
+                let unique = format!("{stem}_{}.{ext}", *count);
                 *count += 1;
                 unique
             };
@@ -319,6 +331,7 @@ pub fn save_project_folder(
                 copied_audio_files += 1;
             }
 
+            referenced_audio_names.insert(final_name.clone());
             let rel_path = format!("audio/{final_name}");
             copied_map.insert(canon_src, rel_path.clone());
             clip.file_path = rel_path;
@@ -334,6 +347,27 @@ pub fn save_project_folder(
         .map_err(|e| format!("Failed writing temporary project.json: {e}"))?;
     std::fs::rename(&tmp_path, &json_path)
         .map_err(|e| format!("Failed finalizing project.json: {e}"))?;
+
+    // Prune orphaned audio files in `<project>/audio/` that are no longer referenced by any clip.
+    if let Ok(entries) = std::fs::read_dir(&audio_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let is_audio = lower.ends_with(".wav")
+                || lower.ends_with(".flac")
+                || lower.ends_with(".ogg")
+                || lower.ends_with(".tmp");
+            if is_audio && !referenced_audio_names.contains(name) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 
     // Bind StretchCache to `<folder>/.cache/`, flush any active RAM-stretched stems to disk,
     // and prune orphaned `.wav` / `.tmp` files that no longer match active clips & BPM/pitch.
@@ -447,11 +481,17 @@ pub fn load_project_folder(
         }
     }
 
-    // Bind StretchCache to `<project_dir>/.cache/` and preload cached stretched stems in parallel
+    // Prune stale `.tmp` and orphaned `.wav` cache entries on project load, then preload in parallel.
+    let stretch_items = collect_active_stretch_items(&project);
+    let active_cache_names: HashSet<String> = stretch_items
+        .iter()
+        .map(|(k, _, _)| k.cache_filename())
+        .collect();
+    let _ = prune_disk_cache(&base_dir.join(CACHE_DIR_NAME), &active_cache_names);
+
     let preloaded_cache_hits = if let Some(eng) = engine {
         eng.stretch_cache().clear_ram();
         eng.set_project_dir(Some(&base_dir));
-        let stretch_items = collect_active_stretch_items(&project);
         eng.stretch_cache().preload_from_disk_parallel(stretch_items)
     } else {
         0
@@ -729,11 +769,17 @@ mod tests {
             }],
         };
 
+        // Plant an orphaned audio file in <project>/audio/ and verify save prunes it.
+        let orphan_audio = proj_dir.join("audio").join("deleted_stem.flac");
+        std::fs::create_dir_all(proj_dir.join("audio")).unwrap();
+        std::fs::write(&orphan_audio, b"unused").unwrap();
+
         let saved = save_project_folder(&proj_dir, project.clone(), None).unwrap();
         assert_eq!(saved.pruned_cache_files, 2);
         assert!(cache_dir.join(&active_cache_file).is_file());
         assert!(!cache_dir.join("stale_orphan.wav").exists());
         assert!(!cache_dir.join("aborted.wav.99-0.tmp").exists());
+        assert!(!orphan_audio.exists(), "unreferenced audio file in project/audio/ should be pruned");
 
         // Verify rayon parallel preload warms StretchCache directly from <project>/.cache/
         let cache = StretchCache::new();
@@ -741,7 +787,11 @@ mod tests {
         let items = collect_active_stretch_items(&project);
         assert_eq!(cache.preload_from_disk_parallel(items), 1);
         let hit = cache.get_ram(&active_key).expect("expected RAM cache hit after preload");
-        assert_eq!(hit.samples.as_slice(), &[0.2, -0.2, 0.4]);
+        let expected = [0.2f32, -0.2, 0.4];
+        assert_eq!(hit.samples.len(), expected.len());
+        for (&a, &b) in hit.samples.iter().zip(expected.iter()) {
+            assert!((a - b).abs() <= 1e-4, "16-bit PCM tolerance exceeded: {a} vs {b}");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

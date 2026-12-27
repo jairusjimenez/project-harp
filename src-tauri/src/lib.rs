@@ -68,6 +68,7 @@ pub fn run() {
                 }
                 engine.load_default_soundfont(&search_dirs);
             }
+            stems::spawn_startup_storage_sweep(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -986,6 +986,18 @@ pub fn import_custom_sfz_folder(storage: &Path, folder: &Path) -> Result<SfzPack
 }
 
 pub fn import_custom_sfz_zip(storage: &Path, zip_path: &Path) -> Result<SfzPackItem, String> {
+    struct DestCleanupGuard {
+        path: PathBuf,
+        active: bool,
+    }
+    impl Drop for DestCleanupGuard {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
     if !zip_path.is_file() {
         return Err(format!("ZIP file does not exist: '{}'", zip_path.display()));
     }
@@ -995,18 +1007,20 @@ pub fn import_custom_sfz_zip(storage: &Path, zip_path: &Path) -> Result<SfzPackI
     if dest.exists() {
         let _ = std::fs::remove_dir_all(&dest);
     }
-    extract_zip_file_to_dir(zip_path, &dest)?;
+    let mut dest_guard = DestCleanupGuard {
+        path: dest.clone(),
+        active: true,
+    };
+    extract_zip_file_to_dir(zip_path, &dest, None)?;
 
     let mut sfz_files = Vec::new();
     scan_sfz_files_recursive(&dest, 0, &mut sfz_files);
     if sfz_files.is_empty() {
-        let _ = std::fs::remove_dir_all(&dest);
         return Err("ZIP archive contains no .sfz files".to_string());
     }
     sfz_files.sort();
     let parsed = parse_sfz_file(&sfz_files[0], &dest)?;
     if parsed.regions.is_empty() || parsed.regions.iter().any(|r| !r.sample.is_file()) {
-        let _ = std::fs::remove_dir_all(&dest);
         return Err("ZIP archive .sfz is missing sample files".to_string());
     }
 
@@ -1024,6 +1038,7 @@ pub fn import_custom_sfz_zip(storage: &Path, zip_path: &Path) -> Result<SfzPackI
         external_reference: false,
     });
     write_custom_packs(storage, &customs)?;
+    dest_guard.active = false;
 
     list_sfz_packs_in_dir(storage)
         .into_iter()
@@ -1094,7 +1109,11 @@ pub fn uninstall_sfz_pack(storage: &Path, pack_id: &str) -> Result<(), String> {
 const MAX_ZIP_ENTRIES: usize = 10_000;
 const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB Zip-Bomb ceiling
 
-fn extract_zip_file_to_dir(zip_path: &Path, dest: &Path) -> Result<(), String> {
+fn extract_zip_file_to_dir(
+    zip_path: &Path,
+    dest: &Path,
+    strip_prefix_dir: Option<&str>,
+) -> Result<(), String> {
     std::fs::create_dir_all(dest)
         .map_err(|e| format!("Failed creating '{}': {e}", dest.display()))?;
     let file = std::fs::File::open(zip_path)
@@ -1110,8 +1129,17 @@ fn extract_zip_file_to_dir(zip_path: &Path, dest: &Path) -> Result<(), String> {
     let mut total_written = 0u64;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let Some(rel) = entry.enclosed_name() else {
+        let Some(raw_rel) = entry.enclosed_name() else {
             continue;
+        };
+        let rel = if let Some(prefix) = strip_prefix_dir {
+            match raw_rel.strip_prefix(prefix) {
+                Ok(stripped) if stripped.as_os_str().is_empty() => continue,
+                Ok(stripped) => stripped.to_path_buf(),
+                Err(_) => raw_rel,
+            }
+        } else {
+            raw_rel
         };
         let out_path = dest.join(rel);
         if entry.is_dir() {
@@ -2107,13 +2135,8 @@ pub async fn install_sfz_pack_to_dir(
                 })
                 .await?;
                 notify("extracting", 80, 0, None, "Extracting VPO 3 Full...".into(), Some("Extracting VPO 3 Full...".into()));
-                extract_zip_file_to_dir(&zip_dst, &stage_dir)?;
+                extract_zip_file_to_dir(&zip_dst, &stage_dir, Some("virtual-playing-orchestra-master"))?;
                 let _ = std::fs::remove_file(&zip_dst);
-                let inner = stage_dir.join("virtual-playing-orchestra-master");
-                if inner.is_dir() {
-                    copy_dir_recursive(&inner, &stage_dir)?;
-                    let _ = std::fs::remove_dir_all(&inner);
-                }
                 let sus = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-sustain.sfz", 0, 0.0)], 0.04, 0.65)?;
                 let spic = build_vsco2_wrapper_sfz(&stage_dir, &[("Strings/all-strings-SEC-staccato.sfz", 0, 0.0)], 0.001, 0.35)?;
                 let brass = build_vsco2_wrapper_sfz(&stage_dir, &[("Brass/all-brass-SEC-sustain.sfz", 0, 0.0)], 0.015, 0.35)?;
@@ -2156,7 +2179,7 @@ pub async fn install_sfz_pack_to_dir(
                     })
                     .await?;
                     notify("extracting", (idx as u8 + 1) * 26, 0, None, format!("Extracting {sub}..."), Some(format!("Extracting {sub}...")));
-                    extract_zip_file_to_dir(&zip_dst, &stage_dir.join(sub))?;
+                    extract_zip_file_to_dir(&zip_dst, &stage_dir.join(sub), None)?;
                     let _ = std::fs::remove_file(&zip_dst);
                 }
             }
@@ -2220,13 +2243,8 @@ pub async fn install_sfz_pack_to_dir(
             })
             .await?;
             notify("extracting", 80, 0, None, "Extracting VSCO 2 CE Full...".into(), Some("Extracting VSCO 2 CE Full...".into()));
-            extract_zip_file_to_dir(&zip_dst, &stage_dir)?;
+            extract_zip_file_to_dir(&zip_dst, &stage_dir, Some("VSCO-2-CE-SFZ"))?;
             let _ = std::fs::remove_file(&zip_dst);
-            let inner = stage_dir.join("VSCO-2-CE-SFZ");
-            if inner.is_dir() {
-                copy_dir_recursive(&inner, &stage_dir)?;
-                let _ = std::fs::remove_dir_all(&inner);
-            }
             let spic = build_vsco2_wrapper_sfz(&stage_dir, &[("ViolinEnsSpic.sfz", 0, 1.0), ("CelloEnsSpic.sfz", 0, 1.5)], 0.001, 0.35)?;
             let sus = build_vsco2_wrapper_sfz(&stage_dir, &[("ViolinEnsSusVib.sfz", 0, 0.0), ("CelloEnsSusVib.sfz", 0, 1.0)], 0.045, 0.65)?;
             let brass = build_vsco2_wrapper_sfz(&stage_dir, &[("FHornSus.sfz", 0, 0.0), ("TromboneSus.sfz", 0, 0.0), ("TrumpetSus.sfz", 0, -1.0)], 0.015, 0.35)?;
@@ -2265,13 +2283,8 @@ pub async fn install_sfz_pack_to_dir(
                 notify("downloading", 45, dl, tot, format!("Downloading Salamander Full ({:.1} MB)...", dl as f64 / 1_048_576.0), None);
             })
             .await?;
-            extract_zip_file_to_dir(&zip_dst, &stage_dir)?;
+            extract_zip_file_to_dir(&zip_dst, &stage_dir, Some("SalamanderGrandPiano-master"))?;
             let _ = std::fs::remove_file(&zip_dst);
-            let inner = stage_dir.join("SalamanderGrandPiano-master");
-            if inner.is_dir() {
-                copy_dir_recursive(&inner, &stage_dir)?;
-                let _ = std::fs::remove_dir_all(&inner);
-            }
             Ok(vec![("Salamander Grand Piano V3.sfz".into(), 0)])
         }
         ("studio-drums", q) => {
@@ -2309,13 +2322,12 @@ pub async fn install_sfz_pack_to_dir(
                         notify("downloading", 70, dl, tot, format!("Downloading Virtuosity Acoustic Drums ({:.1} MB)...", dl as f64 / 1_048_576.0), None);
                     })
                     .await?;
-                    extract_zip_file_to_dir(&zip_dst, &stage_dir.join("virtuosity"))?;
+                    extract_zip_file_to_dir(
+                        &zip_dst,
+                        &stage_dir.join("virtuosity"),
+                        Some("virtuosity_drums-master"),
+                    )?;
                     let _ = std::fs::remove_file(&zip_dst);
-                    let inner = stage_dir.join("virtuosity").join("virtuosity_drums-master");
-                    if inner.is_dir() {
-                        copy_dir_recursive(&inner, &stage_dir.join("virtuosity"))?;
-                        let _ = std::fs::remove_dir_all(&inner);
-                    }
                 }
             }
             download_hard_trap_delta(&client, &stage_dir, &cancel, &|pct, dl, tot, msg| {

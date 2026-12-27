@@ -509,10 +509,145 @@ pub fn compute_waveform_peaks(samples: &[f32], bucket_count: usize) -> Vec<f32> 
     peaks
 }
 
-/// Loads a `.wav` file from disk into mono `f32` samples + its original sample rate.
+/// Decodes a non-WAV audio file (`.flac`, `.ogg`, etc.) to mono `f32` samples via `symphonia`.
+fn decode_audio_mono_symphonia(path: &Path) -> Result<(Vec<f32>, u32), String> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to open audio file {:?}: {e}", path))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("Failed probing audio file {:?}: {e}", path))?;
+
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| format!("No decodable audio track in {:?}", path))?;
+    let track_id = track.id;
+    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(44_100).max(1);
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("Failed creating decoder for {:?}: {e}", path))?;
+
+    let mut mono = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(ref err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(e) => {
+                if !mono.is_empty() {
+                    break;
+                }
+                return Err(format!("Failed decoding audio {:?}: {e}", path));
+            }
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::IoError(ref err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(e) => {
+                if !mono.is_empty() {
+                    break;
+                }
+                return Err(format!("Failed decoding packet in {:?}: {e}", path));
+            }
+        };
+
+        let spec = *decoded.spec();
+        sample_rate = spec.rate.max(1);
+        let ch = spec.channels.count().max(1);
+        let need_new = sample_buf
+            .as_ref()
+            .map(|b| b.capacity() < decoded.capacity())
+            .unwrap_or(true);
+        if need_new {
+            sample_buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        }
+        let Some(buf) = sample_buf.as_mut() else {
+            continue;
+        };
+        buf.copy_interleaved_ref(decoded);
+        let samples = buf.samples();
+        if ch == 1 {
+            mono.extend(samples.iter().map(|&s| {
+                if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            }));
+        } else {
+            let inv = 1.0 / (ch as f32);
+            for frame in samples.chunks_exact(ch) {
+                let mut sum = 0.0f32;
+                for &s in frame {
+                    if s.is_finite() {
+                        sum += s;
+                    }
+                }
+                mono.push((sum * inv).clamp(-1.0, 1.0));
+            }
+        }
+    }
+
+    Ok((mono, sample_rate))
+}
+
+/// Loads a `.wav` or lossless `.flac`/`.ogg` file from disk into mono `f32` samples + sample rate.
 pub fn load_wav_mono(path: &Path) -> Result<(Vec<f32>, u32), String> {
-    let mut reader = hound::WavReader::open(path)
-        .map_err(|e| format!("Failed to open WAV {:?}: {e}", path))?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("flac") | Some("ogg")) {
+        return decode_audio_mono_symphonia(path);
+    }
+
+    let mut reader = match hound::WavReader::open(path) {
+        Ok(r) => r,
+        Err(wav_err) => {
+            if let Ok(decoded) = decode_audio_mono_symphonia(path) {
+                return Ok(decoded);
+            }
+            return Err(format!("Failed to open WAV {:?}: {wav_err}", path));
+        }
+    };
     let spec = reader.spec();
     let channels = (spec.channels as usize).max(1);
     let sr = spec.sample_rate.max(1);

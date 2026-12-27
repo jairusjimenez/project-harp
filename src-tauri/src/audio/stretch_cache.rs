@@ -16,6 +16,7 @@ use std::sync::{
 
 pub const CACHE_DIR_NAME: &str = ".cache";
 pub const MAX_RAM_STRETCH_ENTRIES: usize = 24;
+pub const MAX_DISK_CACHE_BYTES: u64 = 250 * 1024 * 1024; // 250 MB LRU disk cap
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -419,24 +420,41 @@ fn read_cached_wav_f32_typed(path: &Path) -> Result<(Vec<f32>, u32), CacheReadEr
         )),
     })?;
     let spec = reader.spec();
-    if spec.sample_format != hound::SampleFormat::Float || spec.bits_per_sample != 32 {
-        return Err(CacheReadError::Corrupt(format!(
-            "Unexpected cached WAV format ({:?}, {} bit)",
-            spec.sample_format, spec.bits_per_sample
-        )));
-    }
-    let samples: Vec<f32> = reader
-        .samples::<f32>()
-        .collect::<Result<Vec<f32>, _>>()
-        .map_err(|e| match e {
-            hound::Error::IoError(io_err) => {
-                CacheReadError::Io(format!("I/O error reading cached WAV {}: {io_err}", path.display()))
-            }
-            other => CacheReadError::Corrupt(format!(
-                "Corrupted cached WAV {}: {other}",
-                path.display()
-            )),
-        })?;
+    let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 16) => reader
+            .samples::<i16>()
+            .map(|res| res.map(|s| (s as f32 / 32_768.0).clamp(-1.0, 1.0)))
+            .collect::<Result<Vec<f32>, _>>()
+            .map_err(|e| match e {
+                hound::Error::IoError(io_err) => CacheReadError::Io(format!(
+                    "I/O error reading cached 16-bit WAV {}: {io_err}",
+                    path.display()
+                )),
+                other => CacheReadError::Corrupt(format!(
+                    "Corrupted cached 16-bit WAV {}: {other}",
+                    path.display()
+                )),
+            })?,
+        (hound::SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .collect::<Result<Vec<f32>, _>>()
+            .map_err(|e| match e {
+                hound::Error::IoError(io_err) => CacheReadError::Io(format!(
+                    "I/O error reading cached WAV {}: {io_err}",
+                    path.display()
+                )),
+                other => CacheReadError::Corrupt(format!(
+                    "Corrupted cached WAV {}: {other}",
+                    path.display()
+                )),
+            })?,
+        _ => {
+            return Err(CacheReadError::Corrupt(format!(
+                "Unexpected cached WAV format ({:?}, {} bit)",
+                spec.sample_format, spec.bits_per_sample
+            )));
+        }
+    };
     Ok((samples, spec.sample_rate.max(1)))
 }
 
@@ -447,7 +465,63 @@ pub fn read_cached_wav_f32(path: &Path) -> Result<(Vec<f32>, u32), String> {
     })
 }
 
-/// Writes a 32-bit float mono WAV to a `.tmp` file first and atomically renames it to `<filename>`.
+/// Enforces an mtime-based LRU byte budget on `.wav` files in `cache_dir`,
+/// deleting oldest entries first while protecting `protect_filename` (if provided).
+pub fn enforce_disk_cache_lru_cap(
+    cache_dir: &Path,
+    max_bytes: u64,
+    protect_filename: Option<&str>,
+) -> usize {
+    if !cache_dir.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut files: Vec<(PathBuf, String, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".wav") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let len = meta.len();
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let name_owned = name.to_string();
+            total_bytes = total_bytes.saturating_add(len);
+            files.push((path, name_owned, len, mtime));
+        }
+    }
+    if total_bytes <= max_bytes {
+        return 0;
+    }
+    // Evict oldest modified files first until total size fits under `max_bytes`.
+    files.sort_by_key(|(_, _, _, mtime)| *mtime);
+    let mut evicted = 0usize;
+    for (path, name, len, _) in files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if protect_filename.is_some_and(|p| p == name) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            evicted += 1;
+        }
+    }
+    evicted
+}
+
+/// Writes a 16-bit PCM mono WAV (50% smaller than f32) to a `.tmp` file first,
+/// atomically renames it to `<filename>`, and enforces the 250 MB LRU disk cap.
 pub fn write_cached_wav_f32_atomic(
     cache_dir: &Path,
     filename: &str,
@@ -465,16 +539,22 @@ pub fn write_cached_wav_f32_atomic(
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: sample_rate.max(1),
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
     };
 
     let write_res: Result<(), String> = (|| {
         let mut writer = hound::WavWriter::create(&tmp_path, spec)
             .map_err(|e| format!("Failed creating temp cache WAV: {e}"))?;
         for &sample in samples {
+            let clean = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let q = (clean * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
             writer
-                .write_sample(if sample.is_finite() { sample } else { 0.0 })
+                .write_sample(q)
                 .map_err(|e| format!("Failed writing cache sample: {e}"))?;
         }
         writer
@@ -489,7 +569,10 @@ pub fn write_cached_wav_f32_atomic(
     }
 
     match std::fs::rename(&tmp_path, &final_path) {
-        Ok(()) => Ok(final_path),
+        Ok(()) => {
+            enforce_disk_cache_lru_cap(cache_dir, MAX_DISK_CACHE_BYTES, Some(filename));
+            Ok(final_path)
+        }
         Err(err) => {
             // On Windows, `rename` fails if the destination already exists (e.g., concurrent render).
             if final_path.is_file() {
@@ -715,7 +798,17 @@ mod tests {
             .get_or_render(&key, &source, sr, 1.25, 2.0)
             .expect("disk cache hit should succeed");
         assert_eq!(reloaded.sample_rate, sr);
-        assert_eq!(reloaded.samples.as_slice(), rendered.samples.as_slice());
+        assert_eq!(reloaded.samples.len(), rendered.samples.len());
+        let max_err = reloaded
+            .samples
+            .iter()
+            .zip(rendered.samples.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "16-bit PCM cache round-trip max quantization error too high: {max_err}"
+        );
         assert!(cache.get_ram(&key).is_some(), "disk hit should promote to RAM");
 
         let _ = std::fs::remove_dir_all(&root);
@@ -806,5 +899,29 @@ mod tests {
         assert!(cache.get_ram(&k1).is_none(), "clip-1 should be evicted as LRU");
         assert!(cache.get_ram(&k0).is_some(), "clip-0 should remain after touch");
         assert!(cache.get_ram(&k_extra).is_some(), "new entry should be present");
+    }
+
+    #[test]
+    fn disk_cache_lru_cap_evicts_oldest_files_and_protects_newest() {
+        let root = std::env::temp_dir().join("project_harp_test_stretch_cache_lru_cap");
+        let _ = std::fs::remove_dir_all(&root);
+        let cache_dir = root.join(CACHE_DIR_NAME);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let payload = vec![0.25f32; 2048]; // ~4 KB each as 16-bit PCM WAV
+        write_cached_wav_f32_atomic(&cache_dir, "oldest.wav", &payload, 48_000).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_cached_wav_f32_atomic(&cache_dir, "middle.wav", &payload, 48_000).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_cached_wav_f32_atomic(&cache_dir, "newest.wav", &payload, 48_000).unwrap();
+
+        // Cap at 5 KB -> must evict oldest + middle, keeping protected newest.wav
+        let evicted = enforce_disk_cache_lru_cap(&cache_dir, 5_000, Some("newest.wav"));
+        assert_eq!(evicted, 2);
+        assert!(!cache_dir.join("oldest.wav").exists());
+        assert!(!cache_dir.join("middle.wav").exists());
+        assert!(cache_dir.join("newest.wav").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

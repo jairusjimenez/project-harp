@@ -97,6 +97,18 @@ fn default_schema_version() -> u32 {
     PROJECT_SCHEMA_VERSION
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectHybridStemSnapshot {
+    pub volume: f32,
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub hall_send: f32,
+    #[serde(default)]
+    pub fx: FxParams,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectTrack {
@@ -108,6 +120,14 @@ pub struct ProjectTrack {
     pub sfz_instrument_id: Option<String>,
     #[serde(default)]
     pub sidechain_duck: f32,
+    #[serde(default)]
+    pub hall_send: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_source_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_match_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_inactive_snapshot: Option<ProjectHybridStemSnapshot>,
     pub midi_channel: u8,
     pub color: String,
     #[serde(default)]
@@ -477,6 +497,10 @@ mod tests {
                 instrument_id: "gm-piano-grand".to_string(),
                 sfz_instrument_id: None,
                 sidechain_duck: 0.0,
+                hall_send: 0.0,
+                hybrid_source_mode: None,
+                hybrid_match_score: None,
+                hybrid_inactive_snapshot: None,
                 midi_channel: 2,
                 color: "#FB7185".to_string(),
                 muted: false,
@@ -658,6 +682,10 @@ mod tests {
                 instrument_id: "gm-drums-standard".to_string(),
                 sfz_instrument_id: None,
                 sidechain_duck: 0.0,
+                hall_send: 0.0,
+                hybrid_source_mode: None,
+                hybrid_match_score: None,
+                hybrid_inactive_snapshot: None,
                 midi_channel: 9,
                 color: "#F97316".to_string(),
                 muted: false,
@@ -747,6 +775,10 @@ mod tests {
                 instrument_id: "gm-piano-grand".to_string(),
                 sfz_instrument_id: None,
                 sidechain_duck: 0.0,
+                hall_send: 0.0,
+                hybrid_source_mode: None,
+                hybrid_match_score: None,
+                hybrid_inactive_snapshot: None,
                 midi_channel: 0,
                 muted: false,
                 solo: false,
@@ -884,5 +916,34 @@ mod tests {
         let rt: ProjectAudioClip = serde_json::from_str(&serialized).expect("roundtrip clip");
         assert_eq!(rt.stem_kind.as_deref(), Some("guitar"));
         assert!((rt.first_downbeat_sec.unwrap_or(0.0) - 0.0655).abs() < 1e-6);
+    }
+
+    #[test]
+    fn smart_hybrid_project_track_roundtrips_mode_score_and_snapshot() {
+        let legacy = r##"{"id":"t1","name":"Bass","preset":"bass","instrumentId":"gm-bass-finger","midiChannel":1,"color":"#F97316","volume":78,"octave":3,"mic":{}}"##;
+        let parsed: ProjectTrack = serde_json::from_str(legacy).expect("legacy ok");
+        assert_eq!(parsed.hybrid_source_mode, None);
+        assert_eq!(parsed.hybrid_match_score, None);
+        assert_eq!(parsed.hybrid_inactive_snapshot, None);
+        assert_eq!(parsed.hall_send, 0.0);
+
+        let mut hybrid = parsed;
+        hybrid.hybrid_source_mode = Some("midi".to_string());
+        hybrid.hybrid_match_score = Some(88.4);
+        hybrid.hall_send = 22.0;
+        hybrid.hybrid_inactive_snapshot = Some(ProjectHybridStemSnapshot {
+            volume: 85.0,
+            pan: 0.0,
+            hall_send: 0.0,
+            fx: FxParams::default(),
+        });
+        let json = serde_json::to_string(&hybrid).expect("serialize smart hybrid track");
+        let rt: ProjectTrack = serde_json::from_str(&json).expect("deserialize smart hybrid track");
+        assert_eq!(rt.hybrid_source_mode.as_deref(), Some("midi"));
+        assert!((rt.hybrid_match_score.unwrap_or(0.0) - 88.4).abs() < 1e-4);
+        assert!((rt.hall_send - 22.0).abs() < 1e-4);
+        let snap = rt.hybrid_inactive_snapshot.expect("snapshot preserved");
+        assert!((snap.volume - 85.0).abs() < 1e-4);
+        assert_eq!(snap.hall_send, 0.0);
     }
 }

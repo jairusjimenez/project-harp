@@ -218,6 +218,15 @@ export interface FxLibraryItem {
   peaks: number[];
 }
 
+export type HybridSourceMode = "audio" | "midi";
+
+export interface HybridStemSnapshot {
+  volume: number;
+  pan: number;
+  hallSend: number;
+  fx: FxParams;
+}
+
 export interface Track {
   id: string;
   name: string;
@@ -226,6 +235,9 @@ export interface Track {
   sfzInstrumentId?: string | null;
   sidechainDuck?: number; // 0..100
   hallSend?: number; // 0..100
+  hybridSourceMode?: HybridSourceMode | null;
+  hybridMatchScore?: number | null;
+  hybridInactiveSnapshot?: HybridStemSnapshot | null;
   midiChannel: number; // 0..31 (9 preferred for primary drums)
   color: string;
   muted: boolean;
@@ -434,6 +446,7 @@ export interface SongImportRequest {
   detectBpmAndMidi: boolean;
   drumAndBassBoost?: boolean;
   autoApplyFx?: boolean;
+  smartHybridThreshold?: number;
 }
 
 export interface SongImportProgressEvent {
@@ -536,6 +549,9 @@ export interface ImportedStemClip {
   durationSecs: number;
   peaks: number[];
   midiNotes: TranscribedNote[];
+  midiMatchScore?: number | null;
+  defaultToMidi?: boolean;
+  midiTrack?: ParsedMidiTrack | null;
 }
 
 export interface ImportedSongResult {

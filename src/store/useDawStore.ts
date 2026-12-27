@@ -34,6 +34,7 @@ import type {
   FxParams,
   FxSlot,
   HumanizeStyle,
+  HybridStemSnapshot,
   ImportedSongResult,
   LiveRecordingClip,
   MicLivePeaksEvent,
@@ -58,6 +59,38 @@ export const TOTAL_BARS = 32;
 export const BEATS_PER_BAR = 4;
 export const TOTAL_BEATS = TOTAL_BARS * BEATS_PER_BAR;
 export const SNAP_SUBDIVISION_BEATS = 0.25; // 16th-note snap grid
+export const DEFAULT_SMART_HYBRID_THRESHOLD = 82;
+const SMART_HYBRID_THRESHOLD_KEY = "project-harp:smart-hybrid-threshold";
+
+export function clampSmartHybridThreshold(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_SMART_HYBRID_THRESHOLD;
+  return Math.round(Math.max(50, Math.min(99, value)));
+}
+
+function loadSmartHybridThreshold(): number {
+  try {
+    if (typeof window === "undefined") return DEFAULT_SMART_HYBRID_THRESHOLD;
+    const raw = window.localStorage.getItem(SMART_HYBRID_THRESHOLD_KEY);
+    if (!raw) return DEFAULT_SMART_HYBRID_THRESHOLD;
+    const parsed = Number(raw);
+    return clampSmartHybridThreshold(parsed);
+  } catch {
+    return DEFAULT_SMART_HYBRID_THRESHOLD;
+  }
+}
+
+/** True when a track should emit and edit MIDI notes (never true for Audio-active Smart Hybrid tracks). */
+export function isTrackMidiActive(track: Track): boolean {
+  if (track.hybridSourceMode === "audio") return false;
+  if (track.hybridSourceMode === "midi") return true;
+  return track.preset !== "mic" && track.preset !== "fx";
+}
+
+/** True when a track should emit and display its synced AudioClips (never true for MIDI-active Smart Hybrid tracks). */
+export function isTrackAudioActive(track: Track): boolean {
+  if (track.hybridSourceMode === "midi") return false;
+  return true;
+}
 
 /** Computes an audio clip's beat duration, locking to originalBpm when syncToBpm is enabled. */
 export function getAudioClipDurationBeats(
@@ -203,6 +236,9 @@ interface DawState {
   ) => Promise<void>;
   extractingStemTrackIds: Record<string, boolean>;
   extractStemMidi: (trackId: string) => Promise<void>;
+  toggleHybridTrackMode: (trackId: string) => Promise<void>;
+  smartHybridThreshold: number;
+  setSmartHybridThreshold: (threshold: number) => void;
   importMidiFile: (
     parsed: ParsedMidiFile,
     options?: { applyDetectedBpm?: boolean; autoApplyFx?: boolean }
@@ -329,7 +365,7 @@ function buildScheduledNotes(tracks: Track[]): ScheduledNote[] {
   const scheduled: ScheduledNote[] = [];
 
   for (const track of tracks) {
-    if (track.preset === "mic" || track.preset === "fx") continue;
+    if (!isTrackMidiActive(track)) continue;
 
     const inst = getInstrumentById(track.instrumentId);
 
@@ -355,7 +391,7 @@ function buildScheduledControls(tracks: Track[]): ScheduledControlEvent[] {
   const scheduled: ScheduledControlEvent[] = [];
 
   for (const track of tracks) {
-    if (track.preset === "mic" || track.preset === "fx") continue;
+    if (!isTrackMidiActive(track)) continue;
     if (!track.controlEvents || track.controlEvents.length === 0) continue;
 
     for (const ev of track.controlEvents) {
@@ -375,7 +411,7 @@ function buildScheduledAudioClips(tracks: Track[]): ScheduledAudioClipInput[] {
   const scheduled: ScheduledAudioClipInput[] = [];
 
   for (const track of tracks) {
-    if (track.audioClips.length === 0) continue;
+    if (!isTrackAudioActive(track) || track.audioClips.length === 0) continue;
 
     for (const clip of track.audioClips) {
       scheduled.push({
@@ -513,6 +549,18 @@ export const useDawStore = create<DawState>((set, get) => ({
   missingSfzPackIds: [],
   dismissMissingSfzBanner: () => set({ missingSfzPackIds: [] }),
   extractingStemTrackIds: {},
+  smartHybridThreshold: loadSmartHybridThreshold(),
+  setSmartHybridThreshold: (threshold: number) => {
+    const clamped = clampSmartHybridThreshold(threshold);
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(SMART_HYBRID_THRESHOLD_KEY, String(clamped));
+      }
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+    set({ smartHybridThreshold: clamped });
+  },
   musicalKey: null,
   highlightScaleKeys: true,
 
@@ -1193,7 +1241,8 @@ export const useDawStore = create<DawState>((set, get) => ({
       bitrateKbps,
       tracks: tracks.map((track) => {
         const inst = getInstrumentById(track.instrumentId);
-        const isInst = track.preset !== "mic" && track.preset !== "fx";
+        const midiActive = isTrackMidiActive(track);
+        const audioActive = isTrackAudioActive(track);
         const bus = track.midiChannel;
         return {
           bus,
@@ -1202,10 +1251,10 @@ export const useDawStore = create<DawState>((set, get) => ({
           muted: track.muted,
           solo: track.solo,
           fx: track.fx,
-          sfzInstrumentId: track.sfzInstrumentId ?? null,
+          sfzInstrumentId: midiActive ? (track.sfzInstrumentId ?? null) : null,
           sidechainDuck: (track.sidechainDuck ?? 0) / 100,
           hallSend: (track.hallSend ?? 0) / 100,
-          notes: isInst
+          notes: midiActive
             ? track.notes.map((n) => ({
                 channel: bus,
                 bank: inst.bank,
@@ -1218,25 +1267,27 @@ export const useDawStore = create<DawState>((set, get) => ({
               }))
             : [],
           controlEvents:
-            isInst && track.controlEvents && track.controlEvents.length > 0
+            midiActive && track.controlEvents && track.controlEvents.length > 0
               ? track.controlEvents.map((ev) => ({
                   channel: bus,
                   beat: ev.beat,
                   kind: ev.kind,
                 }))
               : [],
-          audioClips: track.audioClips.map((c) => ({
-            clipId: c.id,
-            filePath: c.filePath,
-            startBeat: c.startBeat,
-            trimStartSecs: c.trimStartSecs,
-            durationSecs: c.durationSecs,
-            gain: 1.0,
-            trackBus: bus,
-            originalBpm: c.originalBpm ?? null,
-            syncToBpm: Boolean(c.syncToBpm),
-            pitchSemitones: c.pitchSemitones ?? 0,
-          })),
+          audioClips: audioActive
+            ? track.audioClips.map((c) => ({
+                clipId: c.id,
+                filePath: c.filePath,
+                startBeat: c.startBeat,
+                trimStartSecs: c.trimStartSecs,
+                durationSecs: c.durationSecs,
+                gain: 1.0,
+                trackBus: bus,
+                originalBpm: c.originalBpm ?? null,
+                syncToBpm: Boolean(c.syncToBpm),
+                pitchSemitones: c.pitchSemitones ?? 0,
+              }))
+            : [],
         };
       }),
     };
@@ -1558,9 +1609,16 @@ export const useDawStore = create<DawState>((set, get) => ({
       const nextTracks: Track[] = replacingBlank ? [] : [...state.tracks];
       let firstAddedId: string | null = null;
 
+      const isSmartHybridResult = result.stems.some(
+        (s) =>
+          s.midiTrack != null ||
+          typeof s.midiMatchScore === "number" ||
+          s.defaultToMidi === true
+      );
+      const autoApplyFxForHybrid = result.autoApplyFx ?? true;
+
       for (const stem of result.stems) {
         const meta = stemStyle[stem.stemKind] ?? stemStyle.other;
-        const channel = pickNextChannel(nextTracks);
         const trimStartSecs =
           firstDownbeat > 0.005 && firstDownbeat < stem.durationSecs - 0.25
             ? firstDownbeat
@@ -1584,6 +1642,109 @@ export const useDawStore = create<DawState>((set, get) => ({
           firstDownbeatSec: firstDownbeat,
         };
 
+        if (isSmartHybridResult) {
+          const parsedMidi = stem.midiTrack ?? null;
+          const hasMidiNotes = Boolean(parsedMidi && parsedMidi.notes.length > 0);
+          const startInMidi = Boolean(stem.defaultToMidi && hasMidiNotes);
+          const resolvedPreset: TrackPreset =
+            parsedMidi && parsedMidi.preset in TRACK_PRESETS
+              ? (parsedMidi.preset as TrackPreset)
+              : parsedMidi?.isDrum
+                ? "drums"
+                : (meta.midiPreset ?? "fx");
+          const sfzId = parsedMidi?.sfzInstrumentId ?? null;
+          const instId = parsedMidi
+            ? (sfzId ??
+              findInstrumentIdForGm(
+                parsedMidi.isDrum,
+                parsedMidi.bank,
+                parsedMidi.program
+              ))
+            : (meta.midiInstId ?? "fx-audio");
+          const inst = getInstrumentById(instId);
+          const channel = parsedMidi?.isDrum
+            ? pickDrumChannel(nextTracks)
+            : pickNextChannel(nextTracks);
+
+          const cleanAudioSnapshot: HybridStemSnapshot = {
+            volume: 85,
+            pan: 0,
+            hallSend: 0,
+            fx: { ...DEFAULT_FX },
+          };
+          const midiFx =
+            parsedMidi && autoApplyFxForHybrid
+              ? (parsedMidi.suggestedFxParams ??
+                (parsedMidi.suggestedFxPreset
+                  ? buildFxParamsFromPreset(parsedMidi.suggestedFxPreset)
+                  : null) ?? { ...DEFAULT_FX })
+              : { ...DEFAULT_FX };
+          const midiSnapshot: HybridStemSnapshot = {
+            volume:
+              typeof parsedMidi?.defaultVolume === "number"
+                ? Math.max(0, Math.min(100, parsedMidi.defaultVolume))
+                : parsedMidi?.isDrum
+                  ? 86
+                  : 80,
+            pan:
+              typeof parsedMidi?.defaultPan === "number"
+                ? Math.max(-100, Math.min(100, parsedMidi.defaultPan))
+                : 0,
+            hallSend: parsedMidi?.defaultHallSend ?? 0,
+            fx: midiFx,
+          };
+
+          const activeSnap = startInMidi ? midiSnapshot : cleanAudioSnapshot;
+          const inactiveSnap = startInMidi
+            ? cleanAudioSnapshot
+            : hasMidiNotes
+              ? midiSnapshot
+              : null;
+
+          const hybridTrack: Track = {
+            id: makeId(`track-hybrid-${stem.stemKind}`),
+            name: startInMidi && parsedMidi ? parsedMidi.name : meta.label,
+            preset: resolvedPreset,
+            instrumentId: inst.id,
+            sfzInstrumentId: sfzId,
+            sidechainDuck: parsedMidi?.defaultSidechainDuck ?? 0,
+            hallSend: activeSnap.hallSend,
+            hybridSourceMode: startInMidi ? "midi" : "audio",
+            hybridMatchScore:
+              typeof stem.midiMatchScore === "number"
+                ? Math.round(stem.midiMatchScore)
+                : null,
+            hybridInactiveSnapshot: inactiveSnap,
+            midiChannel: channel,
+            color: meta.color,
+            muted: false,
+            solo: false,
+            volume: activeSnap.volume,
+            pan: activeSnap.pan,
+            octave: inst.defaultOctave,
+            strumEnabled: inst.defaultStrum,
+            oneKeyChords: false,
+            chordMode: "auto",
+            notes: (parsedMidi?.notes ?? []).map((n) => ({
+              id: makeId("note"),
+              pitch: n.pitch,
+              startBeat: n.startBeat,
+              durationBeats: n.durationBeats,
+              velocity: n.velocity,
+              label: n.label,
+            })),
+            controlEvents: parsedMidi?.controlEvents ?? [],
+            audioClips: [clip],
+            fx: activeSnap.fx,
+            mic: { ...DEFAULT_MIC },
+          };
+
+          nextTracks.push(hybridTrack);
+          if (!firstAddedId) firstAddedId = hybridTrack.id;
+          continue;
+        }
+
+        const channel = pickNextChannel(nextTracks);
         const audioTrack: Track = {
           id: makeId(`track-stem-${stem.stemKind}`),
           name: meta.label,
@@ -1757,7 +1918,19 @@ export const useDawStore = create<DawState>((set, get) => ({
       (acc, t) => acc + t.notes.length,
       0
     );
-    if (result.stems.length === 1 && result.stems[0].stemKind === "full") {
+    const smartHybridStems = result.stems.filter(
+      (s) =>
+        s.midiTrack != null ||
+        typeof s.midiMatchScore === "number" ||
+        s.defaultToMidi === true
+    );
+    if (smartHybridStems.length > 0) {
+      const midiActiveCount = result.stems.filter(
+        (s) => s.defaultToMidi && (s.midiTrack?.notes.length ?? 0) > 0
+      ).length;
+      const audioActiveCount = result.stems.length - midiActiveCount;
+      parts.push(`${midiActiveCount} MIDI + ${audioActiveCount} Audio Stems`);
+    } else if (result.stems.length === 1 && result.stems[0].stemKind === "full") {
       parts.push("Full Track");
     } else if (result.stems.length > 0) {
       parts.push(`${result.stems.length} stems`);
@@ -1920,6 +2093,221 @@ export const useDawStore = create<DawState>((set, get) => ({
       void get().syncAllBusSfz();
       get().showToast(
         `Extracted ${validTracks.length === 1 ? `"${firstCreatedName}"` : `${validTracks.length} MIDI tracks`} (${totalNotes.toLocaleString()} notes) — muted original stem.`
+      );
+    } catch (err) {
+      get().showToast(String(err));
+    } finally {
+      set((state) => {
+        const next = { ...state.extractingStemTrackIds };
+        delete next[trackId];
+        return { extractingStemTrackIds: next };
+      });
+    }
+  },
+
+  toggleHybridTrackMode: async (trackId: string) => {
+    const current = get();
+    if (current.extractingStemTrackIds[trackId]) return;
+    const track = current.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+
+    const currentMode = track.hybridSourceMode ?? (track.audioClips.length > 0 && track.notes.length === 0 ? "audio" : null);
+    if (!currentMode) return;
+
+    // Switching MIDI -> Audio Stem: swap mix/FX cleanly without losing user MIDI edits
+    if (currentMode === "midi") {
+      if (track.audioClips.length === 0) {
+        current.showToast(`"${track.name}" has no linked audio stem to switch back to.`);
+        return;
+      }
+      set((state) => {
+        const nextTracks = state.tracks.map((t) => {
+          if (t.id !== trackId) return t;
+          const prevMidiSnap: HybridStemSnapshot = {
+            volume: t.volume,
+            pan: t.pan,
+            hallSend: t.hallSend ?? 0,
+            fx: t.fx,
+          };
+          const audioSnap: HybridStemSnapshot = t.hybridInactiveSnapshot ?? {
+            volume: 85,
+            pan: 0,
+            hallSend: 0,
+            fx: { ...DEFAULT_FX },
+          };
+          return {
+            ...t,
+            hybridSourceMode: "audio" as const,
+            hybridInactiveSnapshot: prevMidiSnap,
+            volume: audioSnap.volume,
+            pan: audioSnap.pan,
+            hallSend: audioSnap.hallSend,
+            fx: audioSnap.fx,
+          };
+        });
+        syncSequencer(nextTracks);
+        return {
+          past: pushPast(state),
+          future: [],
+          tracks: nextTracks,
+          selectedNoteId: null,
+          isDirty: true,
+        };
+      });
+      get().showToast(`Switched "${track.name}" to synced Audio Stem.`);
+      return;
+    }
+
+    // Switching Audio Stem -> MIDI when editable notes already exist
+    if (track.notes.length > 0) {
+      set((state) => {
+        const nextTracks = state.tracks.map((t) => {
+          if (t.id !== trackId) return t;
+          const prevAudioSnap: HybridStemSnapshot = {
+            volume: t.volume,
+            pan: t.pan,
+            hallSend: t.hallSend ?? 0,
+            fx: t.fx,
+          };
+          const midiSnap: HybridStemSnapshot = t.hybridInactiveSnapshot ?? {
+            volume: 80,
+            pan: 0,
+            hallSend: 0,
+            fx: { ...DEFAULT_FX },
+          };
+          return {
+            ...t,
+            hybridSourceMode: "midi" as const,
+            hybridInactiveSnapshot: prevAudioSnap,
+            volume: midiSnap.volume,
+            pan: midiSnap.pan,
+            hallSend: midiSnap.hallSend,
+            fx: midiSnap.fx,
+          };
+        });
+        syncSequencer(nextTracks);
+        return {
+          past: pushPast(state),
+          future: [],
+          tracks: nextTracks,
+          selectedClipId: null,
+          isDirty: true,
+        };
+      });
+      void get().syncAllBusSfz();
+      get().showToast(`Switched "${track.name}" to editable MIDI.`);
+      return;
+    }
+
+    // Switching Audio Stem -> MIDI for an untranscribed stem (e.g. Vocals): extract in-place
+    const clip = track.audioClips[0];
+    if (!clip) return;
+    const clipStartBeat = Math.max(0, clip.startBeat ?? 0);
+    const extractBpm =
+      clip.originalBpm && clip.originalBpm > 1 ? clip.originalBpm : current.bpm;
+    const firstDownbeatSec =
+      typeof clip.firstDownbeatSec === "number"
+        ? Math.max(0, clip.firstDownbeatSec)
+        : Math.max(0, clip.trimStartSecs ?? 0);
+
+    set((state) => ({
+      extractingStemTrackIds: { ...state.extractingStemTrackIds, [trackId]: true },
+    }));
+    get().showToast(`Extracting editable MIDI for "${track.name}"...`);
+
+    try {
+      const res = await audioApi.extractStemMidi({
+        filePath: clip.filePath,
+        stemKind: clip.stemKind ?? null,
+        bpm: extractBpm,
+        detectedKey: get().musicalKey,
+        firstDownbeatSec,
+        autoApplyFx: true,
+      });
+      const validTracks = res.tracks.filter((t) => t.notes.length > 0);
+      if (validTracks.length === 0) {
+        get().showToast(`No playable MIDI notes detected in "${track.name}".`);
+        return;
+      }
+      const primary = validTracks.reduce((best, item) =>
+        item.notes.length > best.notes.length ? item : best
+      );
+      const resolvedPreset: TrackPreset =
+        primary.preset in TRACK_PRESETS
+          ? (primary.preset as TrackPreset)
+          : primary.isDrum
+            ? "drums"
+            : "synth";
+      const sfzId = primary.sfzInstrumentId ?? null;
+      const instId =
+        sfzId ??
+        findInstrumentIdForGm(primary.isDrum, primary.bank, primary.program);
+      const inst = getInstrumentById(instId);
+      const midiFx =
+        primary.suggestedFxParams ??
+        (primary.suggestedFxPreset
+          ? buildFxParamsFromPreset(primary.suggestedFxPreset)
+          : null) ?? { ...DEFAULT_FX };
+      const midiVol =
+        typeof primary.defaultVolume === "number"
+          ? Math.max(0, Math.min(100, primary.defaultVolume))
+          : primary.isDrum
+            ? 86
+            : 80;
+      const midiPan =
+        typeof primary.defaultPan === "number"
+          ? Math.max(-100, Math.min(100, primary.defaultPan))
+          : 0;
+
+      set((state) => {
+        const nextTracks = state.tracks.map((t) => {
+          if (t.id !== trackId) return t;
+          const prevAudioSnap: HybridStemSnapshot = {
+            volume: t.volume,
+            pan: t.pan,
+            hallSend: t.hallSend ?? 0,
+            fx: t.fx,
+          };
+          return {
+            ...t,
+            preset: resolvedPreset,
+            instrumentId: inst.id,
+            sfzInstrumentId: sfzId,
+            sidechainDuck: primary.defaultSidechainDuck ?? 0,
+            hallSend: primary.defaultHallSend ?? 0,
+            hybridSourceMode: "midi" as const,
+            hybridInactiveSnapshot: prevAudioSnap,
+            volume: midiVol,
+            pan: midiPan,
+            octave: inst.defaultOctave,
+            strumEnabled: inst.defaultStrum,
+            notes: primary.notes.map((n) => ({
+              id: makeId("note"),
+              pitch: n.pitch,
+              startBeat: n.startBeat + clipStartBeat,
+              durationBeats: n.durationBeats,
+              velocity: n.velocity,
+              label: n.label,
+            })),
+            controlEvents: (primary.controlEvents ?? []).map((ev) => ({
+              ...ev,
+              beat: ev.beat + clipStartBeat,
+            })),
+            fx: midiFx,
+          };
+        });
+        syncSequencer(nextTracks);
+        return {
+          past: pushPast(state),
+          future: [],
+          tracks: nextTracks,
+          selectedClipId: null,
+          isDirty: true,
+        };
+      });
+      void get().syncAllBusSfz();
+      get().showToast(
+        `Switched "${track.name}" to editable MIDI (${primary.notes.length.toLocaleString()} notes).`
       );
     } catch (err) {
       get().showToast(String(err));

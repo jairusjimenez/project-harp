@@ -146,10 +146,6 @@ impl SoundPackManager {
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::Release);
     }
-
-    pub fn is_installing(&self) -> bool {
-        self.installing.load(Ordering::Acquire)
-    }
 }
 
 impl Default for SoundPackManager {

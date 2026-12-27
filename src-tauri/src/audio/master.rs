@@ -13,8 +13,6 @@
 //!    `1.5 ms` lookahead delay, `-0.8 dBFS` (`0.912`) ceiling, `1.5 ms` attack /
 //!    `65 ms` smooth release, hard safety clamp at `±0.98` + NaN/denormal flush.
 
-use std::f32::consts::TAU;
-
 const MAX_LOOKAHEAD_SAMPLES: usize = 512; // Covers >10 ms at 48 kHz (supports up to 192 kHz)
 const MAX_ER_SAMPLES: usize = 8192; // Covers >42 ms at 192 kHz
 const ER_WET_MIX: f32 = 0.06;
@@ -38,98 +36,7 @@ fn soft_limit_sample(x: f32) -> f32 {
     x.signum() * shaped
 }
 
-#[inline]
-fn flush_denormal(x: f32) -> f32 {
-    if !x.is_finite() || x.abs() < 1e-20 {
-        0.0
-    } else {
-        x
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1: f32,
-    z2: f32,
-}
-
-impl Biquad {
-    fn identity() -> Self {
-        Self {
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.z1 = 0.0;
-        self.z2 = 0.0;
-    }
-
-    fn set_lowpass(&mut self, sr: f32, freq: f32) {
-        let safe_sr = sr.max(8_000.0);
-        let fc = freq.clamp(20.0, safe_sr * 0.45);
-        let w0 = TAU * fc / safe_sr;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / std::f32::consts::SQRT_2;
-        let inv_a0 = 1.0 / (1.0 + alpha).max(1e-6);
-        self.b0 = ((1.0 - cos_w0) * 0.5) * inv_a0;
-        self.b1 = (1.0 - cos_w0) * inv_a0;
-        self.b2 = ((1.0 - cos_w0) * 0.5) * inv_a0;
-        self.a1 = (-2.0 * cos_w0) * inv_a0;
-        self.a2 = (1.0 - alpha) * inv_a0;
-    }
-
-    fn set_highpass(&mut self, sr: f32, freq: f32) {
-        let safe_sr = sr.max(8_000.0);
-        let fc = freq.clamp(20.0, safe_sr * 0.45);
-        let w0 = TAU * fc / safe_sr;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / std::f32::consts::SQRT_2;
-        let inv_a0 = 1.0 / (1.0 + alpha).max(1e-6);
-        self.b0 = ((1.0 + cos_w0) * 0.5) * inv_a0;
-        self.b1 = (-(1.0 + cos_w0)) * inv_a0;
-        self.b2 = ((1.0 + cos_w0) * 0.5) * inv_a0;
-        self.a1 = (-2.0 * cos_w0) * inv_a0;
-        self.a2 = (1.0 - alpha) * inv_a0;
-    }
-
-    fn set_high_shelf(&mut self, sr: f32, freq: f32, gain_db: f32) {
-        let safe_sr = sr.max(8_000.0);
-        let a = 10.0f32.powf(gain_db / 40.0);
-        let fc = freq.clamp(200.0, safe_sr * 0.45);
-        let w0 = TAU * fc / safe_sr;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / 2.0 * ((a + 1.0 / a) * (1.0 / 0.707 - 1.0) + 2.0).max(0.0).sqrt();
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-        let inv_a0 = 1.0 / a0.max(1e-6);
-        self.b0 = (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) * inv_a0;
-        self.b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)) * inv_a0;
-        self.b2 = (a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) * inv_a0;
-        self.a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)) * inv_a0;
-        self.a2 = ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
-    }
-
-    #[inline]
-    fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = flush_denormal(self.b1 * x - self.a1 * y + self.z2);
-        self.z2 = flush_denormal(self.b2 * x - self.a2 * y);
-        flush_denormal(y)
-    }
-}
+use crate::audio::biquad::{flush_denormal, Biquad};
 
 pub struct MasterBusChain {
     last_sr: f32,
@@ -205,18 +112,18 @@ impl MasterBusChain {
             return;
         }
         self.last_sr = sr;
-        self.sub_lp_l1.set_lowpass(sr, 90.0);
-        self.sub_lp_l2.set_lowpass(sr, 90.0);
-        self.sub_lp_r1.set_lowpass(sr, 90.0);
-        self.sub_lp_r2.set_lowpass(sr, 90.0);
-        self.hi_hp_l1.set_highpass(sr, 90.0);
-        self.hi_hp_l2.set_highpass(sr, 90.0);
-        self.hi_hp_r1.set_highpass(sr, 90.0);
-        self.hi_hp_r2.set_highpass(sr, 90.0);
-        self.er_hp_l.set_highpass(sr, 220.0);
-        self.er_hp_r.set_highpass(sr, 220.0);
-        self.er_lp_l.set_lowpass(sr, 5_500.0);
-        self.er_lp_r.set_lowpass(sr, 5_500.0);
+        self.sub_lp_l1.set_butterworth_lowpass(sr, 90.0);
+        self.sub_lp_l2.set_butterworth_lowpass(sr, 90.0);
+        self.sub_lp_r1.set_butterworth_lowpass(sr, 90.0);
+        self.sub_lp_r2.set_butterworth_lowpass(sr, 90.0);
+        self.hi_hp_l1.set_butterworth_highpass(sr, 90.0);
+        self.hi_hp_l2.set_butterworth_highpass(sr, 90.0);
+        self.hi_hp_r1.set_butterworth_highpass(sr, 90.0);
+        self.hi_hp_r2.set_butterworth_highpass(sr, 90.0);
+        self.er_hp_l.set_butterworth_highpass(sr, 220.0);
+        self.er_hp_r.set_butterworth_highpass(sr, 220.0);
+        self.er_lp_l.set_butterworth_lowpass(sr, 5_500.0);
+        self.er_lp_r.set_butterworth_lowpass(sr, 5_500.0);
         let er_ms_l = [7.3f32, 13.1, 19.7, 27.1];
         let er_ms_r = [8.9f32, 15.7, 22.3, 29.3];
         for idx in 0..4 {
@@ -229,32 +136,6 @@ impl MasterBusChain {
         if self.la_idx >= self.la_len {
             self.la_idx = 0;
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn reset(&mut self) {
-        self.sub_lp_l1.reset();
-        self.sub_lp_l2.reset();
-        self.sub_lp_r1.reset();
-        self.sub_lp_r2.reset();
-        self.hi_hp_l1.reset();
-        self.hi_hp_l2.reset();
-        self.hi_hp_r1.reset();
-        self.hi_hp_r2.reset();
-        self.er_hp_l.reset();
-        self.er_hp_r.reset();
-        self.er_lp_l.reset();
-        self.er_lp_r.reset();
-        self.er_buf_l.fill(0.0);
-        self.er_buf_r.fill(0.0);
-        self.er_idx = 0;
-        self.air_l.reset();
-        self.air_r.reset();
-        self.comp_env = 0.0;
-        self.la_buf_l.fill(0.0);
-        self.la_buf_r.fill(0.0);
-        self.la_idx = 0;
-        self.lim_gain = 1.0;
     }
 
     #[inline]
@@ -381,6 +262,7 @@ impl MasterBusChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::TAU;
 
     #[test]
     fn limiter_enforces_ceiling_on_hot_signal() {

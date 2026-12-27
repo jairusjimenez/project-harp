@@ -2,6 +2,7 @@
 
 use super::loader::{SfzInstrument, SfzSample, SfzVoiceProfile};
 use super::parser::{SfzCcMod, SfzLoopMode, SfzOffMode, SfzTrigger};
+use crate::audio::biquad::flush_denormal;
 use crate::audio::fx::MAX_FX_BUSES;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
@@ -17,15 +18,6 @@ fn compute_exp_coeff(samples: u64) -> f32 {
     }
     // Reaches EXP_ENV_FLOOR (-72 dB) at `samples`
     (EXP_ENV_FLOOR.ln() / samples as f32).exp().clamp(0.0, 0.999995)
-}
-
-#[inline]
-fn flush_denormal(x: f32) -> f32 {
-    if !x.is_finite() || x.abs() < 1e-20 {
-        0.0
-    } else {
-        x
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,16 +287,6 @@ impl SfzEngine {
             .get(bus)
             .and_then(|o| o.as_ref())
             .is_some()
-    }
-
-    pub fn reset_deterministic_rng(&mut self, seed: u64) {
-        for (idx, bus) in self.buses.iter_mut().enumerate() {
-            bus.rng_state = seed ^ ((idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            if bus.rng_state == 0 {
-                bus.rng_state = 0xCAFE_BABE_1234_5678;
-            }
-            bus.rr_counters = [0u8; 128];
-        }
     }
 
     pub fn all_notes_off(&mut self) {
@@ -798,6 +780,7 @@ impl SfzEngine {
         any_rendered
     }
 
+    #[cfg(test)]
     pub fn active_voice_count(&self, bus: usize) -> usize {
         self.voices
             .iter()
@@ -805,6 +788,7 @@ impl SfzEngine {
             .count()
     }
 
+    #[cfg(test)]
     pub fn active_voice_count_for_note(&self, bus: usize, note: u8) -> usize {
         self.voices
             .iter()
@@ -812,6 +796,7 @@ impl SfzEngine {
             .count()
     }
 
+    #[cfg(test)]
     pub fn last_triggered_region_idx(&self, bus: usize) -> Option<usize> {
         self.buses.get(bus).and_then(|b| b.last_region_idx)
     }

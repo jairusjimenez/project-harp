@@ -54,57 +54,7 @@ impl OnePoleLp {
     }
 }
 
-#[derive(Clone, Copy)]
-struct TwoPoleHp {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1: f32,
-    z2: f32,
-}
-
-impl TwoPoleHp {
-    const fn new() -> Self {
-        Self {
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn set_highpass(&mut self, cutoff_hz: f32, q: f32, sr: f32) {
-        let safe_sr = sr.max(8_000.0);
-        let fc = cutoff_hz.clamp(40.0, safe_sr * 0.44);
-        let w0 = TAU * fc / safe_sr;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q.max(0.2));
-        let a0 = 1.0 + alpha;
-        let inv_a0 = 1.0 / a0.max(1e-6);
-        self.b0 = ((1.0 + cos_w0) * 0.5) * inv_a0;
-        self.b1 = (-(1.0 + cos_w0)) * inv_a0;
-        self.b2 = ((1.0 + cos_w0) * 0.5) * inv_a0;
-        self.a1 = (-2.0 * cos_w0) * inv_a0;
-        self.a2 = (1.0 - alpha) * inv_a0;
-        self.z1 = 0.0;
-        self.z2 = 0.0;
-    }
-
-    #[inline]
-    fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        let z1 = self.b1 * x - self.a1 * y + self.z2;
-        let z2 = self.b2 * x - self.a2 * y;
-        self.z1 = if z1.abs() < 1e-20 || !z1.is_finite() { 0.0 } else { z1 };
-        self.z2 = if z2.abs() < 1e-20 || !z2.is_finite() { 0.0 } else { z2 };
-        y
-    }
-}
+use crate::audio::biquad::Biquad;
 
 #[derive(Clone, Copy)]
 struct StudioVoice {
@@ -130,7 +80,7 @@ struct StudioVoice {
     // Subtle deterministic per-hit brightness/pan variation for anti-machine-gun hats
     variation: f32,
     pan: f32,
-    hp_l: TwoPoleHp,
+    hp_l: Biquad,
     lp_l: OnePoleLp,
     age: u64,
 }
@@ -158,7 +108,7 @@ impl StudioVoice {
             last_env: 0.0,
             variation: 0.0,
             pan: 0.0,
-            hp_l: TwoPoleHp::new(),
+            hp_l: Biquad::identity(),
             lp_l: OnePoleLp::new(),
             age: 0,
         }
@@ -261,30 +211,36 @@ impl Studio808Synth {
             match note {
                 38 | 40 => {
                     // Tight woody trap snare crack
-                    v.hp_l.set_highpass(2_600.0, 0.85, sr);
+                    v.hp_l.reset();
+                    v.hp_l.set_highpass(sr, 2_600.0, 0.85);
                     v.pan = 0.0;
                 }
                 39 => {
                     // Crisp trap clap mid-high focus
-                    v.hp_l.set_highpass(2_000.0, 1.15, sr);
+                    v.hp_l.reset();
+                    v.hp_l.set_highpass(sr, 2_000.0, 1.15);
                     v.pan = variation * 0.14;
                 }
                 42 | 44 => {
                     // Silky modern closed hat (subtle width + velocity variation)
-                    v.hp_l.set_highpass(8_800.0 + variation * 350.0, 0.85, sr);
+                    v.hp_l.reset();
+                    v.hp_l.set_highpass(sr, 8_800.0 + variation * 350.0, 0.85);
                     v.pan = 0.16 + variation * 0.08;
                 }
                 46 => {
                     // Open hat
-                    v.hp_l.set_highpass(7_600.0, 0.85, sr);
+                    v.hp_l.reset();
+                    v.hp_l.set_highpass(sr, 7_600.0, 0.85);
                     v.pan = 0.22;
                 }
                 49 | 57 => {
-                    v.hp_l.set_highpass(3_800.0, 0.707, sr);
+                    v.hp_l.reset();
+                    v.hp_l.set_highpass(sr, 3_800.0, 0.707);
                     v.pan = -0.18;
                 }
                 54 | 70 => {
-                    v.hp_l.set_highpass(5_200.0, 0.8, sr);
+                    v.hp_l.reset();
+                    v.hp_l.set_highpass(sr, 5_200.0, 0.8);
                     v.pan = -0.20 + variation * 0.12;
                 }
                 _ => {

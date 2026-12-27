@@ -342,159 +342,13 @@ pub struct TrackFxUpdate {
     pub config: RtFxChainConfig,
 }
 
-// ---------------------------------------------------------------------------
-// Biquad Filter (Direct Form II Transposed)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1: f32,
-    z2: f32,
-}
-
-impl Biquad {
-    fn identity() -> Self {
-        Self {
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.z1 = 0.0;
-        self.z2 = 0.0;
-    }
-
-    #[inline]
-    fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        let z1 = self.b1 * x - self.a1 * y + self.z2;
-        let z2 = self.b2 * x - self.a2 * y;
-        self.z1 = if z1.abs() < 1e-20 { 0.0 } else { z1 };
-        self.z2 = if z2.abs() < 1e-20 { 0.0 } else { z2 };
-        y
-    }
-
-    fn set_low_shelf(&mut self, sr: f32, freq: f32, gain_db: f32) {
-        let a = 10.0f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * (freq / sr.max(1.0)).clamp(0.0005, 0.45);
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / 2.0 * ((a + 1.0 / a) * (1.0 / 0.707 - 1.0) + 2.0).max(0.0).sqrt();
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-
-        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-        let inv_a0 = 1.0 / a0.max(1e-6);
-
-        self.b0 = (a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) * inv_a0;
-        self.b1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0)) * inv_a0;
-        self.b2 = (a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) * inv_a0;
-        self.a1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cos_w0)) * inv_a0;
-        self.a2 = ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
-    }
-
-    fn set_peaking(&mut self, sr: f32, freq: f32, q: f32, gain_db: f32) {
-        let a = 10.0f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * (freq / sr.max(1.0)).clamp(0.0005, 0.45);
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q.max(0.1));
-
-        let a0 = 1.0 + alpha / a;
-        let inv_a0 = 1.0 / a0.max(1e-6);
-
-        self.b0 = (1.0 + alpha * a) * inv_a0;
-        self.b1 = (-2.0 * cos_w0) * inv_a0;
-        self.b2 = (1.0 - alpha * a) * inv_a0;
-        self.a1 = (-2.0 * cos_w0) * inv_a0;
-        self.a2 = (1.0 - alpha / a) * inv_a0;
-    }
-
-    fn set_high_shelf(&mut self, sr: f32, freq: f32, gain_db: f32) {
-        let a = 10.0f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * (freq / sr.max(1.0)).clamp(0.0005, 0.45);
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / 2.0 * ((a + 1.0 / a) * (1.0 / 0.707 - 1.0) + 2.0).max(0.0).sqrt();
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-
-        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-        let inv_a0 = 1.0 / a0.max(1e-6);
-
-        self.b0 = (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) * inv_a0;
-        self.b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)) * inv_a0;
-        self.b2 = (a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) * inv_a0;
-        self.a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)) * inv_a0;
-        self.a2 = ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
-    }
-
-    fn set_lowpass(&mut self, sr: f32, freq: f32, q: f32) {
-        let w0 = 2.0 * PI * (freq / sr.max(1.0)).clamp(0.0005, 0.45);
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q.max(0.1));
-        let a0 = 1.0 + alpha;
-        let inv_a0 = 1.0 / a0.max(1e-6);
-
-        self.b0 = ((1.0 - cos_w0) * 0.5) * inv_a0;
-        self.b1 = (1.0 - cos_w0) * inv_a0;
-        self.b2 = ((1.0 - cos_w0) * 0.5) * inv_a0;
-        self.a1 = (-2.0 * cos_w0) * inv_a0;
-        self.a2 = (1.0 - alpha) * inv_a0;
-    }
-
-    fn set_highpass(&mut self, sr: f32, freq: f32, q: f32) {
-        let w0 = 2.0 * PI * (freq / sr.max(1.0)).clamp(0.0005, 0.45);
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q.max(0.1));
-        let a0 = 1.0 + alpha;
-        let inv_a0 = 1.0 / a0.max(1e-6);
-
-        self.b0 = ((1.0 + cos_w0) * 0.5) * inv_a0;
-        self.b1 = (-(1.0 + cos_w0)) * inv_a0;
-        self.b2 = ((1.0 + cos_w0) * 0.5) * inv_a0;
-        self.a1 = (-2.0 * cos_w0) * inv_a0;
-        self.a2 = (1.0 - alpha) * inv_a0;
-    }
-
-    /// Constant 0 dB peak gain band-pass filter (RBJ Audio EQ Cookbook).
-    fn set_bandpass(&mut self, sr: f32, freq: f32, q: f32) {
-        let w0 = 2.0 * PI * (freq / sr.max(1.0)).clamp(0.0005, 0.45);
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q.max(0.1));
-        let a0 = 1.0 + alpha;
-        let inv_a0 = 1.0 / a0.max(1e-6);
-
-        self.b0 = alpha * inv_a0;
-        self.b1 = 0.0;
-        self.b2 = -alpha * inv_a0;
-        self.a1 = (-2.0 * cos_w0) * inv_a0;
-        self.a2 = (1.0 - alpha) * inv_a0;
-    }
-}
+use crate::audio::biquad::{flush_denormal, Biquad};
 
 // ---------------------------------------------------------------------------
 // Long Stereo Delay Line (supports both Classic Delay and BPM-Synced Ping-Pong)
 // ---------------------------------------------------------------------------
 
 const LONG_DELAY_SAMPLES: usize = 144_000; // 3.0s at 48 kHz (covers 1/2-note at 40 BPM)
-
-#[inline]
-fn flush_denormal(x: f32) -> f32 {
-    if x.abs() < 1e-20 || !x.is_finite() {
-        0.0
-    } else {
-        x
-    }
-}
 
 #[inline]
 fn one_pole_coeff(time_secs: f32, sr: f32) -> f32 {
@@ -986,13 +840,6 @@ impl ConcertHallBus {
             tail_active: false,
             silent_blocks: 0,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn clear(&mut self) {
-        self.reverb.clear();
-        self.tail_active = false;
-        self.silent_blocks = 0;
     }
 
     /// Processes stereo send buffers in-place into wet-only Concert Hall return samples.
@@ -1913,20 +1760,6 @@ impl TrackFxChain {
 
     pub fn set_params(&mut self, params: &FxParams, sample_rate: f32) {
         self.set_config(params.to_rt_config(), sample_rate);
-    }
-
-    pub fn reset_tails(&mut self) {
-        for d in &mut self.delay_pool {
-            d.clear();
-        }
-        self.delay_owners = [None; 2];
-        for r in &mut self.reverb_pool {
-            r.clear();
-        }
-        self.reverb_owners = [None; 2];
-        for dsp in &mut self.slot_dsps {
-            dsp.reset();
-        }
     }
 
     #[inline]

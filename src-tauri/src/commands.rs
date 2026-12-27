@@ -2,7 +2,7 @@
 //! and the in-app SoundPack plugin installer.
 
 use crate::audio::{
-    analysis::{analyze_audio_file, SongAnalysisResult, TranscribedNote},
+    analysis::TranscribedNote,
     clips::ScheduledAudioClipInput,
     export::{export_project_to_mp3, ExportResult, MixdownRequest},
     fx::FxParams,
@@ -132,11 +132,6 @@ pub fn audio_note_off(channel: u8, note: u8, engine: State<'_, AudioEngine>) {
 }
 
 #[tauri::command]
-pub fn audio_all_notes_off(engine: State<'_, AudioEngine>) {
-    engine.all_notes_off();
-}
-
-#[tauri::command]
 pub fn sequencer_sync_notes(notes: Vec<ScheduledNote>, engine: State<'_, AudioEngine>) {
     engine.sync_sequencer_notes(notes);
 }
@@ -150,28 +145,8 @@ pub fn sequencer_sync_controls(
 }
 
 #[tauri::command]
-pub fn audio_get_soundfont_status(engine: State<'_, AudioEngine>) -> SoundFontStatus {
-    engine.soundfont_status()
-}
-
-#[tauri::command]
 pub fn audio_list_soundfont_presets(engine: State<'_, AudioEngine>) -> Vec<SoundFontPresetInfo> {
     engine.soundfont_presets()
-}
-
-#[tauri::command]
-pub async fn audio_load_soundfont(
-    path: String,
-    app: AppHandle,
-) -> Result<SoundFontStatus, String> {
-    let sf_path = PathBuf::from(path);
-    validate_extension(&sf_path, &["sf2"], "SoundFont")?;
-    tokio::task::spawn_blocking(move || {
-        let engine = app.state::<AudioEngine>();
-        engine.load_soundfont_path(&sf_path)
-    })
-    .await
-    .map_err(|e| format!("SoundFont loader worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -711,13 +686,6 @@ pub async fn song_import_cancel_ai_midi_install(
 ) -> Result<(), String> {
     manager.cancel_async().await;
     Ok(())
-}
-
-#[tauri::command]
-pub async fn analyze_song_track(path: String) -> Result<SongAnalysisResult, String> {
-    tokio::task::spawn_blocking(move || analyze_audio_file(&PathBuf::from(path)))
-        .await
-        .map_err(|e| format!("Audio analysis worker failed: {e}"))?
 }
 
 #[tauri::command]

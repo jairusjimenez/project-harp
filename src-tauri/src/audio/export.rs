@@ -128,6 +128,7 @@ fn compute_song_end_beat(tracks: &[MixdownTrack], bpm: f32, any_solo: bool) -> f
 }
 
 /// Renders the complete multi-track mixdown deterministically to a 16-bit stereo PCM `.wav` file.
+#[cfg(test)]
 pub fn render_mixdown_to_wav(
     request: &MixdownRequest,
     soundfont: Option<Arc<SoundFont>>,
@@ -147,6 +148,7 @@ pub fn render_mixdown_to_wav(
 
 /// Renders the complete multi-track mixdown using an optional 2-tier `StretchCache`
 /// so already-stretched stems are reused without re-running `timestretch`.
+#[cfg(test)]
 pub fn render_mixdown_to_wav_with_cache(
     request: &MixdownRequest,
     soundfont: Option<Arc<SoundFont>>,

@@ -9,7 +9,6 @@
 use crate::audio::analysis::TranscribedNote;
 use crate::audio::clips::load_wav_mono;
 use std::collections::HashMap;
-use std::f32::consts::PI;
 use std::path::Path;
 
 const HOP_SECS: f64 = 0.020; // 20 ms hop
@@ -38,70 +37,7 @@ pub struct SubBandTransientPeak {
     pub is_long_cymbal: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1: f32,
-    z2: f32,
-}
-
-impl Biquad {
-    fn lowpass(cutoff_hz: f32, sample_rate: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
-        let fc = cutoff_hz.clamp(20.0, sr * 0.45);
-        let w0 = 2.0 * PI * fc / sr;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / std::f32::consts::SQRT_2; // Butterworth Q = 0.7071
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: ((1.0 - cos_w0) * 0.5) / a0,
-            b1: (1.0 - cos_w0) / a0,
-            b2: ((1.0 - cos_w0) * 0.5) / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn highpass(cutoff_hz: f32, sample_rate: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
-        let fc = cutoff_hz.clamp(20.0, sr * 0.45);
-        let w0 = 2.0 * PI * fc / sr;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / std::f32::consts::SQRT_2;
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: ((1.0 + cos_w0) * 0.5) / a0,
-            b1: -(1.0 + cos_w0) / a0,
-            b2: ((1.0 + cos_w0) * 0.5) / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    #[inline]
-    fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        if y.is_finite() {
-            y
-        } else {
-            self.z1 = 0.0;
-            self.z2 = 0.0;
-            0.0
-        }
-    }
-}
+use crate::audio::biquad::Biquad;
 
 /// 4-band RMS loudness contour sampled at 20 ms frames and normalized by per-band p95.
 #[derive(Debug, Clone)]
@@ -164,9 +100,9 @@ impl AudioDynamicsEnvelope {
         let mut high = Vec::with_capacity(num_frames);
         let mut full = Vec::with_capacity(num_frames);
 
-        let mut lp = Biquad::lowpass(200.0, sr as f32);
-        let mut lp_mid = Biquad::lowpass(2500.0, sr as f32);
-        let mut hp = Biquad::highpass(2500.0, sr as f32);
+        let mut lp = Biquad::butterworth_lowpass(200.0, sr as f32);
+        let mut lp_mid = Biquad::butterworth_lowpass(2500.0, sr as f32);
+        let mut hp = Biquad::butterworth_highpass(2500.0, sr as f32);
 
         for chunk in samples.chunks(hop) {
             let mut sum_low = 0.0f64;
@@ -878,6 +814,7 @@ pub fn generate_cc11_expression_curve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
     use crate::audio::analysis::TranscribedNote;
 
     #[test]

@@ -17,7 +17,7 @@ use project_harp_lib::audio::dynamics::{AudioDynamicsEnvelope, StemDynamicsMap};
 use project_harp_lib::audio::export::{
     render_mixdown_to_wav_with_sfz, MixdownRequest, MixdownTrack,
 };
-use project_harp_lib::audio::fx::{FxEffectType, FxParams, FxSlot};
+use project_harp_lib::audio::fx::FxParams;
 use project_harp_lib::audio::sequencer::{ScheduledControlEvent, ScheduledNote};
 use project_harp_lib::audio::sfz::SfzRegistry;
 use project_harp_lib::audio::stem_midi::{
@@ -29,13 +29,17 @@ use project_harp_lib::audio::stem_scorer::{
     PREVIEW_SAMPLE_RATE,
 };
 use project_harp_lib::audio::studio_synth::{
-    HARP_STUDIO_SYNTH_BANK, STUDIO_808_BASS_PROGRAM, STUDIO_TRAP_DRUMS_PROGRAM,
+    HARP_STUDIO_SYNTH_BANK, STUDIO_TRAP_DRUMS_PROGRAM,
 };
 use project_harp_lib::midi_import::{
-    apply_installed_sfz_routing, enhance_ai_midi_tracks_with_stems, fuse_guitar_transcriptions,
-    fuse_hybrid_drums_with_env, parse_midi_file, MidiPostProcessOptions, ParsedMidiTrack,
+    apply_installed_sfz_routing, build_base_fx_params, enhance_ai_midi_tracks_with_stems,
+    fuse_guitar_transcriptions, fuse_hybrid_drums_with_env, parse_midi_file,
+    MidiPostProcessOptions, ParsedMidiTrack,
 };
-use project_harp_lib::stems::{clamp_smart_hybrid_threshold, select_primary_stem_midi_track};
+use project_harp_lib::stems::{
+    build_bass_track_from_stem, clamp_smart_hybrid_threshold, remap_melodic_stem_tracks,
+    select_primary_stem_midi_track,
+};
 use project_harp_lib::sfz_packs::{
     install_sfz_pack_to_dir, list_installed_sfz_instrument_ids, list_sfz_packs_in_dir,
     resolve_sfz_instrument, SfzPackQuality, SfzPackStatus,
@@ -86,82 +90,10 @@ struct BenchSummary {
     tracks: Vec<TrackSummary>,
 }
 
-fn slot(id: &str, effect: FxEffectType, mix: u8, p1: u8, p2: u8, p3: u8) -> FxSlot {
-    FxSlot {
-        id: id.to_string(),
-        effect,
-        enabled: true,
-        mix,
-        param1: p1,
-        param2: p2,
-        param3: p3,
-    }
-}
-
 fn fx_from_preset_id(preset_id: Option<&str>) -> FxParams {
-    let slots = match preset_id {
-        Some("trap-808-drums") => vec![
-            slot("s1", FxEffectType::Saturator, 70, 32, 48, 54),
-            slot("s2", FxEffectType::Compressor, 100, 58, 50, 50),
-            slot("s3", FxEffectType::Reverb, 12, 28, 46, 50),
-        ],
-        Some("cinematic-drums") => vec![
-            slot("s1", FxEffectType::Saturator, 90, 42, 74, 52),
-            slot("s2", FxEffectType::Compressor, 100, 68, 50, 50),
-            slot("s3", FxEffectType::Reverb, 24, 50, 52, 50),
-        ],
-        Some("sub-bass-glue") => vec![
-            slot("s1", FxEffectType::Saturator, 100, 44, 62, 36),
-            slot("s2", FxEffectType::Filter, 100, 44, 18, 15),
-            slot("s3", FxEffectType::Compressor, 100, 58, 50, 50),
-        ],
-        Some("nylon-oud-pluck") => vec![
-            slot("s1", FxEffectType::Eq3, 100, 44, 54, 60),
-            slot("s2", FxEffectType::PingPongDelay, 8, 38, 24, 50),
-            slot("s3", FxEffectType::Reverb, 20, 40, 62, 50),
-        ],
-        Some("rock-lead-amp") => vec![
-            slot("s1", FxEffectType::GuitarAmp, 100, 52, 52, 42),
-            slot("s2", FxEffectType::Eq3, 100, 48, 48, 44),
-            slot("s3", FxEffectType::PingPongDelay, 18, 42, 30, 50),
-            slot("s4", FxEffectType::Reverb, 30, 66, 58, 50),
-        ],
-        Some("electric-bass-punch") => vec![
-            slot("s1", FxEffectType::Eq3, 100, 72, 42, 32),
-            slot("s2", FxEffectType::Saturator, 100, 32, 82, 32),
-            slot("s3", FxEffectType::Compressor, 100, 62, 50, 50),
-        ],
-        Some("orchestral-staccato") => vec![
-            slot("s1", FxEffectType::Eq3, 100, 48, 58, 60),
-            slot("s2", FxEffectType::Compressor, 100, 42, 50, 50),
-            slot("s3", FxEffectType::Reverb, 38, 68, 56, 50),
-            slot("s4", FxEffectType::StereoWidener, 100, 74, 50, 50),
-        ],
-        Some("cinematic-strings") => vec![
-            slot("s1", FxEffectType::Chorus, 28, 42, 24, 50),
-            slot("s2", FxEffectType::Reverb, 44, 74, 58, 50),
-            slot("s3", FxEffectType::StereoWidener, 100, 72, 50, 50),
-        ],
-        Some("epic-brass") => vec![
-            slot("s1", FxEffectType::Saturator, 80, 35, 32, 58),
-            slot("s2", FxEffectType::Compressor, 100, 50, 50, 50),
-            slot("s3", FxEffectType::Reverb, 36, 68, 52, 50),
-        ],
-        Some("warm-piano-hall") => vec![
-            slot("s1", FxEffectType::Eq3, 100, 54, 50, 46),
-            slot("s2", FxEffectType::Reverb, 32, 48, 38, 50),
-        ],
-        Some("lush-synth-space") => vec![
-            slot("s1", FxEffectType::Filter, 100, 78, 12, 15),
-            slot("s2", FxEffectType::Chorus, 30, 45, 28, 50),
-            slot("s3", FxEffectType::Reverb, 36, 58, 44, 50),
-        ],
-        _ => Vec::new(),
-    };
-    FxParams {
-        bypassed: false,
-        slots: Some(slots),
-        ..FxParams::default()
+    match preset_id {
+        Some(id) if !id.is_empty() => build_base_fx_params(id),
+        _ => FxParams::default(),
     }
 }
 
@@ -483,36 +415,7 @@ fn main() {
             bass_res.control_events.len()
         );
         if !bass_res.notes.is_empty() {
-            let (bank, program, name, fx_preset, vol) = if is_808_sub {
-                (
-                    HARP_STUDIO_SYNTH_BANK,
-                    STUDIO_808_BASS_PROGRAM,
-                    "808 Sub Bass",
-                    "sub-bass-glue",
-                    82,
-                )
-            } else if bass_res.is_picked {
-                (0, 34, "Picked Bass", "electric-bass-punch", 78)
-            } else {
-                (0, 33, "Finger Bass", "electric-bass-punch", 78)
-            };
-            collected_tracks.push(ParsedMidiTrack {
-                name: name.to_string(),
-                preset: "bass".to_string(),
-                is_drum: false,
-                bank,
-                program,
-                suggested_fx_preset: Some(fx_preset.to_string()),
-                suggested_fx_params: None,
-                sfz_instrument_id: None,
-                default_sidechain_duck: 0,
-                default_hall_send: 0,
-                source_stem: Some("bass".to_string()),
-                notes: bass_res.notes,
-                control_events: bass_res.control_events,
-                default_volume: vol,
-                default_pan: 0,
-            });
+            collected_tracks.push(build_bass_track_from_stem(bass_res));
         }
     }
 
@@ -547,56 +450,11 @@ fn main() {
             quantize_grid_beats: None,
         };
         if let Ok(parsed) = parse_midi_file(&mid_path, &parse_opts) {
-            let has_distorted_guitar_lead = stem_kind == "guitar"
-                && guitar_timbre == GuitarTimbre::DistortedElectric
-                && parsed.tracks.iter().any(|t| {
-                    !t.is_drum && matches!(t.program, 24..=31 | 56..=67 | 80..=81)
-                });
-            for mut tr in parsed.tracks {
-                if tr.is_drum || (stem_kind == "guitar" && tr.preset == "bass") {
-                    continue;
-                }
-                if has_distorted_guitar_lead {
-                    if matches!(tr.program, 24..=31 | 56..=67 | 80..=81) {
-                        tr.program = 30;
-                        tr.preset = "guitar".to_string();
-                        tr.name = "Rock Electric Guitar".to_string();
-                        tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
-                    } else {
-                        continue;
-                    }
-                } else if stem_kind == "guitar"
-                    && guitar_timbre == GuitarTimbre::AcousticNylon
-                    && matches!(tr.program, 0..=7 | 24..=25)
-                {
-                    tr.program = 24;
-                    tr.preset = "guitar".to_string();
-                    tr.name = "Nylon Guitar".to_string();
-                    tr.suggested_fx_preset = Some("nylon-oud-pluck".to_string());
-                } else if stem_kind == "guitar"
-                    && guitar_timbre == GuitarTimbre::CleanElectric
-                    && matches!(tr.program, 0..=7 | 24..=28)
-                {
-                    tr.program = 27;
-                    tr.preset = "guitar".to_string();
-                    tr.name = "Clean Electric Guitar".to_string();
-                    tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
-                } else if stem_kind == "guitar"
-                    && guitar_timbre == GuitarTimbre::DistortedElectric
-                    && matches!(tr.program, 0..=7 | 24..=31 | 56..=67 | 80..=81)
-                {
-                    tr.program = 30;
-                    tr.preset = "guitar".to_string();
-                    tr.name = "Rock Electric Guitar".to_string();
-                    tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
-                } else if stem_kind == "piano" && !tr.name.to_ascii_lowercase().contains("bell") {
-                    tr.name = format!("Piano / {}", tr.name);
-                } else if stem_kind == "vocals" {
-                    tr.name = format!("Lead / {}", tr.name);
-                }
-                tr.source_stem = Some(stem_kind.to_string());
-                collected_tracks.push(tr);
-            }
+            collected_tracks.extend(remap_melodic_stem_tracks(
+                stem_kind,
+                parsed.tracks,
+                guitar_timbre,
+            ));
         }
     }
 

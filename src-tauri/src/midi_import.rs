@@ -1387,8 +1387,6 @@ fn clean_plucked_guitar_notes(notes: Vec<TranscribedNote>, beats_per_sec: f64) -
     deduplicate_track_notes(filtered, dedup_beats)
 }
 
-fn _removed_melody_placeholder() {}
-
 fn is_rhythmic_staccato_strings(notes: &[TranscribedNote]) -> bool {
     if notes.len() < 8 {
         return false;
@@ -1483,6 +1481,7 @@ fn is_sustained_track(preset: &str, program: u8) -> bool {
 }
 
 /// Applies AI-only expressive & mix polish to transcribed MIDI tracks (without key filtering).
+#[cfg(test)]
 pub fn enhance_ai_midi_tracks(
     tracks: Vec<ParsedMidiTrack>,
     envelope: &AudioDynamicsEnvelope,
@@ -3622,6 +3621,7 @@ pub fn reinforce_drum_transients_from_stem(
 /// Fuses neural `ADTOF`, pure-Rust multi-band `drums.wav` hits, and optional `YourMT3+` hits
 /// into one clean groove, ensuring quiet verse drums are never dropped and stray acoustic
 /// toms are cleaned up when electronic/trap kit character is detected.
+#[cfg(test)]
 pub fn fuse_hybrid_drums(
     adtof_drums: &[TranscribedNote],
     rust_hybrid_drums: &[TranscribedNote],

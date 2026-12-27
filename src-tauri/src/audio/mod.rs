@@ -2,6 +2,7 @@
 //! Designed for Windows WASAPI today and Android (Oboe) / iOS (CoreAudio) for v1.0.
 
 pub mod analysis;
+pub mod biquad;
 pub mod clips;
 pub mod dynamics;
 pub mod export;

@@ -99,8 +99,8 @@ struct RamEntry {
 }
 
 enum CacheReadError {
-    Io(String),
-    Corrupt(String),
+    Io,
+    Corrupt,
 }
 
 /// 2-tier RAM + disk cache for pre-rendered stretched/transposed stems.
@@ -260,11 +260,11 @@ impl StretchCache {
                             self.insert_ram_if_epoch(key.clone(), entry.clone(), start_epoch);
                             return Ok(entry);
                         }
-                        Ok(_) | Err(CacheReadError::Corrupt(_)) => {
+                        Ok(_) | Err(CacheReadError::Corrupt) => {
                             // Corrupted or empty cache file — remove and re-render cleanly.
                             let _ = std::fs::remove_file(&wav_path);
                         }
-                        Err(CacheReadError::Io(_)) => {
+                        Err(CacheReadError::Io) => {
                             // Transient I/O / AV lock — do not delete a potentially valid cache file.
                         }
                     }
@@ -365,11 +365,11 @@ impl StretchCache {
                             applied_tempo,
                         },
                     )),
-                    Ok(_) | Err(CacheReadError::Corrupt(_)) => {
+                    Ok(_) | Err(CacheReadError::Corrupt) => {
                         let _ = std::fs::remove_file(&wav_path);
                         None
                     }
-                    Err(CacheReadError::Io(_)) => None,
+                    Err(CacheReadError::Io) => None,
                 }
             })
             .collect();
@@ -411,13 +411,8 @@ impl Default for StretchCache {
 
 fn read_cached_wav_f32_typed(path: &Path) -> Result<(Vec<f32>, u32), CacheReadError> {
     let mut reader = hound::WavReader::open(path).map_err(|e| match e {
-        hound::Error::IoError(io_err) => {
-            CacheReadError::Io(format!("Failed to open cached WAV {}: {io_err}", path.display()))
-        }
-        other => CacheReadError::Corrupt(format!(
-            "Corrupted cached WAV header {}: {other}",
-            path.display()
-        )),
+        hound::Error::IoError(_) => CacheReadError::Io,
+        _ => CacheReadError::Corrupt,
     })?;
     let spec = reader.spec();
     let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
@@ -426,43 +421,19 @@ fn read_cached_wav_f32_typed(path: &Path) -> Result<(Vec<f32>, u32), CacheReadEr
             .map(|res| res.map(|s| (s as f32 / 32_768.0).clamp(-1.0, 1.0)))
             .collect::<Result<Vec<f32>, _>>()
             .map_err(|e| match e {
-                hound::Error::IoError(io_err) => CacheReadError::Io(format!(
-                    "I/O error reading cached 16-bit WAV {}: {io_err}",
-                    path.display()
-                )),
-                other => CacheReadError::Corrupt(format!(
-                    "Corrupted cached 16-bit WAV {}: {other}",
-                    path.display()
-                )),
+                hound::Error::IoError(_) => CacheReadError::Io,
+                _ => CacheReadError::Corrupt,
             })?,
         (hound::SampleFormat::Float, 32) => reader
             .samples::<f32>()
             .collect::<Result<Vec<f32>, _>>()
             .map_err(|e| match e {
-                hound::Error::IoError(io_err) => CacheReadError::Io(format!(
-                    "I/O error reading cached WAV {}: {io_err}",
-                    path.display()
-                )),
-                other => CacheReadError::Corrupt(format!(
-                    "Corrupted cached WAV {}: {other}",
-                    path.display()
-                )),
+                hound::Error::IoError(_) => CacheReadError::Io,
+                _ => CacheReadError::Corrupt,
             })?,
-        _ => {
-            return Err(CacheReadError::Corrupt(format!(
-                "Unexpected cached WAV format ({:?}, {} bit)",
-                spec.sample_format, spec.bits_per_sample
-            )));
-        }
+        _ => return Err(CacheReadError::Corrupt),
     };
     Ok((samples, spec.sample_rate.max(1)))
-}
-
-/// Reads a 32-bit float mono WAV file from the disk cache via `hound`.
-pub fn read_cached_wav_f32(path: &Path) -> Result<(Vec<f32>, u32), String> {
-    read_cached_wav_f32_typed(path).map_err(|e| match e {
-        CacheReadError::Io(msg) | CacheReadError::Corrupt(msg) => msg,
-    })
 }
 
 /// Enforces an mtime-based LRU byte budget on `.wav` files in `cache_dir`,

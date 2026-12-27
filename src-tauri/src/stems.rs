@@ -3507,33 +3507,10 @@ async fn run_stem_guided_full_midi_pipeline(
             });
         }
         if !fused_notes.is_empty() {
-            let (bank, program, name, fx) = if rust_drums.is_electronic_trap {
-                (
-                    HARP_STUDIO_SYNTH_BANK,
-                    STUDIO_TRAP_DRUMS_PROGRAM,
-                    "Trap / 808 Drums",
-                    "trap-808-drums",
-                )
-            } else {
-                (128, 0, "Drum Kit", "cinematic-drums")
-            };
-            collected_tracks.push(ParsedMidiTrack {
-                name: name.to_string(),
-                preset: "drums".to_string(),
-                is_drum: true,
-                bank,
-                program,
-                suggested_fx_preset: Some(fx.to_string()),
-                suggested_fx_params: None,
-                sfz_instrument_id: None,
-                default_sidechain_duck: 0,
-                default_hall_send: 0,
-                source_stem: Some("drums".to_string()),
-                notes: fused_notes,
-                control_events: Vec::new(),
-                default_volume: 86,
-                default_pan: 0,
-            });
+            collected_tracks.push(build_drum_track_from_stem(
+                fused_notes,
+                rust_drums.is_electronic_trap,
+            ));
         }
     }
 
@@ -3647,61 +3624,11 @@ async fn run_stem_guided_full_midi_pipeline(
         if let Ok(Ok(parsed)) =
             tokio::task::spawn_blocking(move || parse_midi_file(&mid_path, &parse_opts)).await
         {
-            let has_distorted_guitar_lead = stem_kind == "guitar"
-                && guitar_timbre == GuitarTimbre::DistortedElectric
-                && parsed.tracks.iter().any(|t| {
-                    !t.is_drum && matches!(t.program, 24..=31 | 56..=67 | 80..=81)
-                });
-            let mut stem_tracks: Vec<ParsedMidiTrack> = Vec::new();
-            for mut tr in parsed.tracks {
-                // Drop stray drum bleed from melodic stems, and bass bleed from guitar stem
-                if tr.is_drum || (stem_kind == "guitar" && tr.preset == "bass") {
-                    continue;
-                }
-                // On distorted electric guitar stems, YourMT3+ often labels singing legato lead solos
-                // as Trumpet/Brass (56..=63) or Alto/Soprano Sax (64..=67) and leaks orchestral bleed.
-                if has_distorted_guitar_lead {
-                    if matches!(tr.program, 24..=31 | 56..=67 | 80..=81) {
-                        tr.program = 30;
-                        tr.preset = "guitar".to_string();
-                        tr.name = "Rock Electric Guitar".to_string();
-                        tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
-                    } else {
-                        continue;
-                    }
-                } else if stem_kind == "guitar"
-                    && guitar_timbre == GuitarTimbre::AcousticNylon
-                    && matches!(tr.program, 0..=7 | 24..=25)
-                {
-                    tr.program = 24;
-                    tr.preset = "guitar".to_string();
-                    tr.name = "Nylon Guitar".to_string();
-                    tr.suggested_fx_preset = Some("nylon-oud-pluck".to_string());
-                } else if stem_kind == "guitar"
-                    && guitar_timbre == GuitarTimbre::CleanElectric
-                    && matches!(tr.program, 0..=7 | 24..=28)
-                {
-                    tr.program = 27;
-                    tr.preset = "guitar".to_string();
-                    tr.name = "Clean Electric Guitar".to_string();
-                    tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
-                } else if stem_kind == "guitar"
-                    && guitar_timbre == GuitarTimbre::DistortedElectric
-                    && matches!(tr.program, 0..=7 | 24..=31 | 64..=67 | 80..=81)
-                {
-                    tr.program = 30;
-                    tr.preset = "guitar".to_string();
-                    tr.name = "Rock Electric Guitar".to_string();
-                    tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
-                } else if stem_kind == "piano" && !tr.name.to_ascii_lowercase().contains("bell") {
-                    tr.name = format!("Piano / {}", tr.name);
-                } else if stem_kind == "vocals" {
-                    tr.name = format!("Lead / {}", tr.name);
-                }
-                tr.source_stem = Some(stem_kind.to_string());
-                stem_tracks.push(tr);
-            }
-            collected_tracks.extend(stem_tracks);
+            collected_tracks.extend(remap_melodic_stem_tracks(
+                stem_kind,
+                parsed.tracks,
+                guitar_timbre,
+            ));
         }
     }
 
@@ -5073,47 +5000,11 @@ async fn evaluate_smart_hybrid_stems_in_place(
                             })
                             .await
                             {
-                                let has_distorted_guitar_lead = kind == "guitar"
-                                    && guitar_timbre == GuitarTimbre::DistortedElectric
-                                    && parsed.tracks.iter().any(|t| {
-                                        !t.is_drum
-                                            && matches!(t.program, 24..=31 | 56..=67 | 80..=81)
-                                    });
-                                for mut tr in parsed.tracks {
-                                    if tr.is_drum || (kind == "guitar" && tr.preset == "bass") {
-                                        continue;
-                                    }
-                                    if has_distorted_guitar_lead {
-                                        if matches!(tr.program, 24..=31 | 56..=67 | 80..=81) {
-                                            tr.program = 30;
-                                            tr.preset = "guitar".to_string();
-                                            tr.name = "Rock Electric Guitar".to_string();
-                                            tr.suggested_fx_preset =
-                                                Some("rock-lead-amp".to_string());
-                                        } else {
-                                            continue;
-                                        }
-                                    } else if kind == "guitar"
-                                        && guitar_timbre == GuitarTimbre::AcousticNylon
-                                        && matches!(tr.program, 0..=7 | 24..=25)
-                                    {
-                                        tr.program = 24;
-                                        tr.preset = "guitar".to_string();
-                                        tr.name = "Nylon Guitar".to_string();
-                                        tr.suggested_fx_preset =
-                                            Some("nylon-oud-pluck".to_string());
-                                    } else if kind == "guitar"
-                                        && guitar_timbre == GuitarTimbre::CleanElectric
-                                        && matches!(tr.program, 0..=7 | 24..=28)
-                                    {
-                                        tr.program = 27;
-                                        tr.preset = "guitar".to_string();
-                                        tr.name = "Clean Electric Guitar".to_string();
-                                        tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
-                                    }
-                                    tr.source_stem = Some(kind.to_string());
-                                    collected_tracks.push(tr);
-                                }
+                                collected_tracks.extend(remap_melodic_stem_tracks(
+                                    kind,
+                                    parsed.tracks,
+                                    guitar_timbre,
+                                ));
                             }
                             continue;
                         } else if manager.is_cancelled() {
@@ -5315,7 +5206,104 @@ async fn evaluate_smart_hybrid_stems_in_place(
     Ok(engine_parts.join(" + "))
 }
 
-fn build_bass_track_from_stem(bass_res: BassStemTranscription) -> ParsedMidiTrack {
+pub fn build_drum_track_from_stem(
+    notes: Vec<TranscribedNote>,
+    is_electronic_trap: bool,
+) -> ParsedMidiTrack {
+    let (bank, program, name, fx) = if is_electronic_trap {
+        (
+            HARP_STUDIO_SYNTH_BANK,
+            STUDIO_TRAP_DRUMS_PROGRAM,
+            "Trap / 808 Drums",
+            "trap-808-drums",
+        )
+    } else {
+        (128, 0, "Drum Kit", "cinematic-drums")
+    };
+    ParsedMidiTrack {
+        name: name.to_string(),
+        preset: "drums".to_string(),
+        is_drum: true,
+        bank,
+        program,
+        suggested_fx_preset: Some(fx.to_string()),
+        suggested_fx_params: None,
+        sfz_instrument_id: None,
+        default_sidechain_duck: 0,
+        default_hall_send: 0,
+        source_stem: Some("drums".to_string()),
+        notes,
+        control_events: Vec::new(),
+        default_volume: 86,
+        default_pan: 0,
+    }
+}
+
+/// Shared melodic stem remapping used across Full MIDI, Smart Hybrid, and offline benchmarks
+/// so guitar timbre classification, brass-bleed suppression, and stem labeling never drift.
+pub fn remap_melodic_stem_tracks(
+    stem_kind: &str,
+    tracks: Vec<ParsedMidiTrack>,
+    guitar_timbre: GuitarTimbre,
+) -> Vec<ParsedMidiTrack> {
+    let has_distorted_guitar_lead = stem_kind == "guitar"
+        && guitar_timbre == GuitarTimbre::DistortedElectric
+        && tracks
+            .iter()
+            .any(|t| !t.is_drum && matches!(t.program, 24..=31 | 56..=67 | 80..=81));
+    let mut out = Vec::with_capacity(tracks.len());
+    for mut tr in tracks {
+        // Drop stray drum bleed from melodic stems, and bass bleed from guitar stem
+        if tr.is_drum || (stem_kind == "guitar" && tr.preset == "bass") {
+            continue;
+        }
+        // On distorted electric guitar stems, YourMT3+ often labels singing legato lead solos
+        // as Trumpet/Brass (56..=63) or Alto/Soprano Sax (64..=67) and leaks orchestral bleed.
+        if has_distorted_guitar_lead {
+            if matches!(tr.program, 24..=31 | 56..=67 | 80..=81) {
+                tr.program = 30;
+                tr.preset = "guitar".to_string();
+                tr.name = "Rock Electric Guitar".to_string();
+                tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
+            } else {
+                continue;
+            }
+        } else if stem_kind == "guitar"
+            && guitar_timbre == GuitarTimbre::AcousticNylon
+            && matches!(tr.program, 0..=7 | 24..=25)
+        {
+            tr.program = 24;
+            tr.preset = "guitar".to_string();
+            tr.name = "Nylon Guitar".to_string();
+            tr.suggested_fx_preset = Some("nylon-oud-pluck".to_string());
+        } else if stem_kind == "guitar"
+            && guitar_timbre == GuitarTimbre::CleanElectric
+            && matches!(tr.program, 0..=7 | 24..=28)
+        {
+            tr.program = 27;
+            tr.preset = "guitar".to_string();
+            tr.name = "Clean Electric Guitar".to_string();
+            tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
+        } else if stem_kind == "guitar"
+            && guitar_timbre == GuitarTimbre::DistortedElectric
+            && matches!(tr.program, 0..=7 | 24..=31 | 56..=67 | 80..=81)
+        {
+            tr.program = 30;
+            tr.preset = "guitar".to_string();
+            tr.name = "Rock Electric Guitar".to_string();
+            tr.suggested_fx_preset = Some("rock-lead-amp".to_string());
+        } else if stem_kind == "piano" && !tr.name.to_ascii_lowercase().contains("bell") {
+            tr.name = format!("Piano / {}", tr.name);
+        } else if stem_kind == "vocals" {
+            tr.name = format!("Lead / {}", tr.name);
+        }
+        tr.source_stem = Some(stem_kind.to_string());
+        out.push(tr);
+    }
+    out
+}
+
+pub fn build_bass_track_from_stem(bass_res: BassStemTranscription) -> ParsedMidiTrack {
     let (bank, program, name, fx_preset, default_volume) = if bass_res.is_808_sub {
         (
             HARP_STUDIO_SYNTH_BANK,

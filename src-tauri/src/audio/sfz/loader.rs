@@ -172,12 +172,6 @@ impl SfzRegistry {
         before.saturating_sub(guard.len())
     }
 
-    pub fn invalidate(&self, id: &str) {
-        if let Ok(mut guard) = self.cache.write() {
-            guard.remove(id);
-        }
-    }
-
     pub fn invalidate_pack(&self, pack_id: &str) -> usize {
         let Ok(mut guard) = self.cache.write() else {
             return 0;

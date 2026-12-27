@@ -14,6 +14,7 @@ pub mod sequencer;
 pub mod sfz;
 pub mod soundfont;
 pub mod stem_midi;
+pub mod stem_scorer;
 pub mod stretch_cache;
 pub mod studio_synth;
 pub mod synth;

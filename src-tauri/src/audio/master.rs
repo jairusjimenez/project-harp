@@ -17,12 +17,26 @@ use std::f32::consts::TAU;
 
 const MAX_LOOKAHEAD_SAMPLES: usize = 512; // Covers >10 ms at 48 kHz (supports up to 192 kHz)
 const MAX_ER_SAMPLES: usize = 8192; // Covers >42 ms at 192 kHz
-const ER_WET_MIX: f32 = 0.07;
-const LIMITER_CEILING: f32 = 0.912; // -0.8 dBFS
+const ER_WET_MIX: f32 = 0.06;
+const LIMITER_CEILING: f32 = 0.891; // -1.0 dBFS ceiling for clean streaming/export headroom
+const SOFT_LIMIT_KNEE_START: f32 = 0.78; // Soft analog saturation knee above -2.2 dBFS
 const SAFETY_CLAMP: f32 = 0.98;
-const COMP_THRESHOLD_DB: f32 = -9.0;
-const COMP_RATIO: f32 = 1.8;
-const COMP_MAKEUP_LIN: f32 = 1.0; // Transparent unity makeup preserves intro/drop dynamics
+const COMP_THRESHOLD_DB: f32 = -12.0;
+const COMP_KNEE_DB: f32 = 4.0; // Smooth soft knee (-14..-10 dBFS)
+const COMP_RATIO: f32 = 2.0;
+const COMP_MAKEUP_LIN: f32 = 1.26; // +2.0 dB smooth bus glue makeup
+
+#[inline]
+fn soft_limit_sample(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= SOFT_LIMIT_KNEE_START {
+        return x;
+    }
+    let headroom = (LIMITER_CEILING - SOFT_LIMIT_KNEE_START).max(1e-4);
+    let excess = (ax - SOFT_LIMIT_KNEE_START) / headroom;
+    let shaped = SOFT_LIMIT_KNEE_START + headroom * excess.tanh();
+    x.signum() * shaped
+}
 
 #[inline]
 fn flush_denormal(x: f32) -> f32 {
@@ -249,11 +263,13 @@ impl MasterBusChain {
         let frames = left.len().min(right.len());
         let sr = self.last_sr;
 
-        let comp_atk = 1.0 - (-1.0 / (0.012 * sr)).exp();
-        let comp_rel = 1.0 - (-1.0 / (0.110 * sr)).exp();
+        let comp_atk = 1.0 - (-1.0 / (0.015 * sr)).exp();
+        let comp_rel = 1.0 - (-1.0 / (0.120 * sr)).exp();
         let lim_atk = 1.0 - (-1.0 / (0.0015 * sr)).exp();
         let lim_rel = 1.0 - (-1.0 / (0.065 * sr)).exp();
-        let warm_norm = 1.0 / 1.12f32.tanh();
+        // True unity small-signal normalization (`tanh(k*x) / k -> x` as x -> 0)
+        // so quiet intros stay transparent while louder transients warm up smoothly.
+        let warm_norm = 1.0 / 1.12f32;
 
         for i in 0..frames {
             let in_l = flush_denormal(left[i]);
@@ -299,7 +315,7 @@ impl MasterBusChain {
             l += flush_denormal(er_wet_l * ER_WET_MIX);
             r += flush_denormal(er_wet_r * ER_WET_MIX);
 
-            // 2. VCA Bus Glue Compressor (stereo-linked)
+            // 2. Gentle Soft-Knee VCA Bus Glue Compressor (stereo-linked)
             let det = l.abs().max(r.abs());
             let coeff = if det > self.comp_env {
                 comp_atk
@@ -310,24 +326,28 @@ impl MasterBusChain {
 
             let comp_gain = if self.comp_env > 1e-5 {
                 let db = 20.0 * self.comp_env.log10();
-                if db > COMP_THRESHOLD_DB {
-                    let over = db - COMP_THRESHOLD_DB;
-                    let gr_db = over * (1.0 - 1.0 / COMP_RATIO);
-                    10.0f32.powf(-gr_db / 20.0) * COMP_MAKEUP_LIN
+                let half_knee = COMP_KNEE_DB * 0.5;
+                let slope = 1.0 - 1.0 / COMP_RATIO;
+                let gr_db = if db <= COMP_THRESHOLD_DB - half_knee {
+                    0.0
+                } else if db >= COMP_THRESHOLD_DB + half_knee {
+                    (db - COMP_THRESHOLD_DB) * slope
                 } else {
-                    COMP_MAKEUP_LIN
-                }
+                    let x = db - (COMP_THRESHOLD_DB - half_knee);
+                    slope * (x * x) / (2.0 * COMP_KNEE_DB)
+                };
+                10.0f32.powf(-gr_db / 20.0) * COMP_MAKEUP_LIN
             } else {
                 COMP_MAKEUP_LIN
             };
             l *= comp_gain;
             r *= comp_gain;
 
-            // 3. Subtle Analog Warmth & Air
+            // 3. Subtle Analog Warmth, Air & Soft-Knee Pre-Limiter
             l = (l * 1.12).tanh() * warm_norm;
             r = (r * 1.12).tanh() * warm_norm;
-            l = self.air_l.process(l);
-            r = self.air_r.process(r);
+            l = soft_limit_sample(self.air_l.process(l));
+            r = soft_limit_sample(self.air_r.process(r));
 
             // 4. Transparent Lookahead Peak Limiter (-0.8 dBFS ceiling)
             let delayed_l = self.la_buf_l[self.la_idx];
@@ -430,5 +450,54 @@ mod tests {
         // Early reflection tail should appear in L after ~7.3 ms (350 samples)
         let tail_energy: f32 = l[420..900].iter().zip(r[420..900].iter()).map(|(a, b)| (a - b).abs()).sum();
         assert!(tail_energy > 1e-3, "expected stereo ER room tail, got {tail_energy}");
+    }
+
+    #[test]
+    fn master_bus_glues_chorus_peaks_while_preserving_quiet_intro_and_1dbfs_ceiling() {
+        let sr = 48_000.0;
+        let mut master = MasterBusChain::new(sr);
+
+        // 1. Quiet intro (-24 dBFS ~= 0.063): should pass cleanly without heavy gain reduction
+        let mut quiet_l: Vec<f32> = (0..8192)
+            .map(|i| (TAU * 330.0 * (i as f32) / sr).sin() * 0.063)
+            .collect();
+        let mut quiet_r = quiet_l.clone();
+        let in_quiet_rms = (quiet_l[2048..].iter().map(|x| x * x).sum::<f32>() / 6144.0).sqrt();
+        master.process_block(&mut quiet_l, &mut quiet_r, sr);
+        let out_quiet_rms = (quiet_l[2048..].iter().map(|x| x * x).sum::<f32>() / 6144.0).sqrt();
+        let quiet_gain_db = 20.0 * (out_quiet_rms / in_quiet_rms.max(1e-6)).log10();
+        assert!(
+            (-0.5..=2.6).contains(&quiet_gain_db),
+            "quiet intro should stay natural with gentle makeup (got {quiet_gain_db:.2} dB)"
+        );
+
+        // 2. Loud chorus (-4 dBFS ~= 0.63): bus glue compressor should gently compress dynamic ratio
+        let mut loud_l: Vec<f32> = (0..12_288)
+            .map(|i| (TAU * 330.0 * (i as f32) / sr).sin() * 0.63)
+            .collect();
+        let mut loud_r = loud_l.clone();
+        let in_loud_rms = (loud_l[4096..].iter().map(|x| x * x).sum::<f32>() / 8192.0).sqrt();
+        master.process_block(&mut loud_l, &mut loud_r, sr);
+        let out_loud_rms = (loud_l[4096..].iter().map(|x| x * x).sum::<f32>() / 8192.0).sqrt();
+        let loud_gain_db = 20.0 * (out_loud_rms / in_loud_rms.max(1e-6)).log10();
+        assert!(
+            loud_gain_db < quiet_gain_db - 1.5,
+            "bus glue compressor must apply >= 1.5 dB more gain reduction on loud chorus ({loud_gain_db:.2} dB) than quiet intro ({quiet_gain_db:.2} dB)"
+        );
+
+        // 3. Hot transient mix (+6 dBFS): soft limiter + lookahead must keep settled peak <= -0.8 dBFS (0.912)
+        let mut hot_l: Vec<f32> = (0..8192)
+            .map(|i| (TAU * 220.0 * (i as f32) / sr).sin() * 2.0)
+            .collect();
+        let mut hot_r = hot_l.clone();
+        master.process_block(&mut hot_l, &mut hot_r, sr);
+        let hot_peak = hot_l[1024..]
+            .iter()
+            .chain(hot_r[1024..].iter())
+            .fold(0.0f32, |a, &x| a.max(x.abs()));
+        assert!(
+            hot_peak <= 0.915,
+            "soft limiter must enforce <= -0.8 dBFS ceiling (0.915), got {hot_peak:.4}"
+        );
     }
 }

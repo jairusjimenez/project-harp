@@ -664,7 +664,10 @@ fn velocity_bounds(preset: &str, is_drum: bool) -> (f32, f32) {
 
 #[inline]
 fn is_sustained_preset(preset: &str) -> bool {
-    matches!(preset, "strings" | "brass" | "synth" | "bass" | "choir" | "guitar")
+    matches!(
+        preset,
+        "strings" | "brass" | "synth" | "bass" | "bass_drone" | "choir" | "guitar"
+    )
 }
 
 /// Deterministic micro-variation in `[-3, +3]` so rapid 16ths feel human instead of robotic.
@@ -743,7 +746,7 @@ pub fn generate_cc11_expression_curve(
     let safe_bpm = bpm.clamp(40.0, 240.0) as f64;
     let beats_per_sec = safe_bpm / 60.0;
     let secs_per_beat = 60.0 / safe_bpm;
-    let band = if preset == "bass" {
+    let band = if matches!(preset, "bass" | "bass_drone") {
         DynamicsBand::Low
     } else {
         DynamicsBand::Mid
@@ -770,10 +773,13 @@ pub fn generate_cc11_expression_curve(
         phrases.push((s, e));
     }
 
-    let (bloom_sec, taper_sec) = match preset {
-        "strings" | "choir" => (0.085, 0.095),
-        "synth" => (0.065, 0.085),
-        _ => (0.045, 0.065), // brass / bass
+    let (bloom_sec, taper_sec, max_bloom_frac, bloom_floor, bloom_ratio) = match preset {
+        // Atmospheric Pads need a slow, cinematic fade-in swell so 0:00-0:40 intros glide smoothly
+        "synth" => (0.45, 0.28, 0.48, 26u8, 0.42f32),
+        // Bowed Contrabass / Sub Drone swells gently underneath intro pads
+        "bass_drone" => (0.24, 0.18, 0.38, 34u8, 0.54f32),
+        "strings" | "choir" => (0.085, 0.095, 0.35, CC11_FLOOR, 0.62f32),
+        _ => (0.045, 0.065, 0.35, CC11_FLOOR, 0.62f32), // brass / bass / guitar
     };
 
     let sample_cc11 = |beat: f64| -> u8 {
@@ -785,9 +791,10 @@ pub fn generate_cc11_expression_curve(
         (val.round() as i32).clamp(CC11_FLOOR as i32, 127) as u8
     };
 
+    let min_cc11 = bloom_floor.min(CC11_FLOOR);
     let mut out: Vec<(f64, u8)> = Vec::new();
     let push_point = |out: &mut Vec<(f64, u8)>, beat: f64, val: u8, force: bool| {
-        let clamped = val.clamp(CC11_FLOOR, 127);
+        let clamped = val.clamp(min_cc11, 127);
         let b = (beat.max(0.0) * 1000.0).round() / 1000.0;
         if let Some(prev) = out.last_mut() {
             if (prev.0 - b).abs() < 1e-3 {
@@ -807,18 +814,36 @@ pub fn generate_cc11_expression_curve(
         let start_target = sample_cc11(p_start);
 
         // 1. Attack bloom ramp (eliminates abrupt button-press onset click on sustained pads/strings)
-        let bloom_beats = (bloom_sec * beats_per_sec).min(dur_beats * 0.35);
+        let bloom_beats = (bloom_sec * beats_per_sec).min(dur_beats * max_bloom_frac);
         if bloom_beats >= 0.02 {
-            let bloom_start = ((start_target as f32 * 0.62).round() as u8)
-                .clamp(CC11_FLOOR, start_target.min(72));
+            let bloom_cap = if preset == "synth" { 54 } else { 72 };
+            let bloom_start = ((start_target as f32 * bloom_ratio).round() as u8)
+                .clamp(bloom_floor, start_target.min(bloom_cap));
+            let bloom_target = if preset == "synth" {
+                sample_cc11(p_start + bloom_beats).max(start_target)
+            } else {
+                start_target
+            };
             push_point(&mut out, p_start, bloom_start, true);
-            push_point(
-                &mut out,
-                p_start + bloom_beats * 0.5,
-                ((bloom_start as u16 + start_target as u16) / 2) as u8,
-                false,
-            );
-            push_point(&mut out, p_start + bloom_beats, start_target, true);
+            if preset == "synth" && bloom_beats >= 0.25 {
+                // Smooth 4-step quadratic ease-in swell for Atmospheric Pads
+                for step in 1..4 {
+                    let frac = step as f32 / 4.0;
+                    let shaped = frac * frac;
+                    let val = (bloom_start as f32
+                        + (bloom_target.saturating_sub(bloom_start) as f32) * shaped)
+                        .round() as u8;
+                    push_point(&mut out, p_start + bloom_beats * (frac as f64), val, true);
+                }
+            } else {
+                push_point(
+                    &mut out,
+                    p_start + bloom_beats * 0.5,
+                    ((bloom_start as u16 + bloom_target as u16) / 2) as u8,
+                    false,
+                );
+            }
+            push_point(&mut out, p_start + bloom_beats, bloom_target, true);
         } else {
             push_point(&mut out, p_start, start_target, true);
         }
@@ -1063,6 +1088,43 @@ mod tests {
         assert!(
             ostinato_peaks >= 10,
             "spiccato ostinato section should have >=10 transient peaks, got {ostinato_peaks} ({peaks:?})"
+        );
+    }
+
+    #[test]
+    fn synth_pad_cc11_curve_has_slow_smooth_fade_in_swell() {
+        let sr = 48_000u32;
+        let samples: Vec<f32> = (0..sr as usize * 4)
+            .map(|i| (std::f32::consts::TAU * 330.0 * (i as f32 / sr as f32)).sin() * 0.45)
+            .collect();
+        let env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+        // 6-beat (3.0s at 120 BPM) held intro Atmospheric Pad chord
+        let notes = vec![TranscribedNote {
+            pitch: 67,
+            start_beat: 0.0,
+            duration_beats: 6.0,
+            velocity: 88,
+            label: "G4".into(),
+        }];
+        let curve = generate_cc11_expression_curve(&env, "synth", &notes, 120.0, 0.0);
+        assert!(curve.len() >= 5, "expected smooth multi-step pad swell, got {curve:?}");
+
+        let first = curve[0];
+        let peak_val = curve.iter().map(|&(_, v)| v).max().unwrap_or(0);
+        // First point at beat 0 must start well below peak for a gentle fade-in (not an abrupt hit)
+        assert!(
+            first.1 <= 58 && peak_val >= first.1 + 35,
+            "pad attack should start softly (<=58) and swell by >=35 CC11: first={first:?}, peak={peak_val}, curve={curve:?}"
+        );
+        // Peak should not be reached in < 0.30s (0.60 beats at 120 BPM) — slow atmospheric swell!
+        let first_near_peak_beat = curve
+            .iter()
+            .find(|&&(_, v)| v + 8 >= peak_val)
+            .map(|&(b, _)| b)
+            .unwrap_or(0.0);
+        assert!(
+            first_near_peak_beat >= 0.60,
+            "pad fade-in should take >= 300 ms (0.60 beats at 120 BPM), reached peak at beat {first_near_peak_beat:.3}: {curve:?}"
         );
     }
 }

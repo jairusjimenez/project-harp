@@ -408,6 +408,7 @@ pub fn fx_library_delete(file_path: String, app: AppHandle) -> Result<(), String
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn mixer_set_track(
     bus: u8,
     volume: f32,
@@ -415,11 +416,15 @@ pub fn mixer_set_track(
     muted: bool,
     solo: bool,
     sidechain_duck: Option<f32>,
+    hall_send: Option<f32>,
     engine: State<'_, AudioEngine>,
 ) {
     engine.set_track_mix(bus, volume, pan, muted, solo);
     if let Some(duck) = sidechain_duck {
         engine.set_track_sidechain_duck(bus, duck);
+    }
+    if let Some(send) = hall_send {
+        engine.set_track_hall_send(bus, send);
     }
 }
 

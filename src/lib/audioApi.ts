@@ -660,7 +660,8 @@ export const audioApi = {
     pan: number,
     muted: boolean,
     solo: boolean,
-    sidechainDuck?: number
+    sidechainDuck?: number,
+    hallSend?: number
   ): void {
     if (isTauriRuntime()) {
       void invoke("mixer_set_track", {
@@ -673,6 +674,10 @@ export const audioApi = {
           sidechainDuck === undefined
             ? null
             : Math.max(0, Math.min(1, sidechainDuck / 100)),
+        hallSend:
+          hallSend === undefined
+            ? null
+            : Math.max(0, Math.min(1, hallSend / 100)),
       });
     }
   },

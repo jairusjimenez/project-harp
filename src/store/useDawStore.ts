@@ -411,12 +411,13 @@ function syncAllTrackMix(tracks: Track[]): void {
       track.pan,
       track.muted,
       track.solo,
-      track.sidechainDuck ?? 0
+      track.sidechainDuck ?? 0,
+      track.hallSend ?? 0
     );
   }
   for (let bus = 0; bus < MAX_AUDIO_BUSES; bus++) {
     if (!activeBuses.has(bus)) {
-      audioApi.setTrackMix(bus, 85, 0, false, false, 0);
+      audioApi.setTrackMix(bus, 85, 0, false, false, 0, 0);
     }
   }
 }
@@ -1200,6 +1201,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           fx: track.fx,
           sfzInstrumentId: track.sfzInstrumentId ?? null,
           sidechainDuck: (track.sidechainDuck ?? 0) / 100,
+          hallSend: (track.hallSend ?? 0) / 100,
           notes: isInst
             ? track.notes.map((n) => ({
                 channel: bus,
@@ -1676,6 +1678,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           instrumentId: inst.id,
           sfzInstrumentId: sfzId,
           sidechainDuck: parsedTrack.defaultSidechainDuck ?? 0,
+          hallSend: parsedTrack.defaultHallSend ?? 0,
           midiChannel,
           color: presetMeta.color,
           // Unmuted when importing Full MIDI; muted when audio stems are also present so they don't double up
@@ -1816,6 +1819,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           instrumentId: inst.id,
           sfzInstrumentId: sfzId,
           sidechainDuck: parsedTrack.defaultSidechainDuck ?? 0,
+          hallSend: parsedTrack.defaultHallSend ?? 0,
           midiChannel,
           color: presetMeta.color,
           muted: false,

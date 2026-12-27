@@ -223,6 +223,7 @@ export interface Track {
   instrumentId: string;
   sfzInstrumentId?: string | null;
   sidechainDuck?: number; // 0..100
+  hallSend?: number; // 0..100
   midiChannel: number; // 0..31 (9 preferred for primary drums)
   color: string;
   muted: boolean;
@@ -324,6 +325,7 @@ export interface MixdownTrack {
   fx: FxParams;
   sfzInstrumentId?: string | null;
   sidechainDuck?: number; // 0..1
+  hallSend?: number; // 0..1
   notes: ScheduledNote[];
   controlEvents?: ScheduledControlEvent[];
   audioClips: ScheduledAudioClipInput[];
@@ -462,6 +464,7 @@ export interface ParsedMidiTrack {
   suggestedFxParams?: FxParams | null;
   sfzInstrumentId?: string | null;
   defaultSidechainDuck?: number;
+  defaultHallSend?: number;
   notes: TranscribedNote[];
   controlEvents?: TrackControlEvent[];
   defaultVolume?: number;

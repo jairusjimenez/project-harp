@@ -39,6 +39,7 @@ struct BusMixAtomic {
     muted: AtomicBool,
     solo: AtomicBool,
     sidechain_duck_bits: AtomicU32,
+    hall_send_bits: AtomicU32,
 }
 
 impl BusMixAtomic {
@@ -49,6 +50,7 @@ impl BusMixAtomic {
             muted: AtomicBool::new(false),
             solo: AtomicBool::new(false),
             sidechain_duck_bits: AtomicU32::new(0.0f32.to_bits()),
+            hall_send_bits: AtomicU32::new(0.0f32.to_bits()),
         }
     }
 }
@@ -116,6 +118,28 @@ impl SharedMixer {
         f32::from_bits(
             self.buses[bus % MAX_FX_BUSES]
                 .sidechain_duck_bits
+                .load(Ordering::Relaxed),
+        )
+        .clamp(0.0, 1.0)
+    }
+
+    pub fn set_bus_hall_send(&self, bus: u8, amount: f32) {
+        let idx = (bus as usize) % MAX_FX_BUSES;
+        let clean = if amount.is_finite() {
+            amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.buses[idx]
+            .hall_send_bits
+            .store(clean.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn bus_hall_send(&self, bus: usize) -> f32 {
+        f32::from_bits(
+            self.buses[bus % MAX_FX_BUSES]
+                .hall_send_bits
                 .load(Ordering::Relaxed),
         )
         .clamp(0.0, 1.0)
@@ -386,5 +410,17 @@ mod tests {
             released_gain = sidechain_gain_from_env(env, 0.75);
         }
         assert!(released_gain > 0.98, "released_gain={released_gain}");
+    }
+
+    #[test]
+    fn shared_mixer_stores_and_clamps_hall_send() {
+        let mixer = SharedMixer::new();
+        assert_eq!(mixer.bus_hall_send(2), 0.0);
+        mixer.set_bus_hall_send(2, 0.32);
+        assert!((mixer.bus_hall_send(2) - 0.32).abs() < 1e-5);
+        mixer.set_bus_hall_send(2, 1.8);
+        assert!((mixer.bus_hall_send(2) - 1.0).abs() < 1e-5);
+        mixer.set_bus_hall_send(2, f32::NAN);
+        assert_eq!(mixer.bus_hall_send(2), 0.0);
     }
 }

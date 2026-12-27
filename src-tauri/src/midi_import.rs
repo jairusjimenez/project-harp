@@ -405,6 +405,8 @@ pub struct ParsedMidiTrack {
     pub sfz_instrument_id: Option<String>,
     #[serde(default)]
     pub default_sidechain_duck: u8,
+    #[serde(default)]
+    pub default_hall_send: u8,
     #[serde(skip)]
     pub source_stem: Option<String>,
     pub notes: Vec<TranscribedNote>,
@@ -946,6 +948,7 @@ pub fn parse_midi_bytes(
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: None,
             notes: cleaned,
             control_events,
@@ -1106,6 +1109,7 @@ fn maybe_split_smart_bass(tracks: &mut Vec<ParsedMidiTrack>, min_bass_notes: usi
         suggested_fx_params: None,
         sfz_instrument_id: None,
         default_sidechain_duck: 0,
+        default_hall_send: 0,
         source_stem: None,
         notes: bass_notes,
         control_events: Vec::new(),
@@ -1675,6 +1679,12 @@ pub fn enhance_ai_midi_tracks_with_stems(
         !t.is_drum && matches!(t.preset.as_str(), "strings" | "piano" | "guitar")
     });
     let has_drums = tracks.iter().any(|t| t.is_drum);
+    let has_distorted_guitar = tracks.iter().any(|t| {
+        !t.is_drum
+            && t.preset == "guitar"
+            && (matches!(t.program, 29..=31)
+                || t.suggested_fx_preset.as_deref() == Some("rock-lead-amp"))
+    });
     let synth_notes: usize = tracks
         .iter()
         .filter(|t| !t.is_drum && t.preset == "synth")
@@ -1709,6 +1719,21 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 .fold(0.0f64, f64::max)
                 * secs_per_beat;
             let density = tr.notes.len() as f64 / span_secs.max(1.0);
+            let poly_ratio = if tr.notes.len() >= 2 {
+                let poly_count = tr
+                    .notes
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, n)| {
+                        tr.notes.iter().enumerate().any(|(j, o)| {
+                            j != *idx && (o.start_beat - n.start_beat).abs() <= 0.03
+                        })
+                    })
+                    .count();
+                poly_count as f64 / tr.notes.len() as f64
+            } else {
+                0.0
+            };
 
             let new_program = match tr.program {
                 0..=5 if median_pitch >= 72 && density < 1.8 => {
@@ -1731,9 +1756,24 @@ pub fn enhance_ai_midi_tracks_with_stems(
                     // Accordion / Harmonica -> String Ensemble or Warm Pad
                     if has_orchestral { 48 } else { 89 }
                 }
+                56..=67 | 80..=81
+                    if has_distorted_guitar && tr.source_stem.as_deref() == Some("guitar") =>
+                {
+                    // Distorted lead guitar melodies misclassified as Brass/Trumpet/Sax -> Lead Electric Guitar (30)
+                    30
+                }
+                56 | 59 | 62..=63 if has_distorted_guitar && median_pitch >= 60 => {
+                    // High-register Trumpet / Synth Brass hallucinations in rock-lead mixes:
+                    // route melodic lead phrases strictly to Lead Electric Guitar (30), chordal bleed to Strings (48)
+                    if poly_ratio < 0.40 { 30 } else { 48 }
+                }
                 60 if median_dur < 0.75 => {
                     // Fast/short French Horn riffs sound nasal -> punchy Brass Section (61)
                     61
+                }
+                64..=67 if has_distorted_guitar => {
+                    // Saxophone hallucination on distorted lead guitar harmonies -> Lead Electric Guitar (30) or Strings (48)
+                    if poly_ratio < 0.40 { 30 } else { 48 }
                 }
                 64..=67 if has_orchestral || has_drums => {
                     // GM Saxophone hallucination in cinematic/orchestral/trap mixes -> Brass Section or Strings
@@ -1916,6 +1956,7 @@ pub fn enhance_ai_midi_tracks_with_stems(
                     suggested_fx_params: None,
                     sfz_instrument_id: None,
                     default_sidechain_duck: 20,
+                    default_hall_send: 34,
                     source_stem: Some("other".to_string()),
                     notes: celesta_notes,
                     control_events: Vec::new(),
@@ -1945,6 +1986,7 @@ pub fn enhance_ai_midi_tracks_with_stems(
                     suggested_fx_params: None,
                     sfz_instrument_id: None,
                     default_sidechain_duck: 28,
+                    default_hall_send: 34,
                     source_stem: Some("other".to_string()),
                     notes: body_notes,
                     control_events: Vec::new(),
@@ -2014,6 +2056,7 @@ pub fn enhance_ai_midi_tracks_with_stems(
                         suggested_fx_params: None,
                         sfz_instrument_id: None,
                         default_sidechain_duck: 0,
+                        default_hall_send: 28,
                         source_stem: base_str.source_stem.clone(),
                         notes: spiccato_notes,
                         control_events: Vec::new(),
@@ -2092,6 +2135,7 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: tr.source_stem.clone(),
                 notes: drone_notes,
                 control_events: Vec::new(),
@@ -2247,6 +2291,70 @@ pub fn enhance_ai_midi_tracks_with_stems(
                         .iter()
                         .any(|&(b, p)| p == gn.pitch && (b - gn.start_beat).abs() < 1e-6)
                 });
+            }
+            stage_tracks.retain(|t| !t.notes.is_empty());
+        }
+    }
+
+    // 2c. Guitar-Solo Brass De-Doubling:
+    // When a distorted Lead Electric Guitar track is active, mute/remove accidental GM Brass
+    // doubling during guitar solo phrases and drop stray high-register brass fragments.
+    if has_distorted_guitar {
+        let lead_intervals: Vec<(f64, f64, u8)> = stage_tracks
+            .iter()
+            .filter(|t| {
+                !t.is_drum
+                    && t.preset == "guitar"
+                    && (matches!(t.program, 29..=31)
+                        || t.suggested_fx_preset.as_deref() == Some("rock-lead-amp"))
+            })
+            .flat_map(|t| {
+                t.notes
+                    .iter()
+                    .map(|n| (n.start_beat, n.start_beat + n.duration_beats.max(0.25), n.pitch))
+            })
+            .collect();
+
+        if !lead_intervals.is_empty() {
+            let solo_pad_beats = 0.50 * beats_per_sec;
+            let unison_beats = 0.15 * beats_per_sec;
+            let gtr_profile = stem_map
+                .stem_profile(Some("guitar"))
+                .filter(|p| p.p95_rms > 0.0);
+
+            for tr in &mut stage_tracks {
+                if tr.is_drum || tr.preset != "brass" {
+                    continue;
+                }
+                tr.notes.retain_mut(|bn| {
+                    let in_solo_window = lead_intervals.iter().any(|&(gs, ge, _)| {
+                        bn.start_beat >= gs - solo_pad_beats && bn.start_beat <= ge + solo_pad_beats
+                    });
+                    let gtr_stem_hot = gtr_profile.is_some_and(|gp| {
+                        let t_sec = (bn.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
+                        gp.envelope.raw_rms(
+                            crate::audio::dynamics::DynamicsBand::Full,
+                            (t_sec - 0.04).max(0.0),
+                            t_sec + 0.08,
+                        ) >= gp.p95_rms * 0.22
+                    });
+                    if !(in_solo_window || gtr_stem_hot) {
+                        return true;
+                    }
+                    let doubles_lead = lead_intervals.iter().any(|&(gs, _ge, gp)| {
+                        (gs - bn.start_beat).abs() <= unison_beats
+                            && (gp % 12 == bn.pitch % 12
+                                || ((gp as i16 - bn.pitch as i16).abs() % 12) == 7)
+                    });
+                    if doubles_lead || bn.pitch >= 60 {
+                        return false;
+                    }
+                    bn.velocity = ((bn.velocity as f32) * 0.55).round().max(32.0) as u8;
+                    true
+                });
+                if tr.notes.len() < 6 {
+                    tr.notes.clear();
+                }
             }
             stage_tracks.retain(|t| !t.notes.is_empty());
         }
@@ -2435,6 +2543,10 @@ pub fn enhance_ai_midi_tracks_with_stems(
         } else {
             tr.preset.as_str()
         };
+        let is_bowed_bass_drone =
+            !tr.is_drum && tr.preset == "bass" && tr.bank == 0 && tr.program == 43;
+        let is_atmospheric_pad =
+            !tr.is_drum && tr.preset == "synth" && matches!(tr.program, 88..=95);
         for n in &mut tr.notes {
             let start_sec = (n.start_beat * secs_per_beat + first_downbeat_sec).max(0.0);
             let mut vel = shape_note_velocity(
@@ -2458,8 +2570,30 @@ pub fn enhance_ai_midi_tracks_with_stems(
                     vel = vel.min(ceil);
                 }
             }
-            // Preserve quiet intro/outro bells & cello drones audibly without crushing drop contrast
+            // Intro balance (0:00..0:40): soften bowed contrabass drone and lift Atmospheric Pad
+            // so the intro swells smoothly instead of being dominated by a loud bowed-bass drone,
+            // while keeping drop/chorus bowed bass full and supportive.
+            if is_bowed_bass_drone || is_atmospheric_pad {
+                let mix_local = envelope.raw_rms(
+                    crate::audio::dynamics::DynamicsBand::Full,
+                    (start_sec - 0.04).max(0.0),
+                    start_sec + 0.08,
+                );
+                let quiet_intro =
+                    start_sec < 40.0 && (mix_p95 <= 1e-5 || mix_local < mix_p95 * 0.62);
+                if quiet_intro {
+                    if is_bowed_bass_drone {
+                        vel = ((vel as f32) * 0.58).round().clamp(24.0, 60.0) as u8;
+                    } else if is_atmospheric_pad {
+                        vel = ((vel as f32) * 1.24).round().clamp(60.0, 98.0) as u8;
+                    }
+                } else if is_bowed_bass_drone && start_sec >= 40.0 {
+                    vel = ((vel as f32) * 1.15).round().clamp(52.0, 122.0) as u8;
+                }
+            }
+            // Preserve quiet intro/outro bells & pads audibly without lifting lowered intro bass drones
             if !tr.is_drum
+                && !is_bowed_bass_drone
                 && (start_sec < 16.0 || (song_end_sec > 30.0 && start_sec > song_end_sec - 20.0))
             {
                 vel = vel.max(42);
@@ -2506,9 +2640,14 @@ pub fn enhance_ai_midi_tracks_with_stems(
                 .any(|c| matches!(c.kind, ControlEventKind::Cc { controller: 64, .. }));
 
             if !has_native_cc11 && (is_sustained_track(&tr.preset, tr.program) || staccato_strings) {
+                let cc11_preset = if is_bowed_bass_drone {
+                    "bass_drone"
+                } else {
+                    tr.preset.as_str()
+                };
                 let curve = generate_cc11_expression_curve(
                     track_env,
-                    &tr.preset,
+                    cc11_preset,
                     &tr.notes,
                     bpm,
                     first_downbeat_sec,
@@ -2629,8 +2768,11 @@ pub fn enhance_ai_midi_tracks_with_stems(
         let is_808 = !tr.is_drum && tr.preset == "bass" && tr.bank == HARP_STUDIO_SYNTH_BANK;
         compute_reference_auto_mix(tr, stem_map, is_808);
         if !tr.is_drum && tr.preset == "bass" && tr.bank == 0 && tr.program == 43 {
-            // Looped SF2 Contrabass/Sub Drone sits quieter than Picked Bass SFZ — boost to match bass stem RMS
-            tr.default_volume = tr.default_volume.clamp(88, 94);
+            // Keep Sub / Bowed Bass Drone supportive rather than overpowering quiet intros
+            tr.default_volume = tr.default_volume.clamp(70, 76);
+        } else if !tr.is_drum && tr.preset == "synth" && matches!(tr.program, 88..=95) {
+            // Lift Atmospheric Pad so smooth 0:00-0:40 swells bloom warmly over the bass drone
+            tr.default_volume = tr.default_volume.clamp(88, 95);
         }
         if !has_808_sub
             && active_mid_families >= 3
@@ -2676,7 +2818,7 @@ pub fn build_base_fx_params(preset_id: &str) -> crate::audio::fx::FxParams {
         "cinematic-drums" => vec![
             mk(0, FxEffectType::Saturator, 90, 42, 74, 52),
             mk(1, FxEffectType::Compressor, 100, 68, 50, 50),
-            mk(2, FxEffectType::Reverb, 24, 50, 52, 50),
+            mk(2, FxEffectType::Reverb, 8, 38, 50, 50),
         ],
         "sub-bass-glue" => vec![
             mk(0, FxEffectType::Saturator, 100, 44, 62, 36),
@@ -2689,10 +2831,10 @@ pub fn build_base_fx_params(preset_id: &str) -> crate::audio::fx::FxParams {
             mk(2, FxEffectType::Reverb, 16, 40, 62, 50),
         ],
         "rock-lead-amp" => vec![
-            mk(0, FxEffectType::GuitarAmp, 100, 52, 52, 42),
-            mk(1, FxEffectType::Eq3, 100, 48, 48, 44),
-            mk(2, FxEffectType::PingPongDelay, 18, 42, 30, 50),
-            mk(3, FxEffectType::Reverb, 30, 66, 58, 50),
+            mk(0, FxEffectType::GuitarAmp, 100, 56, 56, 48),
+            mk(1, FxEffectType::Eq3, 100, 48, 52, 46),
+            mk(2, FxEffectType::PingPongDelay, 22, 42, 34, 50),
+            mk(3, FxEffectType::Reverb, 28, 72, 56, 50),
         ],
         "electric-bass-punch" => vec![
             mk(0, FxEffectType::Eq3, 100, 72, 42, 32),
@@ -2702,27 +2844,27 @@ pub fn build_base_fx_params(preset_id: &str) -> crate::audio::fx::FxParams {
         "orchestral-staccato" => vec![
             mk(0, FxEffectType::Eq3, 100, 48, 58, 60),
             mk(1, FxEffectType::Compressor, 100, 42, 50, 50),
-            mk(2, FxEffectType::Reverb, 30, 68, 56, 50),
+            mk(2, FxEffectType::Reverb, 10, 48, 54, 50),
             mk(3, FxEffectType::StereoWidener, 100, 74, 50, 50),
         ],
         "cinematic-strings" => vec![
             mk(0, FxEffectType::Chorus, 28, 42, 24, 50),
-            mk(1, FxEffectType::Reverb, 42, 74, 58, 50),
+            mk(1, FxEffectType::Reverb, 16, 62, 56, 50),
             mk(2, FxEffectType::StereoWidener, 100, 72, 50, 50),
         ],
         "epic-brass" => vec![
             mk(0, FxEffectType::Saturator, 80, 35, 32, 58),
             mk(1, FxEffectType::Compressor, 100, 50, 50, 50),
-            mk(2, FxEffectType::Reverb, 38, 68, 52, 50),
+            mk(2, FxEffectType::Reverb, 16, 58, 52, 50),
         ],
         "warm-piano-hall" => vec![
             mk(0, FxEffectType::Eq3, 100, 54, 50, 46),
-            mk(1, FxEffectType::Reverb, 32, 48, 38, 50),
+            mk(1, FxEffectType::Reverb, 18, 48, 38, 50),
         ],
         "lush-synth-space" => vec![
             mk(0, FxEffectType::Filter, 100, 78, 12, 15),
             mk(1, FxEffectType::Chorus, 30, 45, 28, 50),
-            mk(2, FxEffectType::Reverb, 36, 58, 44, 50),
+            mk(2, FxEffectType::Reverb, 18, 58, 44, 50),
         ],
         _ => vec![mk(0, FxEffectType::Eq3, 100, 50, 50, 50)],
     };
@@ -2817,26 +2959,56 @@ pub fn compute_reference_auto_mix(
         track.default_volume = track.default_volume.clamp(42, 54);
     }
 
-    // Role-bounded Reverb mix
+    // Shared "Concert Hall" Reverb Send (2.5-3.0s decay): place Strings, Pads,
+    // Orchestral/Rock Drums, Brass, and Lead Guitar in one cohesive acoustic space.
     let is_spiccato = !track.is_drum
         && (track.program == 45
             || track.program == STUDIO_SPICCATO_STRINGS_PROGRAM
             || preset_id == "orchestral-staccato");
+    track.default_hall_send = if track.preset == "bass" {
+        0
+    } else if track.is_drum {
+        if track.bank == HARP_STUDIO_SYNTH_BANK || preset_id == "trap-808-drums" {
+            10
+        } else {
+            25
+        }
+    } else if track.preset == "strings" {
+        if is_spiccato { 26 } else { 32 }
+    } else if track.preset == "synth" {
+        34
+    } else if track.preset == "brass" {
+        30
+    } else if track.preset == "guitar" {
+        if preset_id == "rock-lead-amp" || matches!(track.program, 29..=31) {
+            25
+        } else {
+            16
+        }
+    } else if track.preset == "piano" {
+        24
+    } else {
+        20
+    };
+
+    // Role-bounded per-track Reverb mix (kept lighter when Shared Concert Hall carries the room)
     if let Some(rev) = slots.iter_mut().find(|s| s.effect == FxEffectType::Reverb) {
         rev.mix = if track.preset == "guitar" {
             if preset_id == "rock-lead-amp" {
-                rev.mix.clamp(22, 32)
+                rev.mix.clamp(24, 32)
             } else {
                 rev.mix.clamp(12, 18)
             }
         } else if is_spiccato {
-            rev.mix.clamp(26, 34)
-        } else if track.preset == "strings" || track.preset == "brass" {
-            rev.mix.clamp(36, 46)
+            rev.mix.clamp(8, 14)
+        } else if track.preset == "strings" || track.preset == "brass" || track.preset == "synth" {
+            rev.mix.clamp(12, 20)
         } else if track.is_drum && preset_id == "trap-808-drums" {
-            rev.mix.clamp(16, 22)
+            rev.mix.clamp(14, 20)
+        } else if track.is_drum {
+            rev.mix.clamp(6, 12)
         } else {
-            rev.mix.clamp(14, 42)
+            rev.mix.clamp(12, 22)
         };
     }
 
@@ -3719,6 +3891,7 @@ pub fn fuse_guitar_transcriptions(
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: Some("guitar".to_string()),
             notes: bp_notes,
             control_events: bp_bends,
@@ -3766,6 +3939,7 @@ pub fn fuse_guitar_transcriptions(
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: Some("guitar".to_string()),
             notes: bp_notes,
             control_events: bp_bends,
@@ -4761,6 +4935,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     // Stray hit at 0.2s (beat 0.4) during silent intro -> must be pruned
@@ -4783,6 +4958,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     // Two C4 notes separated by 90ms (0.18 beats) -> must stitch into 1 held note!
@@ -4803,6 +4979,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 67, start_beat: 5.0, duration_beats: 1.0, velocity: 100, label: "G4".into() },
@@ -4821,6 +4998,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 48, start_beat: 4.0, duration_beats: 1.0, velocity: 100, label: "C3".into() },
@@ -4841,6 +5019,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 72, start_beat: 4.0, duration_beats: 2.0, velocity: 100, label: "C5".into() },
@@ -4910,6 +5089,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 60, start_beat: 0.0, duration_beats: 0.25, velocity: 100, label: "C4".into() },
@@ -4929,6 +5109,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 64, start_beat: 0.0, duration_beats: 0.25, velocity: 100, label: "E4".into() },
@@ -4987,6 +5168,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![TranscribedNote {
                     pitch: 36,
@@ -5009,6 +5191,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![TranscribedNote {
                     pitch: 72, // High lead line -> String Ensemble 48
@@ -5031,6 +5214,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: guitar_notes,
                 control_events: vec![],
@@ -5123,6 +5307,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: strings_notes,
                 control_events: vec![],
@@ -5139,6 +5324,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     TranscribedNote {
@@ -5292,6 +5478,7 @@ mod tests {
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: Some("piano".into()),
             notes: vec![
                 TranscribedNote { pitch: 60, start_beat: 1.0, duration_beats: 0.5, velocity: 80, label: "C4".into() },
@@ -5312,6 +5499,7 @@ mod tests {
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: Some("other".into()),
             notes: vec![
                 TranscribedNote { pitch: 55, start_beat: 1.0, duration_beats: 0.5, velocity: 90, label: "G3".into() },
@@ -5359,6 +5547,7 @@ mod tests {
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: Some("piano".into()),
             notes,
             control_events: Vec::new(),
@@ -5411,6 +5600,7 @@ mod tests {
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: Some("guitar".into()),
             notes: vec![
                 TranscribedNote { pitch: 64, start_beat: 4.0, duration_beats: 0.4, velocity: 85, label: "E4".into() },
@@ -5430,6 +5620,7 @@ mod tests {
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: Some("other".into()),
             notes: vec![
                 // Fast monophonic intro pluck arpeggio in 0..2s (beats 0.4..1.4)
@@ -5473,6 +5664,7 @@ mod tests {
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: source_stem.map(str::to_string),
             notes: vec![TranscribedNote {
                 pitch: 60,
@@ -5623,6 +5815,7 @@ mod tests {
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: Some("guitar".into()),
             notes: vec![
                 TranscribedNote { pitch: 64, start_beat: 0.02, duration_beats: 0.45, velocity: 88, label: "E4".into() },
@@ -5642,6 +5835,7 @@ mod tests {
             suggested_fx_params: None,
             sfz_instrument_id: None,
             default_sidechain_duck: 0,
+            default_hall_send: 0,
             source_stem: Some("guitar".into()),
             notes: vec![
                 TranscribedNote { pitch: 64, start_beat: 0.00, duration_beats: 0.24, velocity: 92, label: "E4".into() },
@@ -5951,8 +6145,11 @@ mod tests {
         assert_eq!(b_fx, Some("electric-bass-punch"));
 
         let amp_fx = build_base_fx_params("rock-lead-amp");
-        let amp_slot = amp_fx.slots.as_ref().unwrap().iter().find(|s| s.effect == FxEffectType::GuitarAmp).expect("rock-lead-amp must include GuitarAmp");
-        assert_eq!((amp_slot.param1, amp_slot.param2, amp_slot.param3), (52, 52, 42));
+        let amp_slots = amp_fx.slots.as_ref().unwrap();
+        let amp_slot = amp_slots.iter().find(|s| s.effect == FxEffectType::GuitarAmp).expect("rock-lead-amp must include GuitarAmp");
+        assert_eq!((amp_slot.param1, amp_slot.param2, amp_slot.param3), (56, 56, 48));
+        assert!(amp_slots.iter().any(|s| s.effect == FxEffectType::PingPongDelay && s.mix >= 18));
+        assert!(amp_slots.iter().any(|s| s.effect == FxEffectType::Reverb && s.mix >= 24));
 
         let bass_fx = build_base_fx_params("electric-bass-punch");
         let b_slots = bass_fx.slots.as_ref().unwrap();
@@ -6429,6 +6626,210 @@ mod tests {
         assert!(
             !fused.iter().any(|n| n.pitch == 42),
             "unaligned phantom rock hi-hats without drums.wav high-band transients must be pruned: {fused:?}"
+        );
+    }
+
+    #[test]
+    fn distorted_guitar_arrangement_routes_brass_lead_to_guitar_and_mutes_solo_brass_doubling() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let samples: Vec<f32> = (0..sr as usize * 8)
+            .map(|i| (std::f32::consts::TAU * 330.0 * (i as f32 / sr as f32)).sin() * 0.45)
+            .collect();
+        let env = AudioDynamicsEnvelope::from_samples(&samples, sr);
+        let mut map = StemDynamicsMap::from_mix_only(env.clone());
+        map.stems.insert("guitar".into(), StemAudioProfile::from_envelope(env.clone()));
+        map.stems.insert("other".into(), StemAudioProfile::from_envelope(env));
+
+        // 1. Distorted lead electric guitar playing solo melody at beats 0..8
+        let mut lead_gtr = make_test_track(
+            "Rock Electric Guitar",
+            "guitar",
+            false,
+            0,
+            30,
+            Some("guitar"),
+            Some("rock-lead-amp"),
+        );
+        lead_gtr.notes = vec![
+            TranscribedNote { pitch: 67, start_beat: 0.0, duration_beats: 1.5, velocity: 105, label: "G4".into() },
+            TranscribedNote { pitch: 70, start_beat: 2.0, duration_beats: 1.5, velocity: 108, label: "A#4".into() },
+            TranscribedNote { pitch: 74, start_beat: 4.0, duration_beats: 2.0, velocity: 112, label: "D5".into() },
+        ];
+
+        // 2. High-register Trumpet (prog 56) misclassified on a lead melody line in `other` stem
+        let mut fake_trumpet = make_test_track(
+            "Trumpet",
+            "brass",
+            false,
+            0,
+            56,
+            Some("other"),
+            Some("epic-brass"),
+        );
+        fake_trumpet.notes = vec![
+            TranscribedNote { pitch: 69, start_beat: 8.0, duration_beats: 1.0, velocity: 100, label: "A4".into() },
+            TranscribedNote { pitch: 72, start_beat: 9.5, duration_beats: 1.0, velocity: 102, label: "C5".into() },
+            TranscribedNote { pitch: 74, start_beat: 11.0, duration_beats: 1.5, velocity: 104, label: "D5".into() },
+        ];
+
+        // 3. Accidental Brass Section (prog 61) doubling the guitar solo during beats 0..6
+        let mut doubling_brass = make_test_track(
+            "Brass Section",
+            "brass",
+            false,
+            0,
+            61,
+            Some("other"),
+            Some("epic-brass"),
+        );
+        doubling_brass.notes = vec![
+            TranscribedNote { pitch: 67, start_beat: 0.02, duration_beats: 1.0, velocity: 100, label: "G4".into() },
+            TranscribedNote { pitch: 70, start_beat: 2.0, duration_beats: 1.0, velocity: 100, label: "A#4".into() },
+            TranscribedNote { pitch: 62, start_beat: 4.0, duration_beats: 1.0, velocity: 100, label: "D4".into() },
+        ];
+
+        let out = enhance_ai_midi_tracks_with_stems(
+            vec![lead_gtr, fake_trumpet, doubling_brass],
+            &map,
+            120.0,
+            0.0,
+            Some("G Minor"),
+        );
+
+        let gtr = out
+            .iter()
+            .find(|t| t.preset == "guitar" && t.program == 30)
+            .expect("Lead Electric Guitar track (prog 30) must exist");
+        assert!(
+            gtr.notes.iter().any(|n| n.pitch == 69 && (n.start_beat - 8.0).abs() < 0.2),
+            "high-register Trumpet lead line must route strictly into Lead Electric Guitar (prog 30)"
+        );
+
+        let surviving_brass_notes: usize = out
+            .iter()
+            .filter(|t| t.preset == "brass")
+            .map(|t| t.notes.len())
+            .sum();
+        assert_eq!(
+            surviving_brass_notes, 0,
+            "accidental GM Brass/Trumpet doubling during distorted guitar solos must be eliminated, got {surviving_brass_notes} notes"
+        );
+    }
+
+    #[test]
+    fn intro_lowers_bowed_bass_drone_and_boosts_atmospheric_pad_with_hall_sends() {
+        use crate::audio::dynamics::{AudioDynamicsEnvelope, StemAudioProfile, StemDynamicsMap};
+        let sr = 48_000u32;
+        let total = sr as usize * 60;
+        let mut mix = vec![0.0f32; total];
+        let mut bass_sig = vec![0.0f32; total];
+        for i in 0..total {
+            let t = i as f32 / sr as f32;
+            // Quiet intro (0..40s) -> loud drop (40..60s)
+            let amp = if t < 40.0 { 0.20 } else { 0.65 };
+            let low = (std::f32::consts::TAU * 98.0 * t).sin();
+            let mid = (std::f32::consts::TAU * 392.0 * t).sin();
+            mix[i] = (low * 0.5 + mid * 0.5) * amp;
+            bass_sig[i] = low * amp;
+        }
+        let env = AudioDynamicsEnvelope::from_samples(&mix, sr);
+        let bass_env = AudioDynamicsEnvelope::from_samples(&bass_sig, sr);
+        let mut map = StemDynamicsMap::from_mix_only(env.clone());
+        map.stems.insert("bass".into(), StemAudioProfile::from_envelope(bass_env));
+        map.stems.insert("other".into(), StemAudioProfile::from_envelope(env.clone()));
+        map.stems.insert("drums".into(), StemAudioProfile::from_envelope(env));
+
+        // Electric bass with long sustained intro/drop drones -> splits into Sub / Bowed Bass Drone (prog 43)
+        let mut bass = make_test_track("Picked Bass", "bass", false, 0, 34, Some("bass"), Some("electric-bass-punch"));
+        bass.notes = vec![
+            TranscribedNote { pitch: 43, start_beat: 2.0, duration_beats: 8.0, velocity: 90, label: "G2".into() },
+            TranscribedNote { pitch: 38, start_beat: 12.0, duration_beats: 8.0, velocity: 90, label: "D2".into() },
+            TranscribedNote { pitch: 43, start_beat: 84.0, duration_beats: 4.0, velocity: 100, label: "G2".into() },
+        ];
+
+        // Atmospheric Pad (prog 89) playing in intro 0..40s
+        let mut pad = make_test_track("Atmospheric Pad", "synth", false, 0, 89, Some("other"), Some("lush-synth-space"));
+        pad.notes = vec![
+            TranscribedNote { pitch: 67, start_beat: 2.0, duration_beats: 8.0, velocity: 70, label: "G4".into() },
+            TranscribedNote { pitch: 70, start_beat: 12.0, duration_beats: 8.0, velocity: 70, label: "A#4".into() },
+        ];
+
+        // Sustain Strings + Rock Drums
+        let mut strings = make_test_track("String Ensemble", "strings", false, 0, 48, Some("other"), Some("cinematic-strings"));
+        strings.notes = vec![
+            TranscribedNote { pitch: 67, start_beat: 80.0, duration_beats: 4.0, velocity: 90, label: "G4".into() },
+        ];
+        let mut drums = make_test_track("Drum Kit", "drums", true, 128, 0, Some("drums"), Some("cinematic-drums"));
+        drums.notes = (0..10)
+            .map(|i| TranscribedNote {
+                pitch: 36,
+                start_beat: 82.0 + i as f64,
+                duration_beats: 0.25,
+                velocity: 105,
+                label: "Kick".into(),
+            })
+            .collect();
+
+        let out = enhance_ai_midi_tracks_with_stems(
+            vec![bass, pad, strings, drums],
+            &map,
+            120.0,
+            0.0,
+            Some("G Minor"),
+        );
+
+        let drone = out
+            .iter()
+            .find(|t| t.preset == "bass" && t.program == 43)
+            .expect("Bowed Bass Drone track should exist");
+        let pad_out = out
+            .iter()
+            .find(|t| t.preset == "synth" && t.program == 89)
+            .expect("Atmospheric Pad track should exist");
+        let str_out = out
+            .iter()
+            .find(|t| t.preset == "strings")
+            .expect("Strings track should exist");
+        let drm_out = out
+            .iter()
+            .find(|t| t.is_drum)
+            .expect("Drums track should exist");
+
+        assert!(
+            drone.default_volume <= 78,
+            "intro Bowed Bass Drone volume should be lowered <= 78, got {}",
+            drone.default_volume
+        );
+        assert!(
+            pad_out.default_volume >= 86,
+            "Atmospheric Pad volume should be boosted >= 86, got {}",
+            pad_out.default_volume
+        );
+        assert!(
+            pad_out.notes[0].velocity > drone.notes[0].velocity,
+            "intro Atmospheric Pad vel ({}) should sit above lowered Bowed Bass Drone vel ({})",
+            pad_out.notes[0].velocity,
+            drone.notes[0].velocity
+        );
+        assert!(
+            (25..=35).contains(&str_out.default_hall_send),
+            "Strings must send 25-35% to Shared Concert Hall, got {}",
+            str_out.default_hall_send
+        );
+        assert!(
+            (25..=35).contains(&pad_out.default_hall_send),
+            "Pads must send 25-35% to Shared Concert Hall, got {}",
+            pad_out.default_hall_send
+        );
+        assert!(
+            (25..=35).contains(&drm_out.default_hall_send),
+            "Orchestral/Rock Drums must send 25-35% to Shared Concert Hall, got {}",
+            drm_out.default_hall_send
+        );
+        assert_eq!(
+            drone.default_hall_send, 0,
+            "Bass drone must stay dry (0% hall send) to avoid sub mud"
         );
     }
 }

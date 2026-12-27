@@ -3001,6 +3001,7 @@ async fn run_stem_guided_full_midi_pipeline(
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: Some("drums".to_string()),
                 notes: fused_notes,
                 control_events: Vec::new(),
@@ -3121,7 +3122,7 @@ async fn run_stem_guided_full_midi_pipeline(
             let has_distorted_guitar_lead = stem_kind == "guitar"
                 && guitar_timbre == GuitarTimbre::DistortedElectric
                 && parsed.tracks.iter().any(|t| {
-                    !t.is_drum && matches!(t.program, 24..=31 | 64..=67 | 80..=81)
+                    !t.is_drum && matches!(t.program, 24..=31 | 56..=67 | 80..=81)
                 });
             let mut stem_tracks: Vec<ParsedMidiTrack> = Vec::new();
             for mut tr in parsed.tracks {
@@ -3130,9 +3131,9 @@ async fn run_stem_guided_full_midi_pipeline(
                     continue;
                 }
                 // On distorted electric guitar stems, YourMT3+ often labels singing legato lead solos
-                // as Alto/Soprano Sax (64..=67) and leaks orchestral strings/organ/piano bleed.
+                // as Trumpet/Brass (56..=63) or Alto/Soprano Sax (64..=67) and leaks orchestral bleed.
                 if has_distorted_guitar_lead {
-                    if matches!(tr.program, 24..=31 | 64..=67 | 80..=81) {
+                    if matches!(tr.program, 24..=31 | 56..=67 | 80..=81) {
                         tr.program = 30;
                         tr.preset = "guitar".to_string();
                         tr.name = "Rock Electric Guitar".to_string();
@@ -3398,6 +3399,7 @@ async fn run_ai_full_midi_pipeline(
                                     suggested_fx_params: None,
                                     sfz_instrument_id: None,
                                     default_sidechain_duck: 0,
+                                    default_hall_send: 0,
                                     source_stem: None,
                                     notes: adtof_hits,
                                     control_events: Vec::new(),
@@ -4344,6 +4346,7 @@ fn build_bass_track_from_stem(bass_res: BassStemTranscription) -> ParsedMidiTrac
         suggested_fx_params: None,
         sfz_instrument_id: None,
         default_sidechain_duck: 0,
+        default_hall_send: 0,
         source_stem: Some("bass".to_string()),
         notes: bass_res.notes,
         control_events: bass_res.control_events,

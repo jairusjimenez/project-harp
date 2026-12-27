@@ -440,6 +440,7 @@ fn main() {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: Some("drums".to_string()),
                 notes: fused,
                 control_events: Vec::new(),
@@ -493,6 +494,7 @@ fn main() {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: Some("bass".to_string()),
                 notes: bass_res.notes,
                 control_events: bass_res.control_events,
@@ -536,14 +538,14 @@ fn main() {
             let has_distorted_guitar_lead = stem_kind == "guitar"
                 && guitar_timbre == GuitarTimbre::DistortedElectric
                 && parsed.tracks.iter().any(|t| {
-                    !t.is_drum && matches!(t.program, 24..=31 | 64..=67 | 80..=81)
+                    !t.is_drum && matches!(t.program, 24..=31 | 56..=67 | 80..=81)
                 });
             for mut tr in parsed.tracks {
                 if tr.is_drum || (stem_kind == "guitar" && tr.preset == "bass") {
                     continue;
                 }
                 if has_distorted_guitar_lead {
-                    if matches!(tr.program, 24..=31 | 64..=67 | 80..=81) {
+                    if matches!(tr.program, 24..=31 | 56..=67 | 80..=81) {
                         tr.program = 30;
                         tr.preset = "guitar".to_string();
                         tr.name = "Rock Electric Guitar".to_string();
@@ -569,7 +571,7 @@ fn main() {
                     tr.suggested_fx_preset = Some("dreamy-guitar".to_string());
                 } else if stem_kind == "guitar"
                     && guitar_timbre == GuitarTimbre::DistortedElectric
-                    && matches!(tr.program, 0..=7 | 24..=31 | 64..=67 | 80..=81)
+                    && matches!(tr.program, 0..=7 | 24..=31 | 56..=67 | 80..=81)
                 {
                     tr.program = 30;
                     tr.preset = "guitar".to_string();
@@ -800,6 +802,7 @@ fn main() {
                 .unwrap_or_else(|| fx_from_preset_id(tr.suggested_fx_preset.as_deref())),
             sfz_instrument_id: tr.sfz_instrument_id.clone(),
             sidechain_duck: tr.default_sidechain_duck as f32 / 100.0,
+            hall_send: tr.default_hall_send as f32 / 100.0,
             notes,
             control_events,
             audio_clips: Vec::new(),

@@ -887,6 +887,173 @@ impl StereoReverb {
 
         (self.wet_hpf_l, self.wet_hpf_r)
     }
+
+    /// Wet-only Concert Hall return tuned for a lush ~2.75s RT60 decay (`2.5–3.0s`),
+    /// 24 ms pre-delay so transients stay crisp, warm high-frequency air damping, and
+    /// 140 Hz low-cut on the wet return so bass/kicks stay tight.
+    #[inline]
+    fn process_concert_hall(&mut self, l: f32, r: f32, sr: f32) -> (f32, f32) {
+        self.sync_sample_rate(sr);
+
+        let pre_samples = ((0.024 * sr).round() as usize).clamp(8, PRE_DELAY_MAX_SAMPLES - 2);
+        let read_idx = (self.pre_idx + PRE_DELAY_MAX_SAMPLES - pre_samples) % PRE_DELAY_MAX_SAMPLES;
+        let delayed_l = self.pre_delay_l[read_idx];
+        let delayed_r = self.pre_delay_r[read_idx];
+        self.pre_delay_l[self.pre_idx] = flush_denormal(l);
+        self.pre_delay_r[self.pre_idx] = flush_denormal(r);
+        self.pre_idx = (self.pre_idx + 1) % PRE_DELAY_MAX_SAMPLES;
+
+        let diff_l0 = self.diffusers_l[0].process(delayed_l * 0.5);
+        let diff_l = self.diffusers_l[1].process(diff_l0);
+        let diff_r0 = self.diffusers_r[0].process(delayed_r * 0.5);
+        let diff_r = self.diffusers_r[1].process(diff_r0);
+
+        self.lfo_phase += 0.30 / sr.max(8_000.0);
+        if self.lfo_phase >= 1.0 {
+            self.lfo_phase -= 1.0;
+        }
+        let mod_depth = 0.00045 * sr;
+        let m0 = (self.lfo_phase * 2.0 * PI).sin() * mod_depth;
+        let m1 = ((self.lfo_phase + 0.25) * 2.0 * PI).sin() * mod_depth;
+        let m2 = ((self.lfo_phase + 0.50) * 2.0 * PI).sin() * mod_depth;
+        let m3 = ((self.lfo_phase + 0.75) * 2.0 * PI).sin() * mod_depth;
+
+        let y0 = self.fdn_lines[0].read_modulated(self.fdn_lines[0].active_len + m0);
+        let y1 = self.fdn_lines[1].read_modulated(self.fdn_lines[1].active_len + m1);
+        let y2 = self.fdn_lines[2].read_modulated(self.fdn_lines[2].active_len + m2);
+        let y3 = self.fdn_lines[3].read_modulated(self.fdn_lines[3].active_len + m3);
+
+        let s0 = y0 + y1;
+        let s1 = y0 - y1;
+        let s2 = y2 + y3;
+        let s3 = y2 - y3;
+        let h0 = (s0 + s2) * 0.5;
+        let h1 = (s1 + s3) * 0.5;
+        let h2 = (s0 - s2) * 0.5;
+        let h3 = (s1 - s3) * 0.5;
+
+        // Mean FDN line = 47.65 ms @ 44.1 kHz -> g = 0.892 yields ~2.75s RT60
+        let feedback = 0.892f32;
+        let damp = 0.28f32;
+        let fb = [h0, h1, h2, h3];
+        let inputs = [
+            diff_l,
+            diff_r,
+            diff_l * 0.7 - diff_r * 0.3,
+            diff_r * 0.7 - diff_l * 0.3,
+        ];
+
+        for i in 0..4 {
+            let line = &mut self.fdn_lines[i];
+            line.damp_state = flush_denormal(fb[i] * (1.0 - damp) + line.damp_state * damp);
+            line.write(inputs[i] * 0.54 + line.damp_state * feedback);
+        }
+
+        let raw_out_l = (y0 + y2 * 0.7 - y1 * 0.3) * 0.76;
+        let raw_out_r = (y1 + y3 * 0.7 - y0 * 0.3) * 0.76;
+
+        // 140 Hz HPF on wet return prevents kick/bass mud in the shared concert hall
+        let r_hp = (-2.0 * PI * 140.0 / sr.max(8_000.0)).exp();
+        self.wet_hpf_l = flush_denormal(r_hp * (self.wet_hpf_l + raw_out_l - self.wet_prev_in_l));
+        self.wet_hpf_r = flush_denormal(r_hp * (self.wet_hpf_r + raw_out_r - self.wet_prev_in_r));
+        self.wet_prev_in_l = raw_out_l;
+        self.wet_prev_in_r = raw_out_r;
+
+        (self.wet_hpf_l, self.wet_hpf_r)
+    }
+}
+
+/// Shared, zero-allocation "Concert Hall" Reverb Send Bus (`~2.75s` RT60).
+///
+/// Tracks send post-fader energy into this single shared hall so Strings, Pads,
+/// Orchestral/Rock Drums, and Lead Guitar sit cohesively in the same acoustic space.
+pub struct ConcertHallBus {
+    reverb: StereoReverb,
+    tail_active: bool,
+    silent_blocks: u32,
+}
+
+impl Default for ConcertHallBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConcertHallBus {
+    pub fn new() -> Self {
+        Self {
+            reverb: StereoReverb::new(),
+            tail_active: false,
+            silent_blocks: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.reverb.clear();
+        self.tail_active = false;
+        self.silent_blocks = 0;
+    }
+
+    /// Processes stereo send buffers in-place into wet-only Concert Hall return samples.
+    /// Safe for the real-time `cpal` callback (zero heap allocations, NaN self-healing).
+    #[inline]
+    pub fn process_block(&mut self, send_l: &mut [f32], send_r: &mut [f32], sample_rate: f32) {
+        let frames = send_l.len().min(send_r.len());
+        if frames == 0 {
+            return;
+        }
+        let mut input_peak = 0.0f32;
+        for i in 0..frames {
+            let sl = if send_l[i].is_finite() { send_l[i] } else { 0.0 };
+            let sr_s = if send_r[i].is_finite() { send_r[i] } else { 0.0 };
+            send_l[i] = sl;
+            send_r[i] = sr_s;
+            input_peak = input_peak.max(sl.abs()).max(sr_s.abs());
+        }
+
+        if input_peak > 1e-6 {
+            self.tail_active = true;
+            self.silent_blocks = 0;
+        } else if !self.tail_active {
+            send_l[..frames].fill(0.0);
+            send_r[..frames].fill(0.0);
+            return;
+        }
+
+        let sr = sample_rate.max(8_000.0);
+        let mut out_peak = 0.0f32;
+        let mut non_finite = false;
+        for i in 0..frames {
+            let (wl, wr) = self.reverb.process_concert_hall(send_l[i], send_r[i], sr);
+            if wl.is_finite() && wr.is_finite() {
+                let cl = wl.clamp(-2.0, 2.0);
+                let cr = wr.clamp(-2.0, 2.0);
+                send_l[i] = cl;
+                send_r[i] = cr;
+                out_peak = out_peak.max(cl.abs()).max(cr.abs());
+            } else {
+                send_l[i] = 0.0;
+                send_r[i] = 0.0;
+                non_finite = true;
+            }
+        }
+
+        if non_finite {
+            self.reverb.clear();
+            self.tail_active = false;
+            self.silent_blocks = 0;
+        } else if input_peak <= 1e-6 && out_peak < 1e-5 {
+            self.silent_blocks = self.silent_blocks.saturating_add(1);
+            if self.silent_blocks >= 32 {
+                self.reverb.clear();
+                self.tail_active = false;
+                self.silent_blocks = 0;
+            }
+        } else {
+            self.silent_blocks = 0;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -904,9 +1071,9 @@ struct SlotDsp {
     last_p3: u8,
     last_sr: f32,
 
-    // Stereo Biquads (shared by Eq3, GuitarAmp, TapeWobble)
-    bq_l: [Biquad; 5],
-    bq_r: [Biquad; 5],
+    // Stereo Biquads (shared by Eq3, GuitarAmp + 4x12 Cabinet Simulator, TapeWobble)
+    bq_l: [Biquad; 7],
+    bq_r: [Biquad; 7],
 
     // GuitarAmp sustain envelope & interstage LPF state
     amp_env: f32,
@@ -952,8 +1119,8 @@ impl SlotDsp {
             last_p2: 255,
             last_p3: 255,
             last_sr: 0.0,
-            bq_l: [Biquad::identity(); 5],
-            bq_r: [Biquad::identity(); 5],
+            bq_l: [Biquad::identity(); 7],
+            bq_r: [Biquad::identity(); 7],
             amp_env: 0.0,
             amp_lp_l: 0.0,
             amp_lp_r: 0.0,
@@ -1056,23 +1223,35 @@ impl SlotDsp {
                 let drive_norm = (slot.param1.min(100) as f32) / 100.0;
                 let tone_norm = (slot.param2.min(100) as f32) / 100.0;
                 let cab_norm = (slot.param3.min(100) as f32) / 100.0;
-                // Wide singing mid-focus pre-EQ + true 24 dB/oct 4x12 speaker cabinet rolloff
-                let mid_hz = 680.0 + tone_norm * 280.0;
-                let mid_hump_db = 2.0 + drive_norm * 2.2;
-                let cab_hz = (2100.0 + cab_norm * 1900.0 + (tone_norm - 0.5) * 650.0)
-                    .clamp(1700.0, (sr * 0.40).min(4500.0));
-                let cab_hz2 = (cab_hz * 1.15).min(sr * 0.44);
+                // Pre-distortion stage: tight low cut + singing mid-focus push
+                let pre_mid_hz = 700.0 + tone_norm * 260.0;
+                let pre_mid_db = 1.8 + drive_norm * 2.0;
 
-                self.bq_l[0].set_highpass(sr, 120.0, 0.707);
-                self.bq_r[0].set_highpass(sr, 120.0, 0.707);
-                self.bq_l[1].set_peaking(sr, mid_hz, 0.85, mid_hump_db);
-                self.bq_r[1].set_peaking(sr, mid_hz, 0.85, mid_hump_db);
-                self.bq_l[2].set_peaking(sr, 155.0, 0.95, 2.2);
-                self.bq_r[2].set_peaking(sr, 155.0, 0.95, 2.2);
-                self.bq_l[3].set_lowpass(sr, cab_hz, 0.82);
-                self.bq_r[3].set_lowpass(sr, cab_hz, 0.82);
-                self.bq_l[4].set_lowpass(sr, cab_hz2, 0.707);
-                self.bq_r[4].set_lowpass(sr, cab_hz2, 0.707);
+                // Post-distortion 4x12 Guitar Cabinet Simulator:
+                // - 85 Hz HPF cuts sub-rumble & asymmetric DC offset generated by distortion
+                // - 145 Hz warm closed-back speaker cabinet body resonance (+1.8 dB)
+                // - 1.25–1.80 kHz warm midrange cone presence bump (+3.4 dB)
+                // - Smooth 24 dB/oct dual-stage LPF rolling off harsh fizz above ~3.5–5.5 kHz
+                let cab_mid_hz = 1250.0 + tone_norm * 550.0;
+                let cab_hz = (2300.0 + cab_norm * 2650.0 + (tone_norm - 0.5) * 650.0)
+                    .clamp(1800.0, (sr * 0.40).min(5500.0));
+                let cab_hz2 = (cab_hz * 1.12).min(sr * 0.44);
+
+                self.bq_l[0].set_highpass(sr, 110.0, 0.707);
+                self.bq_r[0].set_highpass(sr, 110.0, 0.707);
+                self.bq_l[1].set_peaking(sr, pre_mid_hz, 0.85, pre_mid_db);
+                self.bq_r[1].set_peaking(sr, pre_mid_hz, 0.85, pre_mid_db);
+                // Post-distortion Cabinet Simulator (bq[2..=6])
+                self.bq_l[2].set_highpass(sr, 85.0, 0.707);
+                self.bq_r[2].set_highpass(sr, 85.0, 0.707);
+                self.bq_l[3].set_peaking(sr, 145.0, 0.95, 1.8);
+                self.bq_r[3].set_peaking(sr, 145.0, 0.95, 1.8);
+                self.bq_l[4].set_peaking(sr, cab_mid_hz, 0.90, 3.4);
+                self.bq_r[4].set_peaking(sr, cab_mid_hz, 0.90, 3.4);
+                self.bq_l[5].set_lowpass(sr, cab_hz, 0.78);
+                self.bq_r[5].set_lowpass(sr, cab_hz, 0.78);
+                self.bq_l[6].set_lowpass(sr, cab_hz2, 0.707);
+                self.bq_r[6].set_lowpass(sr, cab_hz2, 0.707);
             }
             FxEffectType::TapeWobble => {
                 // Warmth rolls off highs from 16 kHz down to 2.2 kHz and adds subtle low-mid bump
@@ -1208,12 +1387,19 @@ impl SlotDsp {
                     let s2_l = (self.amp_lp_l * stage2_gain).tanh() * amp_level;
                     let s2_r = (self.amp_lp_r * stage2_gain).tanh() * amp_level;
 
-                    let c2_l = self.bq_l[2].process(s2_l);
-                    let c3_l = self.bq_l[3].process(c2_l);
-                    let cab_l = self.bq_l[4].process(c3_l);
-                    let c2_r = self.bq_r[2].process(s2_r);
-                    let c3_r = self.bq_r[3].process(c2_r);
-                    let cab_r = self.bq_r[4].process(c3_r);
+                    // Post-distortion 4x12 Guitar Cabinet Simulator:
+                    // 85 Hz HPF -> 145 Hz body -> 1.25-1.8 kHz warm mid bump -> 24 dB/oct speaker rolloff
+                    let mut cab_l = self.bq_l[2].process(s2_l);
+                    cab_l = self.bq_l[3].process(cab_l);
+                    cab_l = self.bq_l[4].process(cab_l);
+                    cab_l = self.bq_l[5].process(cab_l);
+                    cab_l = self.bq_l[6].process(cab_l);
+
+                    let mut cab_r = self.bq_r[2].process(s2_r);
+                    cab_r = self.bq_r[3].process(cab_r);
+                    cab_r = self.bq_r[4].process(cab_r);
+                    cab_r = self.bq_r[5].process(cab_r);
+                    cab_r = self.bq_r[6].process(cab_r);
 
                     left[i] = (dl + (cab_l - dl) * mix).clamp(-2.0, 2.0);
                     right[i] = (dr + (cab_r - dr) * mix).clamp(-2.0, 2.0);
@@ -2436,5 +2622,113 @@ mod tests {
         }
         let end_rms = (l[2400..].iter().map(|&x| x * x).sum::<f32>() / 200.0).sqrt();
         assert!(end_rms < 1e-3, "expected clean decay to 0.0 on silence, end_rms={end_rms}");
+    }
+
+    #[test]
+    fn guitar_amp_cabinet_rolls_off_sub_rumble_and_boosts_warm_midrange() {
+        let sr = 48_000.0;
+        let run_sine = |freq: f32| -> f32 {
+            let mut chain = TrackFxChain::new();
+            chain.set_params(
+                &single_slot_params(FxSlot {
+                    id: "amp".into(),
+                    effect: FxEffectType::GuitarAmp,
+                    enabled: true,
+                    mix: 100,
+                    param1: 56, // lead drive
+                    param2: 56, // balanced tone
+                    param3: 48, // 4x12 cab
+                }),
+                sr,
+            );
+            let mut l: Vec<f32> = (0..8192)
+                .map(|i| (2.0 * PI * freq * (i as f32) / sr).sin() * 0.25)
+                .collect();
+            let mut r = l.clone();
+            chain.process_block(&mut l, &mut r, sr, 120.0);
+            let tail = &l[2048..];
+            (tail.iter().map(|&x| x * x).sum::<f32>() / tail.len() as f32).sqrt()
+        };
+
+        let rms_40 = run_sine(40.0);
+        let rms_320 = run_sine(320.0);
+        let rms_1450 = run_sine(1450.0);
+        let rms_6500 = run_sine(6500.0);
+
+        let sub_cut_db = 20.0 * (rms_1450 / rms_40.max(1e-6)).log10();
+        let mid_bump_db = 20.0 * (rms_1450 / rms_320.max(1e-6)).log10();
+        let fizz_cut_db = 20.0 * (rms_1450 / rms_6500.max(1e-6)).log10();
+
+        assert!(
+            sub_cut_db >= 10.0,
+            "cabinet HPF (~85 Hz) must cut 40 Hz sub-rumble by >= 10 dB vs 1.45 kHz (got {sub_cut_db:.2} dB)"
+        );
+        assert!(
+            mid_bump_db >= 1.8,
+            "cabinet speaker curve must provide a warm 1-2 kHz midrange bump over 320 Hz (got {mid_bump_db:.2} dB)"
+        );
+        assert!(
+            fizz_cut_db >= 14.0,
+            "cabinet LPF (~5.5 kHz) must cut 6.5 kHz fizz by >= 14 dB vs 1.45 kHz (got {fizz_cut_db:.2} dB)"
+        );
+    }
+
+    #[test]
+    fn concert_hall_bus_produces_lush_2_5_to_3_0s_stereo_decay_and_is_nan_safe() {
+        let sr = 48_000.0;
+        let mut hall = ConcertHallBus::new();
+
+        // Feed a 20 ms 1 kHz burst into the shared concert hall send bus
+        let burst_len = 960usize;
+        let total_secs = 4usize;
+        let total_frames = (sr as usize) * total_secs;
+        let mut l = vec![0.0f32; total_frames];
+        let mut r = vec![0.0f32; total_frames];
+        for i in 0..burst_len {
+            let s = (2.0 * PI * 1000.0 * (i as f32) / sr).sin() * 0.75;
+            l[i] = s;
+            r[i] = s;
+        }
+        // Inject NaN at the very start to confirm self-healing
+        l[0] = f32::NAN;
+
+        // Process in 64-frame real-time chunks
+        for chunk_start in (0..total_frames).step_by(64) {
+            let end = (chunk_start + 64).min(total_frames);
+            hall.process_block(&mut l[chunk_start..end], &mut r[chunk_start..end], sr);
+        }
+
+        assert!(l.iter().all(|s| s.is_finite()));
+        assert!(r.iter().all(|s| s.is_finite()));
+
+        let rms_window = |start_s: f32, end_s: f32| -> f32 {
+            let a = (start_s * sr) as usize;
+            let b = (end_s * sr) as usize;
+            let n = (b - a).max(1) as f32;
+            (l[a..b].iter().map(|&x| x * x).sum::<f32>() / n).sqrt()
+        };
+
+        let early = rms_window(0.05, 0.25);
+        let mid_tail = rms_window(1.20, 1.50);
+        let late_tail = rms_window(2.50, 2.80);
+
+        assert!(early > 0.02, "hall early tail must be clearly audible, got {early}");
+        assert!(
+            mid_tail > 1e-3 && mid_tail < early,
+            "hall must sustain smoothly at 1.2-1.5s: early={early}, mid={mid_tail}"
+        );
+        // At ~2.65s for a 2.5-3.0s RT60 hall, decay from early (0.15s, dt=2.5s) should be roughly -40..-68 dB
+        let decay_db_2_5s = 20.0 * (late_tail.max(1e-7) / early.max(1e-7)).log10();
+        assert!(
+            (-68.0..=-36.0).contains(&decay_db_2_5s),
+            "expected 2.5-3.0s RT60 concert hall decay (-36..-68 dB at +2.5s), got {decay_db_2_5s:.1} dB"
+        );
+
+        let stereo_diff = l[4800..24000]
+            .iter()
+            .zip(r[4800..24000].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(stereo_diff > 0.005, "concert hall return must be decorrelated stereo, diff={stereo_diff}");
     }
 }

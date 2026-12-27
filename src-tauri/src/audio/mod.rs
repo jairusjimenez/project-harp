@@ -24,7 +24,7 @@ use clips::{
 };
 use stretch_cache::{AudioCacheStats, ClearAudioCacheResult, StretchCache, StretchKey};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use fx::{FxParams, TrackFxChain, TrackFxUpdate, MAX_FX_BUSES};
+use fx::{ConcertHallBus, FxParams, TrackFxChain, TrackFxUpdate, MAX_FX_BUSES};
 use master::MasterBusChain;
 use metronome::MetronomeVoice;
 use mixer::{
@@ -684,6 +684,10 @@ impl AudioEngine {
         self.mixer.set_bus_sidechain_duck(bus, amount);
     }
 
+    pub fn set_track_hall_send(&self, bus: u8, amount: f32) {
+        self.mixer.set_bus_hall_send(bus, amount);
+    }
+
     pub fn sfz_registry(&self) -> Arc<SfzRegistry> {
         Arc::clone(&self.sfz_registry)
     }
@@ -897,6 +901,7 @@ struct RenderState {
     fx_chains: Vec<TrackFxChain>,
     bus_smoothers: [BusGainSmoother; MAX_FX_BUSES],
     sidechain_follower: SidechainEnvelopeFollower,
+    concert_hall: ConcertHallBus,
     master_chain: MasterBusChain,
     preview: PreviewPlayer,
     left_chunk: [f32; RENDER_CHUNK_FRAMES],
@@ -905,6 +910,8 @@ struct RenderState {
     bus_right: [f32; RENDER_CHUNK_FRAMES],
     kick_left: [f32; RENDER_CHUNK_FRAMES],
     kick_right: [f32; RENDER_CHUNK_FRAMES],
+    hall_left: [f32; RENDER_CHUNK_FRAMES],
+    hall_right: [f32; RENDER_CHUNK_FRAMES],
     overflow_garbage: [Option<AudioGarbage>; 16],
 }
 
@@ -925,6 +932,7 @@ impl RenderState {
             fx_chains,
             bus_smoothers: std::array::from_fn(|_| BusGainSmoother::new()),
             sidechain_follower: SidechainEnvelopeFollower::new(),
+            concert_hall: ConcertHallBus::new(),
             master_chain: MasterBusChain::new(48_000.0),
             preview: PreviewPlayer::new(),
             left_chunk: [0.0; RENDER_CHUNK_FRAMES],
@@ -933,6 +941,8 @@ impl RenderState {
             bus_right: [0.0; RENDER_CHUNK_FRAMES],
             kick_left: [0.0; RENDER_CHUNK_FRAMES],
             kick_right: [0.0; RENDER_CHUNK_FRAMES],
+            hall_left: [0.0; RENDER_CHUNK_FRAMES],
+            hall_right: [0.0; RENDER_CHUNK_FRAMES],
             overflow_garbage: std::array::from_fn(|_| None),
         }
     }
@@ -1148,6 +1158,8 @@ impl RenderState {
             self.right_chunk[..chunk].fill(0.0);
             self.kick_left[..chunk].fill(0.0);
             self.kick_right[..chunk].fill(0.0);
+            self.hall_left[..chunk].fill(0.0);
+            self.hall_right[..chunk].fill(0.0);
 
             for pass in 0..2 {
                 let kick_env = if pass == 1 {
@@ -1215,12 +1227,30 @@ impl RenderState {
                             target_l,
                             target_r,
                         );
+                        let hall_send = mixer.bus_hall_send(bus);
                         for i in 0..chunk {
-                            self.left_chunk[i] += self.bus_left[i];
-                            self.right_chunk[i] += self.bus_right[i];
+                            let bl = self.bus_left[i];
+                            let br = self.bus_right[i];
+                            self.left_chunk[i] += bl;
+                            self.right_chunk[i] += br;
+                            if hall_send > 0.001 {
+                                self.hall_left[i] += bl * hall_send;
+                                self.hall_right[i] += br * hall_send;
+                            }
                         }
                     }
                 }
+            }
+
+            // Sum Shared Concert Hall Reverb return (~2.75s decay) into main stereo bus
+            self.concert_hall.process_block(
+                &mut self.hall_left[..chunk],
+                &mut self.hall_right[..chunk],
+                sample_rate,
+            );
+            for i in 0..chunk {
+                self.left_chunk[i] += self.hall_left[i];
+                self.right_chunk[i] += self.hall_right[i];
             }
 
             // Run Master Bus mastering chain (sub-mono, glue compression, warmth/air, lookahead limiter)

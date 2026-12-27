@@ -562,10 +562,10 @@ export const FX_PRESETS: FxPresetDefinition[] = [
     name: "Rock Lead Amp",
     tagline: "Cascaded tube sustain + 4x12 cabinet + stereo delay & hall",
     slots: [
-      { effect: "guitarAmp", mix: 100, param1: 52, param2: 52, param3: 42 },
-      { effect: "eq3", mix: 100, param1: 48, param2: 48, param3: 44 },
-      { effect: "pingPongDelay", mix: 18, param1: 42, param2: 30 },
-      { effect: "reverb", mix: 30, param1: 66, param2: 58 },
+      { effect: "guitarAmp", mix: 100, param1: 56, param2: 56, param3: 48 },
+      { effect: "eq3", mix: 100, param1: 48, param2: 52, param3: 46 },
+      { effect: "pingPongDelay", mix: 22, param1: 42, param2: 34 },
+      { effect: "reverb", mix: 28, param1: 72, param2: 56 },
     ],
   },
   {

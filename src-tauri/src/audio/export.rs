@@ -8,7 +8,7 @@ use crate::audio::{
         clip_duration_beats, effective_tempo_rate, load_wav_mono, prepare_stretched_clip,
         resolve_stretch_params, AudioClipPlayer, ScheduledAudioClip, ScheduledAudioClipInput,
     },
-    fx::{FxParams, TrackFxChain, MAX_FX_BUSES},
+    fx::{ConcertHallBus, FxParams, TrackFxChain, MAX_FX_BUSES},
     master::MasterBusChain,
     mixer::{pan_gains, sidechain_gain_from_env, SidechainEnvelopeFollower},
     sequencer::{ScheduledControlEvent, ScheduledNote, TimelineSequencer},
@@ -29,7 +29,7 @@ use tauri_plugin_shell::ShellExt;
 
 pub const EXPORT_SAMPLE_RATE: u32 = 48_000;
 const EXPORT_CHUNK_FRAMES: usize = 64;
-const EXPORT_TAIL_SECS: f64 = 2.5;
+const EXPORT_TAIL_SECS: f64 = 3.2;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +44,8 @@ pub struct MixdownTrack {
     pub sfz_instrument_id: Option<String>,
     #[serde(default)]
     pub sidechain_duck: f32,
+    #[serde(default)]
+    pub hall_send: f32,
     pub notes: Vec<ScheduledNote>,
     #[serde(default)]
     pub control_events: Vec<ScheduledControlEvent>,
@@ -194,6 +196,7 @@ pub fn render_mixdown_to_wav_with_sfz(
         audible: false,
     }; MAX_FX_BUSES];
     let mut bus_sidechain_duck = [0.0f32; MAX_FX_BUSES];
+    let mut bus_hall_send = [0.0f32; MAX_FX_BUSES];
     let mut bus_sfz_ids: [Option<String>; MAX_FX_BUSES] = std::array::from_fn(|_| None);
 
     let mut fx_chains: Vec<TrackFxChain> = (0..MAX_FX_BUSES).map(|_| TrackFxChain::new()).collect();
@@ -215,6 +218,11 @@ pub fn render_mixdown_to_wav_with_sfz(
         };
         bus_sidechain_duck[bus] = if track.sidechain_duck.is_finite() {
             track.sidechain_duck.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        bus_hall_send[bus] = if track.hall_send.is_finite() {
+            track.hall_send.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -318,7 +326,10 @@ pub fn render_mixdown_to_wav_with_sfz(
         None => SynthBackend::fallback(),
     };
     for (bus, chain) in fx_chains.iter().enumerate().take(MAX_FX_BUSES) {
-        backend.set_bus_fx_has_reverb(bus, chain.config().has_reverb());
+        backend.set_bus_fx_has_reverb(
+            bus,
+            chain.config().has_reverb() || bus_hall_send[bus] > 0.05,
+        );
         if let (Some(reg), Some(sfz_id)) = (&sfz_registry, &bus_sfz_ids[bus]) {
             if let Some(inst) = reg.get_cached(sfz_id) {
                 let _ = backend.set_bus_sfz(bus, Some(inst));
@@ -345,6 +356,7 @@ pub fn render_mixdown_to_wav_with_sfz(
         .map_err(|e| format!("Failed to create temporary mixdown WAV: {e}"))?;
 
     let step_beat = beats_per_frame(bpm, sr as f64);
+    let mut concert_hall = ConcertHallBus::new();
     let mut master_chain = MasterBusChain::new(sr_f32);
     let mut sidechain_follower = SidechainEnvelopeFollower::new();
     let mut local_beat = 0.0f64;
@@ -355,6 +367,8 @@ pub fn render_mixdown_to_wav_with_sfz(
     let mut bus_right = [0.0f32; EXPORT_CHUNK_FRAMES];
     let mut kick_left = [0.0f32; EXPORT_CHUNK_FRAMES];
     let mut kick_right = [0.0f32; EXPORT_CHUNK_FRAMES];
+    let mut hall_left = [0.0f32; EXPORT_CHUNK_FRAMES];
+    let mut hall_right = [0.0f32; EXPORT_CHUNK_FRAMES];
     let mut last_pct = 0u8;
 
     while frame_offset < total_frames {
@@ -374,6 +388,8 @@ pub fn render_mixdown_to_wav_with_sfz(
         right_chunk[..chunk].fill(0.0);
         kick_left[..chunk].fill(0.0);
         kick_right[..chunk].fill(0.0);
+        hall_left[..chunk].fill(0.0);
+        hall_right[..chunk].fill(0.0);
 
         for pass in 0..2 {
             let kick_env = if pass == 1 {
@@ -431,12 +447,25 @@ pub fn render_mixdown_to_wav_with_sfz(
                     };
                     let gl = bus_mix[bus].left_gain * duck;
                     let gr = bus_mix[bus].right_gain * duck;
+                    let hs = bus_hall_send[bus];
                     for i in 0..chunk {
-                        left_chunk[i] += bus_left[i] * gl;
-                        right_chunk[i] += bus_right[i] * gr;
+                        let out_l = bus_left[i] * gl;
+                        let out_r = bus_right[i] * gr;
+                        left_chunk[i] += out_l;
+                        right_chunk[i] += out_r;
+                        if hs > 0.001 {
+                            hall_left[i] += out_l * hs;
+                            hall_right[i] += out_r * hs;
+                        }
                     }
                 }
             }
+        }
+
+        concert_hall.process_block(&mut hall_left[..chunk], &mut hall_right[..chunk], sr_f32);
+        for i in 0..chunk {
+            left_chunk[i] += hall_left[i];
+            right_chunk[i] += hall_right[i];
         }
 
         master_chain.process_block(
@@ -670,6 +699,7 @@ mod tests {
                     fx: FxParams::default(),
                     sfz_instrument_id: None,
                     sidechain_duck: 0.0,
+                    hall_send: 0.0,
                     notes: vec![ScheduledNote {
                         channel: 0,
                         bank: 0,
@@ -693,6 +723,7 @@ mod tests {
                     fx: FxParams::default(),
                     sfz_instrument_id: None,
                     sidechain_duck: 0.0,
+                    hall_send: 0.0,
                     notes: vec![ScheduledNote {
                         channel: 1,
                         bank: 0,
@@ -768,6 +799,7 @@ mod tests {
                 fx: FxParams::default(),
                 sfz_instrument_id: None,
                 sidechain_duck: 0.0,
+                hall_send: 0.0,
                 notes: vec![],
                 control_events: vec![],
                 audio_clips: vec![ScheduledAudioClipInput {
@@ -826,6 +858,7 @@ mod tests {
                 fx: FxParams::default(),
                 sfz_instrument_id: None,
                 sidechain_duck: 0.0,
+                hall_send: 0.0,
                 notes: vec![ScheduledNote {
                     channel: 0,
                     bank: 0,
@@ -906,6 +939,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     // Stray intro hit in quiet floor -> pruned
@@ -930,6 +964,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     // Quiet intro sustained note (fragmented across 80ms gap)
@@ -953,6 +988,7 @@ mod tests {
                 suggested_fx_params: None,
                 sfz_instrument_id: None,
                 default_sidechain_duck: 0,
+                default_hall_send: 0,
                 source_stem: None,
                 notes: vec![
                     TranscribedNote { pitch: 48, start_beat: 0.0, duration_beats: 1.0, velocity: 100, label: "C3".into() },
@@ -983,6 +1019,7 @@ mod tests {
                     fx: FxParams::default(),
                     sfz_instrument_id: None,
                     sidechain_duck: 0.0,
+                    hall_send: 0.0,
                     notes: tr
                         .notes
                         .iter()
@@ -1091,6 +1128,7 @@ mod tests {
                     fx: FxParams::default(),
                     sfz_instrument_id: Some("test:pluck".into()),
                     sidechain_duck: 0.0,
+                    hall_send: 0.0,
                     notes: vec![ScheduledNote {
                         channel: 0,
                         bank: crate::audio::soundfont::HARP_SFZ_BANK,
@@ -1113,6 +1151,7 @@ mod tests {
                     fx: FxParams::default(),
                     sfz_instrument_id: Some("missing:pack".into()),
                     sidechain_duck: 0.28,
+                    hall_send: 0.0,
                     notes: vec![ScheduledNote {
                         channel: 1,
                         bank: crate::audio::soundfont::HARP_SFZ_BANK,
@@ -1147,6 +1186,68 @@ mod tests {
             .collect();
         assert!(pcm.iter().all(|s| s.is_finite()));
         assert!(pcm.iter().any(|&s| s.abs() > 0.02));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_render_applies_shared_concert_hall_reverb_send_tail() {
+        let dir = std::env::temp_dir().join(format!("harp_hall_export_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_req = |hall_send: f32| MixdownRequest {
+            bpm: 120.0,
+            master_volume: 88.0,
+            bitrate_kbps: None,
+            tracks: vec![MixdownTrack {
+                bus: 0,
+                volume: 85.0,
+                pan: 0.0,
+                muted: false,
+                solo: false,
+                fx: FxParams::default(),
+                sfz_instrument_id: None,
+                sidechain_duck: 0.0,
+                hall_send,
+                notes: vec![ScheduledNote {
+                    channel: 0,
+                    bank: 0,
+                    program: 48,
+                    is_drum: false,
+                    note: 69,
+                    velocity: 105,
+                    start_beat: 0.0,
+                    duration_beats: 0.5, // 0.25s short note
+                }],
+                control_events: vec![],
+                audio_clips: vec![],
+            }],
+        };
+
+        let dry_wav = dir.join("dry.wav");
+        let wet_wav = dir.join("wet.wav");
+        render_mixdown_to_wav(&make_req(0.0), None, &dry_wav, 48_000, |_| {}).unwrap();
+        render_mixdown_to_wav(&make_req(0.35), None, &wet_wav, 48_000, |_| {}).unwrap();
+
+        let tail_rms = |path: &Path| -> f32 {
+            let mut r = hound::WavReader::open(path).unwrap();
+            let samples: Vec<f32> = r
+                .samples::<i16>()
+                .map(|s| s.unwrap() as f32 / i16::MAX as f32)
+                .collect();
+            // Stereo interleaved: inspect 1.0s..2.0s (well after the 0.25s note ended)
+            let a = 48_000 * 2;
+            let b = (48_000 * 4).min(samples.len());
+            let slice = &samples[a..b];
+            (slice.iter().map(|x| x * x).sum::<f32>() / slice.len().max(1) as f32).sqrt()
+        };
+
+        let dry_tail = tail_rms(&dry_wav);
+        let wet_tail = tail_rms(&wet_wav);
+        assert!(
+            wet_tail > dry_tail + 0.002,
+            "shared Concert Hall send (35%) must produce an audible 1.0-2.0s hall tail: dry={dry_tail:.5}, wet={wet_tail:.5}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

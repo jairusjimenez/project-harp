@@ -1,7 +1,9 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
+  Grid2X2,
   Grid3X3,
   Keyboard,
+  LayoutGrid,
   Library,
   Loader2,
   Music2,
@@ -36,6 +38,11 @@ const PianoRollDock = lazy(() =>
     default: m.PianoRollDock,
   }))
 );
+const StepSequencerDock = lazy(() =>
+  import("./StepSequencer/StepSequencerDock").then((m) => ({
+    default: m.StepSequencerDock,
+  }))
+);
 
 export function BottomDock() {
   const selectedTrack = useDawStore(
@@ -45,6 +52,8 @@ export function BottomDock() {
   const soundfont = useDawStore((s) => s.soundfont);
   const activeTab = useDawStore((s) => s.activeDockTab);
   const setActiveTab = useDawStore((s) => s.setActiveDockTab);
+  const drumDockView = useDawStore((s) => s.drumDockView);
+  const setDrumDockView = useDawStore((s) => s.setDrumDockView);
   const bindings = useKeybindStore((s) => s.bindings);
   const pluginInstalling = usePluginsStore(
     (s) => s.installingAi || s.installingPackId !== null
@@ -74,6 +83,19 @@ export function BottomDock() {
   const isInstrumentTrack =
     selectedTrack !== null && isTrackMidiActive(selectedTrack);
 
+  const isDrumTrack =
+    selectedTrack !== null &&
+    selectedTrack.preset !== "mic" &&
+    selectedTrack.preset !== "fx" &&
+    (selectedTrack.preset === "drums" || Boolean(instrument?.isDrum));
+
+  const isDrumInstrumentTrack = isInstrumentTrack && Boolean(instrument?.isDrum);
+
+  const isStepSequencerVisible =
+    activeTab === "instrument" &&
+    isDrumTrack &&
+    (drumDockView === "sequencer" || !isInstrumentTrack);
+
   const hasActiveFx =
     selectedTrack !== null &&
     !selectedTrack.fx.bypassed &&
@@ -86,6 +108,9 @@ export function BottomDock() {
       return pianoRollExpanded
         ? Math.max(380, Math.round(viewportHeight * 0.72))
         : Math.min(460, Math.max(340, Math.round(viewportHeight * 0.52)));
+    }
+    if (isStepSequencerVisible) {
+      return Math.min(430, Math.max(320, Math.round(viewportHeight * 0.45)));
     }
     return undefined;
   })();
@@ -298,13 +323,71 @@ export function BottomDock() {
               )}
             </div>
           )}
+
+          {isDrumTrack &&
+            (activeTab === "instrument" || activeTab === "pianoRoll") && (
+              <div
+                role="group"
+                aria-label="Drum editor view"
+                className="h-8 flex items-center bg-[#121418] border border-[#2E3442] rounded-lg p-0.5 gap-0.5 shrink-0"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrumDockView("sequencer");
+                    setActiveTab("instrument");
+                  }}
+                  aria-pressed={
+                    activeTab === "instrument" && drumDockView === "sequencer"
+                  }
+                  className={`h-7 px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    activeTab === "instrument" && drumDockView === "sequencer"
+                      ? "bg-[#F59E0B]/20 text-[#FDE68A] border border-[#F59E0B]/40"
+                      : "text-[#8F99AB] hover:text-[#F1F4F9]"
+                  }`}
+                >
+                  <LayoutGrid className="w-3 h-3" />
+                  <span>Step Sequencer</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrumDockView("pads");
+                    setActiveTab("instrument");
+                  }}
+                  aria-pressed={
+                    activeTab === "instrument" && drumDockView === "pads"
+                  }
+                  className={`h-7 px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    activeTab === "instrument" && drumDockView === "pads"
+                      ? "bg-[#F59E0B]/20 text-[#FDE68A] border border-[#F59E0B]/40"
+                      : "text-[#8F99AB] hover:text-[#F1F4F9]"
+                  }`}
+                >
+                  <Grid2X2 className="w-3 h-3" />
+                  <span>Drum Pads</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("pianoRoll")}
+                  aria-pressed={activeTab === "pianoRoll"}
+                  className={`h-7 px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    activeTab === "pianoRoll"
+                      ? "bg-[#38BDF8]/20 text-[#BAE6FD] border border-[#38BDF8]/40"
+                      : "text-[#8F99AB] hover:text-[#F1F4F9]"
+                  }`}
+                >
+                  <Grid3X3 className="w-3 h-3" />
+                  <span>Piano Roll</span>
+                </button>
+              </div>
+            )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
           {activeTab === "instrument" &&
-            selectedTrack &&
-            instrument?.isDrum &&
-            isInstrumentTrack && (
+            isDrumInstrumentTrack &&
+            drumDockView === "pads" && (
               <span className="text-[11px] text-[#8F99AB] hidden 2xl:flex items-center gap-1.5 mr-1">
                 <Keyboard className="w-3.5 h-3.5" />
                 <span>
@@ -344,7 +427,7 @@ export function BottomDock() {
       {/* Context-Aware Body */}
       <div
         className={
-          activeTab === "pianoRoll"
+          activeTab === "pianoRoll" || isStepSequencerVisible
             ? "flex-1 min-h-0 overflow-hidden"
             : "flex-1 min-h-0 p-3 sm:px-4 sm:py-2.5 overflow-x-auto"
         }
@@ -404,10 +487,23 @@ export function BottomDock() {
           </div>
         ) : selectedTrack.preset === "mic" ? (
           <MicStripDock track={selectedTrack} />
+        ) : isDrumTrack ? (
+          drumDockView === "sequencer" || !isInstrumentTrack ? (
+            <Suspense
+              fallback={
+                <div className="h-full flex items-center justify-center text-xs text-[#8F99AB] gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Loading Step Sequencer...</span>
+                </div>
+              }
+            >
+              <StepSequencerDock track={selectedTrack} />
+            </Suspense>
+          ) : (
+            <DrumPadsDock track={selectedTrack} />
+          )
         ) : !isInstrumentTrack ? (
           <FxRackDock track={selectedTrack} />
-        ) : instrument?.isDrum ? (
-          <DrumPadsDock track={selectedTrack} />
         ) : (
           <MelodicKeyboardDock track={selectedTrack} />
         )}

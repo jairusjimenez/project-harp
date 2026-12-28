@@ -352,3 +352,97 @@ test("computeDefaultScrollRowIndex centers on median existing note pitch or fall
   const lowIdx = pr.computeDefaultScrollRowIndex(lowNotes, rows, 4);
   assert.equal(rows[lowIdx].pitch, 38);
 });
+
+test("computeCanvasViewportSize clamps viewport to grid bounds to prevent phantom scrollbars", () => {
+  // Drum track (288px tall) inside tall expanded scroller (540px tall)
+  const drumVp = pr.computeCanvasViewportSize(1200, 540, 98, 2000, 288);
+  assert.equal(drumVp.width, 1102);
+  assert.equal(drumVp.height, 288);
+
+  // Ultrawide scroller (1800px) with narrow 8-bar grid (1024px)
+  const narrowVp = pr.computeCanvasViewportSize(1800, 400, 76, 1024, 900);
+  assert.equal(narrowVp.width, 1024);
+  assert.equal(narrowVp.height, 400);
+});
+
+test("Fold to Scale visiblePitches protects hidden out-of-scale notes across resize, quantize, octave transpose, copy, duplicate, and velocity sweep", () => {
+  const cMajor = instruments.parseMusicalKey("C Major");
+  const notes = [
+    makeNote("c", 60, 0.1, 1.0, 80, "C4"),
+    makeNote("hidden", 61, 0.1, 1.0, 80, "C#4"),
+    makeNote("e", 64, 0.6, 1.0, 80, "E4"),
+  ];
+  const { rows } = pr.buildPitchRows({
+    isDrum: false,
+    trackNotes: notes,
+    parsedKey: cMajor,
+    foldToScale: true,
+  });
+  const visiblePitches = new Set(rows.map((r) => r.pitch));
+  const allIds = new Set(["c", "hidden", "e"]);
+
+  // filterVisibleNoteIds strips hidden note ids
+  assert.deepEqual(pr.filterVisibleNoteIds(notes, ["c", "hidden", "e"], visiblePitches), ["c", "e"]);
+
+  // Resize leaves hidden note duration untouched
+  const resized = pr.resizeSelectedNotes(notes, allIds, "right", 0.5, "1/16", false, visiblePitches);
+  assert.equal(resized.find((n) => n.id === "c").durationBeats, 1.5);
+  assert.equal(resized.find((n) => n.id === "hidden").durationBeats, 1.0);
+
+  // Quantize leaves hidden note startBeat untouched
+  const quantized = pr.quantizeNotes(notes, new Set(), "1/16", 1.0, visiblePitches);
+  assert.equal(quantized.find((n) => n.id === "c").startBeat, 0);
+  assert.equal(quantized.find((n) => n.id === "hidden").startBeat, 0.1);
+
+  // Shift+Up octave transpose (+12) leaves hidden note pitch untouched and does not let it clamp chord
+  const transposed = pr.transposeSelectedNotes(notes, allIds, 12, rows, false, false, visiblePitches);
+  assert.equal(transposed.find((n) => n.id === "c").pitch, 72);
+  assert.equal(transposed.find((n) => n.id === "hidden").pitch, 61);
+  assert.equal(transposed.find((n) => n.id === "e").pitch, 76);
+
+  // Copy & duplicate exclude hidden notes
+  const clip = pr.copyNotesToClipboard(notes, allIds, visiblePitches);
+  assert.equal(clip.notes.length, 2);
+  assert.equal(clip.notes.some((n) => n.pitch === 61), false);
+
+  let seq = 0;
+  const dup = pr.duplicateSelectedNotes(notes, allIds, false, () => `d-${++seq}`, visiblePitches);
+  assert.equal(dup.duplicatedIds.length, 2);
+
+  // Velocity sweep leaves hidden note velocity untouched
+  const swept = pr.applyVelocitySweep(notes, new Set(), 0, 1.0, 115, 0.05, visiblePitches);
+  assert.equal(swept.nextNotes.find((n) => n.id === "c").velocity, 115);
+  assert.equal(swept.nextNotes.find((n) => n.id === "hidden").velocity, 80);
+});
+
+test("shouldApplyFocusScroll consumes each focus request seq once and ignores zoom/fold re-renders", () => {
+  assert.equal(pr.shouldApplyFocusScroll(1, null, false), true);
+  assert.equal(pr.shouldApplyFocusScroll(1, 1, false), false);
+  assert.equal(pr.shouldApplyFocusScroll(2, 1, false), true);
+  assert.equal(pr.shouldApplyFocusScroll(1, 1, true), true);
+  assert.equal(pr.shouldApplyFocusScroll(null, null, true), true);
+  assert.equal(pr.shouldApplyFocusScroll(null, null, false), false);
+});
+
+test("resolveSliceHit hit-tests the snapped cutBeat so pointerdown matches the visual cut guide", () => {
+  const { rows } = pr.buildPitchRows({
+    isDrum: false,
+    trackNotes: [],
+    parsedKey: null,
+    foldToScale: false,
+  });
+  const row60 = rows.findIndex((r) => r.pitch === 60);
+  // Note spans 1.0..2.0; click at rawBeat 1.21 snaps to 1.25 (inside note),
+  // and click at rawBeat 0.96 snaps to 1.0 (at edge -> inside note bounds for hitTest)
+  // Click at rawBeat 2.04 snaps to 2.0 (right edge), while note spanning 1.25..2.0 clicked at 1.20 snaps to 1.25
+  const notes = [makeNote("n1", 60, 1.0, 1.0)];
+  // Click slightly before 1.25? Better test: note spans 1.0..1.5, click at rawBeat 1.54 snaps to 1.5 (hit)
+  // Even clearer: note spans 1.25..2.0, click at rawBeat 1.15 snaps to 1.25 (inside note), whereas rawBeat 1.15 misses!
+  const offsetNotes = [makeNote("n2", 60, 1.25, 0.75)];
+  const rawHit = pr.hitTestNote(offsetNotes, 1.15, row60, rows, 96);
+  assert.equal(rawHit, null);
+  const resolved = pr.resolveSliceHit(offsetNotes, 1.15, row60, rows, 96, "1/16", false);
+  assert.equal(resolved.cutBeat, 1.25);
+  assert.equal(resolved.hit?.note.id, "n2");
+  assert.ok(notes.length === 1);
+});

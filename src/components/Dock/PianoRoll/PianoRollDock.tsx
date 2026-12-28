@@ -11,9 +11,11 @@ import { shouldIgnoreStudioShortcut } from "../../../lib/keyboardGuards";
 import {
   applyVelocitySweep,
   buildPitchRows,
+  computeCanvasViewportSize,
   computeDefaultScrollRowIndex,
   copyNotesToClipboard,
   duplicateSelectedNotes,
+  filterVisibleNoteIds,
   findNotesInMarquee,
   floorBeatToGrid,
   hitTestNote,
@@ -22,6 +24,8 @@ import {
   pasteNotesFromClipboard,
   quantizeNotes,
   resizeSelectedNotes,
+  resolveSliceHit,
+  shouldApplyFocusScroll,
   sliceNotesAtBeat,
   snapBeatToGrid,
   transposeSelectedNotes,
@@ -192,6 +196,14 @@ export function PianoRollDock({
   const totalGridWidth = Math.max(800, totalBeats * zoomX);
   const totalRowsHeight = Math.max(120, rows.length * rowHeight);
 
+  const visiblePitches = useMemo(
+    () =>
+      !isDrum && foldToScale && parsedKey
+        ? new Set(rows.map((r) => r.pitch))
+        : undefined,
+    [isDrum, foldToScale, parsedKey, rows]
+  );
+
   const ghostNotes = useMemo<GhostNoteRenderItem[]>(() => {
     if (!ghostNotesEnabled || !selectedTrack || !isMidiTrack || isDrum) return [];
     const items: GhostNoteRenderItem[] = [];
@@ -255,6 +267,8 @@ export function PianoRollDock({
     timer: number | null;
   } | null>(null);
   const lastAutoScrolledTrackIdRef = useRef<string | null>(null);
+  const lastHandledFocusSeqRef = useRef<number | null>(null);
+  const rulerScrubRef = useRef(false);
 
   // Live snapshot ref so rAF draw & event handlers always read fresh state without re-binding listeners
   const latestRef = useRef({
@@ -263,11 +277,14 @@ export function PianoRollDock({
     instrument,
     isDrum,
     rows,
+    visiblePitches,
     ghostNotes,
     selectedIdsSet,
     zoomX,
     rowHeight,
     totalBars,
+    totalGridWidth,
+    totalRowsHeight,
     snapDivision,
     foldToScale,
     scaleHighlightActive,
@@ -285,11 +302,14 @@ export function PianoRollDock({
     instrument,
     isDrum,
     rows,
+    visiblePitches,
     ghostNotes,
     selectedIdsSet,
     zoomX,
     rowHeight,
     totalBars,
+    totalGridWidth,
+    totalRowsHeight,
     snapDivision,
     foldToScale,
     scaleHighlightActive,
@@ -378,10 +398,17 @@ export function PianoRollDock({
       return;
     }
 
-    const scrollLeft = Math.max(0, scroller.scrollLeft);
-    const scrollTop = Math.max(0, scroller.scrollTop);
-    const viewportW = Math.max(160, scroller.clientWidth - state.sidebarWidth);
-    const viewportH = Math.max(80, scroller.clientHeight);
+    const { width: viewportW, height: viewportH } = computeCanvasViewportSize(
+      scroller.clientWidth,
+      scroller.clientHeight,
+      state.sidebarWidth,
+      state.totalGridWidth,
+      state.totalRowsHeight
+    );
+    const maxScrollLeft = Math.max(0, state.totalGridWidth - viewportW);
+    const maxScrollTop = Math.max(0, state.totalRowsHeight - viewportH);
+    const scrollLeft = Math.max(0, Math.min(maxScrollLeft, scroller.scrollLeft));
+    const scrollTop = Math.max(0, Math.min(maxScrollTop, scroller.scrollTop));
     const activeNotes = draftNotesRef.current ?? state.selectedTrack.notes;
     const activeSelection = draftSelectedIdsRef.current ?? state.selectedIdsSet;
 
@@ -493,6 +520,7 @@ export function PianoRollDock({
           zoomX: state.zoomX,
           totalBars: state.totalBars,
           notes: activeNotes,
+          visiblePitches: state.visiblePitches,
           selectedIds: activeSelection,
           trackColor: state.selectedTrack.color,
           hoverNoteId: hoverRef.current.noteId,
@@ -565,47 +593,93 @@ export function PianoRollDock({
     };
   }, [scheduleRender, isMidiTrack, velocityLaneOpen]);
 
-  // Center scroll when switching track or responding to double-click focus request
+  // Strip hidden out-of-scale notes from selection when Fold to Scale activates or key changes
+  useEffect(() => {
+    if (!visiblePitches || !selectedTrack || selectedNoteIds.length === 0) return;
+    const kept = filterVisibleNoteIds(
+      selectedTrack.notes,
+      selectedNoteIds,
+      visiblePitches
+    );
+    if (kept.length !== selectedNoteIds.length) {
+      selectNotes(kept);
+    }
+  }, [visiblePitches, selectedTrack, selectedNoteIds, selectNotes]);
+
+  // Native non-passive wheel listener so Ctrl+Wheel and Alt+Wheel cleanly block browser zoom/scroll
   useEffect(() => {
     const scroller = scrollerRef.current;
-    if (!scroller || !selectedTrack || !isMidiTrack || rows.length === 0) return;
+    if (!scroller) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.15 : 0.87;
+        setZoomX((z) => Math.round(Math.max(32, Math.min(240, z * factor))));
+      } else if (e.altKey) {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 2 : -2;
+        if (latestRef.current.isDrum) {
+          setDrumRowHeight((h) => Math.max(16, Math.min(36, h + delta)));
+        } else {
+          setMelodicRowHeight((h) => Math.max(12, Math.min(32, h + delta)));
+        }
+      }
+    };
+    scroller.addEventListener("wheel", onWheel, { passive: false });
+    return () => scroller.removeEventListener("wheel", onWheel);
+  }, [isMidiTrack]);
 
-    const matchesFocus =
-      pianoRollFocusRequest && pianoRollFocusRequest.trackId === selectedTrack.id;
+  // Center scroll when switching track or responding once to a new double-click focus request
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    const state = latestRef.current;
+    if (!scroller || !selectedTrack || !isMidiTrack || state.rows.length === 0) return;
+
+    const focusSeq =
+      pianoRollFocusRequest && pianoRollFocusRequest.trackId === selectedTrack.id
+        ? pianoRollFocusRequest.seq
+        : null;
     const trackChanged = lastAutoScrolledTrackIdRef.current !== selectedTrack.id;
-    if (!matchesFocus && !trackChanged) return;
-    lastAutoScrolledTrackIdRef.current = selectedTrack.id;
+    if (!shouldApplyFocusScroll(focusSeq, lastHandledFocusSeqRef.current, trackChanged)) {
+      return;
+    }
 
+    lastAutoScrolledTrackIdRef.current = selectedTrack.id;
+    if (focusSeq !== null) {
+      lastHandledFocusSeqRef.current = focusSeq;
+    }
+
+    const matchesFocus = focusSeq !== null && pianoRollFocusRequest !== null;
     let targetRowIdx: number;
     if (matchesFocus && typeof pianoRollFocusRequest.pitch === "number") {
-      const idx = rows.findIndex((r) => r.pitch === pianoRollFocusRequest.pitch);
+      const idx = state.rows.findIndex((r) => r.pitch === pianoRollFocusRequest.pitch);
       targetRowIdx =
         idx >= 0
           ? idx
           : computeDefaultScrollRowIndex(
               selectedTrack.notes,
-              rows,
+              state.rows,
               selectedTrack.octave
             );
     } else {
       targetRowIdx = computeDefaultScrollRowIndex(
         selectedTrack.notes,
-        rows,
+        state.rows,
         selectedTrack.octave
       );
     }
 
     const desiredTop = Math.max(
       0,
-      targetRowIdx * rowHeight - Math.max(80, scroller.clientHeight) * 0.45
+      targetRowIdx * state.rowHeight - Math.max(80, scroller.clientHeight) * 0.45
     );
     scroller.scrollTop = desiredTop;
 
     if (matchesFocus && typeof pianoRollFocusRequest.beat === "number") {
       const desiredLeft = Math.max(
         0,
-        pianoRollFocusRequest.beat * zoomX -
-          Math.max(120, scroller.clientWidth - sidebarWidth) * 0.3
+        pianoRollFocusRequest.beat * state.zoomX -
+          Math.max(120, scroller.clientWidth - state.sidebarWidth) * 0.3
       );
       scroller.scrollLeft = desiredLeft;
     }
@@ -614,10 +688,6 @@ export function PianoRollDock({
     selectedTrack?.id,
     isMidiTrack,
     pianoRollFocusRequest?.seq,
-    rows.length,
-    rowHeight,
-    zoomX,
-    sidebarWidth,
     scheduleRender,
   ]);
 
@@ -658,20 +728,26 @@ export function PianoRollDock({
         }
       }
 
-      // Select all
+      // Select all (respecting Fold to Scale visibility)
       if (mod && lower === "a") {
         e.preventDefault();
-        selectNotes(track.notes.map((n) => n.id));
+        const allVisibleIds = filterVisibleNoteIds(
+          track.notes,
+          track.notes.map((n) => n.id),
+          state.visiblePitches
+        );
+        selectNotes(allVisibleIds);
         return;
       }
 
-      // Copy
+      // Copy (respecting Fold to Scale visibility)
       if (mod && lower === "c") {
         if (state.selectedIdsSet.size === 0) return;
         e.preventDefault();
         clipboardRef.current = copyNotesToClipboard(
           track.notes,
-          state.selectedIdsSet
+          state.selectedIdsSet,
+          state.visiblePitches
         );
         return;
       }
@@ -698,7 +774,7 @@ export function PianoRollDock({
         return;
       }
 
-      // Duplicate
+      // Duplicate (respecting Fold to Scale visibility)
       if (mod && lower === "d") {
         if (state.selectedIdsSet.size === 0) return;
         e.preventDefault();
@@ -706,7 +782,8 @@ export function PianoRollDock({
           track.notes,
           state.selectedIdsSet,
           state.isDrum,
-          makePianoRollNoteId
+          makePianoRollNoteId,
+          state.visiblePitches
         );
         if (dup.duplicatedIds.length > 0) {
           commitTrackNotes(track.id, dup.nextNotes, {
@@ -733,11 +810,16 @@ export function PianoRollDock({
           steps,
           state.rows,
           useFoldStep,
-          state.isDrum
+          state.isDrum,
+          state.visiblePitches
         );
         if (nextNotes !== track.notes) {
           commitTrackNotes(track.id, nextNotes);
-          const lead = nextNotes.find((n) => state.selectedIdsSet.has(n.id));
+          const lead = nextNotes.find(
+            (n) =>
+              state.selectedIdsSet.has(n.id) &&
+              (!state.visiblePitches || state.visiblePitches.has(n.pitch))
+          );
           if (lead) triggerPreviewNote(lead.pitch, lead.velocity, 180);
         }
       }
@@ -814,17 +896,18 @@ export function PianoRollDock({
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
 
-    // Slice tool
+    // Slice tool (hit-tests snapped cutBeat to match the visual guide)
     if (state.tool === "slice") {
-      const cutBeat = snapBeatToGrid(coords.beat, state.snapDivision, e.altKey);
-      slicePreviewBeatRef.current = cutBeat;
-      const hit = hitTestNote(
+      const { cutBeat, hit } = resolveSliceHit(
         track.notes,
         coords.beat,
         coords.rowIndex,
         state.rows,
-        state.zoomX
+        state.zoomX,
+        state.snapDivision,
+        e.altKey
       );
+      slicePreviewBeatRef.current = cutBeat;
       let workingNotes = track.notes;
       const slicedNoteIds = new Set<string>();
       let slicedAny = false;
@@ -1085,7 +1168,8 @@ export function PianoRollDock({
         active.edge,
         deltaBeat,
         state.snapDivision,
-        e.altKey
+        e.altKey,
+        state.visiblePitches
       );
       if (nextNotes !== active.originNotes) {
         active.resized = true;
@@ -1221,6 +1305,24 @@ export function PianoRollDock({
     scheduleRender();
   };
 
+  const cancelGridPointer = () => {
+    const active = dragRef.current;
+    dragRef.current = null;
+    releasePreviewNote();
+    const hadDraft = draftNotesRef.current !== null;
+    draftNotesRef.current = null;
+    draftSelectedIdsRef.current = null;
+    marqueeRef.current = null;
+
+    if (active && hadDraft) {
+      const state = latestRef.current;
+      if (state.isPlaying && state.selectedTrack && state.isMidiTrack) {
+        previewTrackNotesSync(state.selectedTrack.id, state.selectedTrack.notes);
+      }
+    }
+    scheduleRender();
+  };
+
   const handleGridPointerLeave = () => {
     if (dragRef.current) return;
     if (hoverRef.current.noteId !== null || slicePreviewBeatRef.current !== null) {
@@ -1230,35 +1332,34 @@ export function PianoRollDock({
     }
   };
 
-  // Ctrl+Wheel horizontal zoom, Alt+Wheel vertical zoom
-  const handleGridWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.ctrlKey) {
-      e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.15 : 0.87;
-      setZoomX((z) => Math.round(Math.max(32, Math.min(240, z * factor))));
-    } else if (e.altKey) {
-      e.preventDefault();
-      const delta = e.deltaY < 0 ? 2 : -2;
-      if (isDrum) {
-        setDrumRowHeight((h) => Math.max(16, Math.min(36, h + delta)));
-      } else {
-        setMelodicRowHeight((h) => Math.max(12, Math.min(32, h + delta)));
-      }
-    }
-  };
-
-  // Ruler scrubbing
-  const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
+  // Ruler click & drag scrubbing
+  const seekFromRulerClientX = (clientX: number) => {
     const scroller = scrollerRef.current;
     const wrap = rulerWrapRef.current;
     if (!scroller || !wrap) return;
     const rect = wrap.getBoundingClientRect();
     const beat = Math.max(
       0,
-      (scroller.scrollLeft + (e.clientX - rect.left)) / latestRef.current.zoomX
+      (scroller.scrollLeft + (clientX - rect.left)) / latestRef.current.zoomX
     );
     void seekToBeat(beat);
+  };
+
+  const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    rulerScrubRef.current = true;
+    seekFromRulerClientX(e.clientX);
+  };
+
+  const handleRulerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!rulerScrubRef.current) return;
+    seekFromRulerClientX(e.clientX);
+  };
+
+  const handleRulerPointerUp = () => {
+    rulerScrubRef.current = false;
   };
 
   // Velocity lane pointer sweep
@@ -1295,7 +1396,8 @@ export function PianoRollDock({
       coords.beat,
       coords.beat,
       coords.velocity,
-      hitWindowBeats
+      hitWindowBeats,
+      state.visiblePitches
     );
     velocityDragRef.current = {
       pointerId: e.pointerId,
@@ -1331,7 +1433,8 @@ export function PianoRollDock({
       active.prevBeat,
       coords.beat,
       coords.velocity,
-      hitWindowBeats
+      hitWindowBeats,
+      state.visiblePitches
     );
     active.prevBeat = coords.beat;
     active.workingNotes = swept.nextNotes;
@@ -1361,6 +1464,22 @@ export function PianoRollDock({
     scheduleRender();
   };
 
+  const cancelVelocityPointer = () => {
+    const active = velocityDragRef.current;
+    velocityDragRef.current = null;
+    activeVelocityLabelRef.current = null;
+    const hadDraft = draftNotesRef.current !== null;
+    draftNotesRef.current = null;
+
+    if (active && hadDraft) {
+      const state = latestRef.current;
+      if (state.isPlaying && state.selectedTrack && state.isMidiTrack) {
+        previewTrackNotesSync(state.selectedTrack.id, state.selectedTrack.notes);
+      }
+    }
+    scheduleRender();
+  };
+
   // Toolbar handlers
   const handleToggleScaleHighlight = () => {
     if (!musicalKey) {
@@ -1384,7 +1503,8 @@ export function PianoRollDock({
       selectedTrack.notes,
       selectedIdsSet,
       snapDivision,
-      quantizeStrength
+      quantizeStrength,
+      visiblePitches
     );
     if (nextNotes === selectedTrack.notes) {
       useDawStore.getState().showToast("Notes are already aligned to the grid");
@@ -1487,8 +1607,12 @@ export function PianoRollDock({
         <div
           ref={rulerWrapRef}
           onPointerDown={handleRulerPointerDown}
-          title="Click ruler to move playhead"
-          className="flex-1 relative overflow-hidden cursor-pointer"
+          onPointerMove={handleRulerPointerMove}
+          onPointerUp={handleRulerPointerUp}
+          onPointerCancel={handleRulerPointerUp}
+          onLostPointerCapture={handleRulerPointerUp}
+          title="Click or drag ruler to scrub playhead"
+          className="flex-1 relative overflow-hidden cursor-ew-resize touch-none"
         >
           <canvas ref={rulerCanvasRef} className="block" />
         </div>
@@ -1497,7 +1621,6 @@ export function PianoRollDock({
       {/* Main Scrollable Piano Keyboard + Virtualized Note Grid */}
       <div
         ref={scrollerRef}
-        onWheel={handleGridWheel}
         className="flex-1 overflow-auto relative bg-[#121418]"
       >
         <div
@@ -1528,11 +1651,11 @@ export function PianoRollDock({
             onPointerDown={handleGridPointerDown}
             onPointerMove={handleGridPointerMove}
             onPointerUp={finishGridPointer}
-            onPointerCancel={finishGridPointer}
-            onLostPointerCapture={finishGridPointer}
+            onPointerCancel={cancelGridPointer}
+            onLostPointerCapture={cancelGridPointer}
             onPointerLeave={handleGridPointerLeave}
             onContextMenu={(e) => e.preventDefault()}
-            className="relative shrink-0 touch-none"
+            className="relative shrink-0 overflow-hidden touch-none"
           >
             <canvas
               ref={mainCanvasRef}
@@ -1566,8 +1689,8 @@ export function PianoRollDock({
               onPointerDown={handleVelocityPointerDown}
               onPointerMove={handleVelocityPointerMove}
               onPointerUp={finishVelocityPointer}
-              onPointerCancel={finishVelocityPointer}
-              onLostPointerCapture={finishVelocityPointer}
+              onPointerCancel={cancelVelocityPointer}
+              onLostPointerCapture={cancelVelocityPointer}
               title="Drag or sweep across bars to shape note loudness in real time"
               className="block cursor-ns-resize touch-none"
             />

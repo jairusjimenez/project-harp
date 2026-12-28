@@ -324,7 +324,8 @@ export function resizeSelectedNotes(
   edge: "left" | "right",
   deltaBeat: number,
   division: SnapDivision,
-  bypassSnap: boolean
+  bypassSnap: boolean,
+  visiblePitches?: ReadonlySet<number>
 ): TrackNote[] {
   if (selectedIds.size === 0) return notes;
 
@@ -333,6 +334,7 @@ export function resizeSelectedNotes(
   let count = 0;
   for (const note of notes) {
     if (!selectedIds.has(note.id)) continue;
+    if (visiblePitches && !visiblePitches.has(note.pitch)) continue;
     count++;
     if (note.startBeat < minStartBeat) minStartBeat = note.startBeat;
     const dur = Math.max(MIN_NOTE_DURATION_BEATS, note.durationBeats);
@@ -348,6 +350,7 @@ export function resizeSelectedNotes(
     if (Math.abs(clampedDelta) < EPSILON) return notes;
     return notes.map((note) => {
       if (!selectedIds.has(note.id)) return note;
+      if (visiblePitches && !visiblePitches.has(note.pitch)) return note;
       const baseDur = Math.max(MIN_NOTE_DURATION_BEATS, note.durationBeats);
       return {
         ...note,
@@ -367,6 +370,7 @@ export function resizeSelectedNotes(
 
   return notes.map((note) => {
     if (!selectedIds.has(note.id)) return note;
+    if (visiblePitches && !visiblePitches.has(note.pitch)) return note;
     const baseDur = Math.max(MIN_NOTE_DURATION_BEATS, note.durationBeats);
     return {
       ...note,
@@ -435,7 +439,8 @@ export function quantizeNotes(
   notes: TrackNote[],
   selectedIds: ReadonlySet<string>,
   division: SnapDivision,
-  strength: QuantizeStrength
+  strength: QuantizeStrength,
+  visiblePitches?: ReadonlySet<number>
 ): TrackNote[] {
   if (notes.length === 0) return notes;
   const effectiveDivision: SnapDivision = division === "off" ? "1/16" : division;
@@ -443,6 +448,7 @@ export function quantizeNotes(
   let changed = false;
 
   const next = notes.map((note) => {
+    if (visiblePitches && !visiblePitches.has(note.pitch)) return note;
     if (hasSelection && !selectedIds.has(note.id)) return note;
     const targetBeat = snapBeatToGrid(note.startBeat, effectiveDivision, false);
     const nextStart = Math.max(
@@ -463,7 +469,8 @@ export function transposeSelectedNotes(
   steps: number,
   rows: PitchRow[],
   foldToScale: boolean,
-  isDrum: boolean
+  isDrum: boolean,
+  visiblePitches?: ReadonlySet<number>
 ): TrackNote[] {
   if (steps === 0 || selectedIds.size === 0) return notes;
 
@@ -509,6 +516,7 @@ export function transposeSelectedNotes(
   let count = 0;
   for (const note of notes) {
     if (!selectedIds.has(note.id)) continue;
+    if (visiblePitches && !visiblePitches.has(note.pitch)) continue;
     count++;
     if (note.pitch < minPitch) minPitch = note.pitch;
     if (note.pitch > maxPitch) maxPitch = note.pitch;
@@ -523,6 +531,7 @@ export function transposeSelectedNotes(
 
   return notes.map((note) => {
     if (!selectedIds.has(note.id)) return note;
+    if (visiblePitches && !visiblePitches.has(note.pitch)) return note;
     const nextPitch = note.pitch + deltaPitch;
     return {
       ...note,
@@ -534,10 +543,13 @@ export function transposeSelectedNotes(
 
 export function copyNotesToClipboard(
   notes: TrackNote[],
-  selectedIds: ReadonlySet<string>
+  selectedIds: ReadonlySet<string>,
+  visiblePitches?: ReadonlySet<number>
 ): PianoRollClipboard | null {
   if (selectedIds.size === 0) return null;
-  const selected = notes.filter((n) => selectedIds.has(n.id));
+  const selected = notes.filter(
+    (n) => selectedIds.has(n.id) && (!visiblePitches || visiblePitches.has(n.pitch))
+  );
   if (selected.length === 0) return null;
 
   let minStart = Infinity;
@@ -576,14 +588,16 @@ export function duplicateSelectedNotes(
   notes: TrackNote[],
   selectedIds: ReadonlySet<string>,
   isDrum: boolean,
-  makeId: () => string
+  makeId: () => string,
+  visiblePitches?: ReadonlySet<number>
 ): { nextNotes: TrackNote[]; duplicatedIds: string[] } {
-  const clipboard = copyNotesToClipboard(notes, selectedIds);
+  const clipboard = copyNotesToClipboard(notes, selectedIds, visiblePitches);
   if (!clipboard) return { nextNotes: notes, duplicatedIds: [] };
 
   let maxEnd = 0;
   for (const note of notes) {
     if (!selectedIds.has(note.id)) continue;
+    if (visiblePitches && !visiblePitches.has(note.pitch)) continue;
     const end = note.startBeat + Math.max(MIN_NOTE_DURATION_BEATS, note.durationBeats);
     if (end > maxEnd) maxEnd = end;
   }
@@ -601,7 +615,8 @@ export function applyVelocitySweep(
   prevBeat: number,
   currBeat: number,
   velocity: number,
-  hitWindowBeats: number
+  hitWindowBeats: number,
+  visiblePitches?: ReadonlySet<number>
 ): { nextNotes: TrackNote[]; changedIds: string[] } {
   if (notes.length === 0) return { nextNotes: notes, changedIds: [] };
 
@@ -612,6 +627,7 @@ export function applyVelocitySweep(
   const inRangeIds = new Set<string>();
   let hitsSelected = false;
   for (const note of notes) {
+    if (visiblePitches && !visiblePitches.has(note.pitch)) continue;
     if (note.startBeat >= minBeat && note.startBeat <= maxBeat) {
       inRangeIds.add(note.id);
       if (selectedIds.has(note.id)) {
@@ -638,6 +654,60 @@ export function applyVelocitySweep(
     nextNotes: changedIds.length > 0 ? nextNotes : notes,
     changedIds,
   };
+}
+
+export function filterVisibleNoteIds(
+  notes: TrackNote[],
+  ids: ReadonlyArray<string>,
+  visiblePitches?: ReadonlySet<number>
+): string[] {
+  if (!visiblePitches) return [...ids];
+  const idSet = new Set(ids);
+  const visible: string[] = [];
+  for (const note of notes) {
+    if (idSet.has(note.id) && visiblePitches.has(note.pitch)) {
+      visible.push(note.id);
+    }
+  }
+  return visible;
+}
+
+export function computeCanvasViewportSize(
+  scrollerWidth: number,
+  scrollerHeight: number,
+  sidebarWidth: number,
+  totalGridWidth: number,
+  totalRowsHeight: number
+): { width: number; height: number } {
+  const availW = Math.max(1, scrollerWidth - sidebarWidth);
+  const availH = Math.max(1, scrollerHeight);
+  return {
+    width: Math.max(1, Math.min(totalGridWidth, availW)),
+    height: Math.max(1, Math.min(totalRowsHeight, availH)),
+  };
+}
+
+export function shouldApplyFocusScroll(
+  requestSeq: number | null,
+  lastHandledSeq: number | null,
+  trackChanged: boolean
+): boolean {
+  if (trackChanged) return true;
+  return requestSeq !== null && requestSeq !== lastHandledSeq;
+}
+
+export function resolveSliceHit(
+  notes: TrackNote[],
+  rawBeat: number,
+  rowIndex: number,
+  rows: PitchRow[],
+  zoomX: number,
+  division: SnapDivision,
+  bypassSnap: boolean
+): { cutBeat: number; hit: NoteHitResult | null } {
+  const cutBeat = snapBeatToGrid(rawBeat, division, bypassSnap);
+  const hit = hitTestNote(notes, cutBeat, rowIndex, rows, zoomX);
+  return { cutBeat, hit };
 }
 
 export function computeDefaultScrollRowIndex(

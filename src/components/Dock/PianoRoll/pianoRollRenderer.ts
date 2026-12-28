@@ -52,6 +52,7 @@ export interface VelocityLaneRenderParams {
   zoomX: number;
   totalBars: number;
   notes: TrackNote[];
+  visiblePitches?: ReadonlySet<number>;
   selectedIds: ReadonlySet<string>;
   trackColor: string;
   hoverNoteId: string | null;
@@ -430,6 +431,7 @@ export function drawVelocityLaneCanvas(params: VelocityLaneRenderParams): void {
     zoomX,
     totalBars,
     notes,
+    visiblePitches,
     selectedIds,
     trackColor,
     hoverNoteId,
@@ -522,11 +524,13 @@ export function drawVelocityLaneCanvas(params: VelocityLaneRenderParams): void {
   };
 
   for (const note of notes) {
+    if (visiblePitches && !visiblePitches.has(note.pitch)) continue;
     const sel = selectedIds.has(note.id);
     const hov = hoverNoteId === note.id;
     if (!sel && !hov) drawLollipop(note, false, false);
   }
   for (const note of notes) {
+    if (visiblePitches && !visiblePitches.has(note.pitch)) continue;
     const sel = selectedIds.has(note.id);
     const hov = hoverNoteId === note.id;
     if (sel || hov) drawLollipop(note, sel, hov);

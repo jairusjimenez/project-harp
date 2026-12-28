@@ -18,6 +18,7 @@ import {
   duplicateBarOneToBarTwo,
   indexBarStepNotes,
   isDrumPitchAudible,
+  resolveExternalSwingSync,
   resolvePlayheadStep,
   setStepActive,
   setStepVelocity,
@@ -122,18 +123,71 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
   trackIdRef.current = track.id;
   const swingPercentRef = useRef(swingPercent);
   swingPercentRef.current = swingPercent;
+  const lastLocalCommitNotesRef = useRef<TrackNote[] | null>(null);
+  const commitTrackNotesRef = useRef(commitTrackNotes);
+  commitTrackNotesRef.current = commitTrackNotes;
+  const previewTrackNotesSyncRef = useRef(previewTrackNotesSync);
+  previewTrackNotesSyncRef.current = previewTrackNotesSync;
 
-  // Re-initialize view state when switching tracks
-  const prevTrackIdRef = useRef(track.id);
+  const commitLocalNotes = useCallback(
+    (
+      targetTrackId: string,
+      nextNotes: TrackNote[],
+      options?: { recordHistory?: boolean; toast?: string }
+    ) => {
+      lastLocalCommitNotesRef.current = nextNotes;
+      commitTrackNotesRef.current(targetTrackId, nextNotes, options);
+    },
+    []
+  );
+
+  const flushActiveDraft = useCallback(
+    (targetTrackId: string, fallbackNotes: TrackNote[]) => {
+      const hadPaint = paintDragRef.current;
+      const hadVel = velocityDragRef.current;
+      const hadSwing = swingDragRef.current.active;
+      const isDirty = Boolean(
+        hadPaint?.dirty || hadVel?.dirty || swingDragRef.current.dirty
+      );
+      const draft = draftNotesRef.current;
+
+      paintDragRef.current = null;
+      velocityDragRef.current = null;
+      swingDragRef.current = { active: false, dirty: false };
+      draftNotesRef.current = null;
+      setDraftNotes(null);
+
+      if (draft && isDirty) {
+        commitLocalNotes(targetTrackId, draft, { recordHistory: true });
+      } else if (draft || hadPaint || hadVel || hadSwing) {
+        previewTrackNotesSyncRef.current(targetTrackId, fallbackNotes);
+      }
+    },
+    [commitLocalNotes]
+  );
+
+  // Flush or rollback any live preview draft if the dock unmounts mid-drag
   useEffect(() => {
-    if (prevTrackIdRef.current === track.id) return;
-    prevTrackIdRef.current = track.id;
+    return () => {
+      flushActiveDraft(trackIdRef.current, trackNotesRef.current);
+    };
+  }, [flushActiveDraft]);
 
-    paintDragRef.current = null;
-    velocityDragRef.current = null;
-    swingDragRef.current = { active: false, dirty: false };
-    draftNotesRef.current = null;
-    setDraftNotes(null);
+  // Re-initialize view state when switching tracks (committing/rolling back prior draft first)
+  const prevTrackRef = useRef<{ id: string; notes: TrackNote[] }>({
+    id: track.id,
+    notes: track.notes,
+  });
+  useEffect(() => {
+    if (prevTrackRef.current.id === track.id) {
+      prevTrackRef.current = { id: track.id, notes: track.notes };
+      return;
+    }
+    const previous = prevTrackRef.current;
+    prevTrackRef.current = { id: track.id, notes: track.notes };
+
+    flushActiveDraft(previous.id, previous.notes);
+    lastLocalCommitNotesRef.current = null;
     setRowMenu(null);
 
     const nextBars: PatternBars = hasBarTwoNotes(track.notes) ? 2 : 1;
@@ -141,7 +195,23 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     setActiveBar(0);
     setSwingPercent(detectPatternSwingPercent(track.notes, nextBars));
     setActiveRowPitch(36);
-  }, [track.id, track.notes]);
+  }, [track.id, track.notes, flushActiveDraft]);
+
+  // Keep Swing slider in sync after external Undo/Redo or Piano Roll edits
+  useEffect(() => {
+    if (
+      paintDragRef.current ||
+      velocityDragRef.current ||
+      swingDragRef.current.active
+    ) {
+      return;
+    }
+    const isExternal = track.notes !== lastLocalCommitNotesRef.current;
+    if (!isExternal) return;
+    setSwingPercent((current) =>
+      resolveExternalSwingSync(track.notes, patternBars, current, true)
+    );
+  }, [track.notes, patternBars]);
 
   const effectiveNotes = draftNotes ?? track.notes;
   const rows = useMemo(
@@ -187,7 +257,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     [track]
   );
 
-  const applyPlayheadDom = useCallback((beat: number) => {
+  const applyPlayheadDom = useCallback((beat: number, force = false) => {
     const { activeCol, activeBar: playingBar } = resolvePlayheadStep(
       beat,
       isPlayingRef.current,
@@ -195,11 +265,11 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
       patternBarsRef.current
     );
 
-    if (activeCol !== prevPlayColRef.current) {
+    if (force || activeCol !== prevPlayColRef.current) {
       const prevCol = prevPlayColRef.current;
       const container = gridContainerRef.current;
 
-      if (prevCol !== null) {
+      if (prevCol !== null && (force || prevCol !== activeCol)) {
         const prevLed = colLedRefs.current[prevCol];
         if (prevLed) prevLed.dataset.playhead = "false";
         if (container) {
@@ -228,7 +298,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
       prevPlayColRef.current = activeCol;
     }
 
-    if (playingBar !== prevPlayBarRef.current) {
+    if (force || playingBar !== prevPlayBarRef.current) {
       if (bar1DotRef.current) {
         bar1DotRef.current.dataset.active = playingBar === 0 ? "true" : "false";
       }
@@ -241,14 +311,14 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
 
   // Subscribe once to playbackClock for zero-re-render 60fps playhead updates
   useEffect(() => {
-    const unsub = playbackClock.subscribe(applyPlayheadDom);
+    const unsub = playbackClock.subscribe((beat) => applyPlayheadDom(beat));
     return unsub;
   }, [applyPlayheadDom]);
 
-  // Immediately sync playhead highlight when transport play/stop or active bar changes
+  // Force-sync playhead highlight whenever transport, bar, row count, or MIDI mode changes
   useEffect(() => {
-    applyPlayheadDom(playbackClock.getBeat());
-  }, [isPlaying, activeBar, patternBars, rows.length, applyPlayheadDom]);
+    applyPlayheadDom(playbackClock.getBeat(), true);
+  }, [isPlaying, activeBar, patternBars, rows.length, midiActive, applyPlayheadDom]);
 
   // Close row Quick Fill menu on Escape, outside click, or window resize
   useEffect(() => {
@@ -281,9 +351,9 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     draftNotesRef.current = null;
     setDraftNotes(null);
     if (drag.dirty && finalNotes) {
-      commitTrackNotes(trackIdRef.current, finalNotes, { recordHistory: true });
+      commitLocalNotes(trackIdRef.current, finalNotes, { recordHistory: true });
     }
-  }, [commitTrackNotes]);
+  }, [commitLocalNotes]);
 
   const applyPaintCell = useCallback(
     (pitch: number, stepInBar: number) => {
@@ -341,17 +411,22 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
       }
     };
 
-    const onEnd = () => finalizePaintDrag();
+    const onPointerEnd = (e: PointerEvent) => {
+      const drag = paintDragRef.current;
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      finalizePaintDrag();
+    };
+    const onBlurEnd = () => finalizePaintDrag();
 
     window.addEventListener("pointermove", onWindowPointerMove);
-    window.addEventListener("pointerup", onEnd);
-    window.addEventListener("pointercancel", onEnd);
-    window.addEventListener("blur", onEnd);
+    window.addEventListener("pointerup", onPointerEnd);
+    window.addEventListener("pointercancel", onPointerEnd);
+    window.addEventListener("blur", onBlurEnd);
     return () => {
       window.removeEventListener("pointermove", onWindowPointerMove);
-      window.removeEventListener("pointerup", onEnd);
-      window.removeEventListener("pointercancel", onEnd);
-      window.removeEventListener("blur", onEnd);
+      window.removeEventListener("pointerup", onPointerEnd);
+      window.removeEventListener("pointercancel", onPointerEnd);
+      window.removeEventListener("blur", onBlurEnd);
     };
   }, [applyPaintCell, finalizePaintDrag]);
 
@@ -380,7 +455,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
         globalStep,
         { swingPercent, makeId: makeSeqNoteId }
       );
-      commitTrackNotes(track.id, nextNotes, { recordHistory: true });
+      commitLocalNotes(track.id, nextNotes, { recordHistory: true });
       auditionPitch(pitch, velocity);
       return;
     }
@@ -417,7 +492,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
       makeId: makeSeqNoteId,
     });
     if (nextNotes !== track.notes) {
-      commitTrackNotes(track.id, nextNotes, { recordHistory: true });
+      commitLocalNotes(track.id, nextNotes, { recordHistory: true });
       if (nextActive) {
         auditionPitch(pitch, DEFAULT_STEP_VELOCITY);
       }
@@ -473,7 +548,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
       }
     );
     if (nextNotes !== track.notes) {
-      commitTrackNotes(track.id, nextNotes, { recordHistory: true });
+      commitLocalNotes(track.id, nextNotes, { recordHistory: true });
       if (nextActive) {
         auditionPitch(start.pitch, DEFAULT_STEP_VELOCITY);
       }
@@ -496,7 +571,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     const nextNotes = duplicateBarOneToBarTwo(track.notes, makeSeqNoteId);
     setPatternBars(2);
     setActiveBar(1);
-    commitTrackNotes(track.id, nextNotes, {
+    commitLocalNotes(track.id, nextNotes, {
       recordHistory: true,
       toast: "Duplicated Bar 1 → Bar 2",
     });
@@ -540,7 +615,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     draftNotesRef.current = null;
     setDraftNotes(null);
     if (dirty && finalNotes && midiActive) {
-      commitTrackNotes(track.id, finalNotes, {
+      commitLocalNotes(track.id, finalNotes, {
         recordHistory: true,
         toast: `Swing set to ${percent}%`,
       });
@@ -556,7 +631,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
       swingPercent,
       makeSeqNoteId
     );
-    commitTrackNotes(track.id, nextNotes, {
+    commitLocalNotes(track.id, nextNotes, {
       recordHistory: true,
       toast: `Loaded starter pattern (${patternBars} ${patternBars === 1 ? "Bar" : "Bars"})`,
     });
@@ -566,7 +641,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     if (!midiActive) return;
     const nextNotes = clearPatternNotes(track.notes, patternBars);
     if (nextNotes.length === track.notes.length) return;
-    commitTrackNotes(track.id, nextNotes, {
+    commitLocalNotes(track.id, nextNotes, {
       recordHistory: true,
       toast: `Cleared ${patternBars === 1 ? "Bar 1" : "Bars 1–2"} drum pattern`,
     });
@@ -598,7 +673,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
       swingPercent,
       makeSeqNoteId
     );
-    commitTrackNotes(track.id, nextNotes, {
+    commitLocalNotes(track.id, nextNotes, {
       recordHistory: true,
       toast: `Filled every ${interval} steps`,
     });
@@ -609,7 +684,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     if (!midiActive) return;
     const nextNotes = clearRowInPattern(track.notes, pitch, patternBars);
     if (nextNotes.length === track.notes.length) return;
-    commitTrackNotes(track.id, nextNotes, {
+    commitLocalNotes(track.id, nextNotes, {
       recordHistory: true,
       toast: `Cleared ${label}`,
     });
@@ -655,7 +730,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     draftNotesRef.current = null;
     setDraftNotes(null);
     if (drag.dirty && finalNotes && midiActive) {
-      commitTrackNotes(track.id, finalNotes, { recordHistory: true });
+      commitLocalNotes(track.id, finalNotes, { recordHistory: true });
     }
   };
 
@@ -716,6 +791,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
       {/* Scrollable Channel Rack Grid + Sticky Beat Header + Optional Velocity Strip */}
       <div
         ref={gridContainerRef}
+        onContextMenu={(e) => e.preventDefault()}
         className="flex-1 min-h-0 overflow-auto relative"
       >
         <div className="min-w-max flex flex-col">
@@ -785,6 +861,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
                   <div
                     onContextMenu={(e) => {
                       e.preventDefault();
+                      e.stopPropagation();
                       openRowQuickMenu(
                         row.pitch,
                         row.label,

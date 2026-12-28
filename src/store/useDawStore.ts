@@ -28,7 +28,11 @@ import {
   isTrackAudioActive,
   isTrackMidiActive,
 } from "../lib/smartHybrid";
-import { isDrumPitchAudible, togglePitchInList } from "../lib/stepSequencer";
+import {
+  isDrumPitchAudible,
+  isDrumTrackForPitchFilter,
+  togglePitchInList,
+} from "../lib/stepSequencer";
 export { isTrackAudioActive, isTrackMidiActive } from "../lib/smartHybrid";
 import {
   createBlankProject,
@@ -404,9 +408,10 @@ function buildScheduledNotes(tracks: Track[]): ScheduledNote[] {
     if (!isTrackMidiActive(track)) continue;
 
     const inst = getInstrumentById(track.instrumentId);
+    const isDrumTrack = isDrumTrackForPitchFilter(track.preset, inst.isDrum);
 
     for (const note of track.notes) {
-      if (inst.isDrum && !isDrumPitchAudible(track, note.pitch)) continue;
+      if (isDrumTrack && !isDrumPitchAudible(track, note.pitch)) continue;
       scheduled.push({
         channel: track.midiChannel,
         bank: inst.bank,
@@ -1454,7 +1459,11 @@ export const useDawStore = create<DawState>((set, get) => ({
           hallSend: (track.hallSend ?? 0) / 100,
           notes: midiActive
             ? track.notes
-                .filter((n) => !inst.isDrum || isDrumPitchAudible(track, n.pitch))
+                .filter(
+                  (n) =>
+                    !isDrumTrackForPitchFilter(track.preset, inst.isDrum) ||
+                    isDrumPitchAudible(track, n.pitch)
+                )
                 .map((n) => ({
                   channel: bus,
                   bank: inst.bank,
@@ -2546,7 +2555,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       .filter((t) => isExportableMidiTrack(t, anySolo))
       .map((t) => {
         const inst = getInstrumentById(t.instrumentId);
-        const isDrum = inst.isDrum || t.preset === "drums";
+        const isDrum = isDrumTrackForPitchFilter(t.preset, inst.isDrum);
         return {
           name: t.name,
           isDrum,

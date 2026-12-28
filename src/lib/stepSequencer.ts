@@ -631,6 +631,51 @@ export function togglePitchInList(
   return [...current, pitch].sort((a, b) => a - b);
 }
 
+export function isDrumTrackForPitchFilter(
+  trackPreset: string,
+  instrumentIsDrum: boolean
+): boolean {
+  return instrumentIsDrum || trackPreset === "drums";
+}
+
+export function resolveExternalSwingSync(
+  notes: TrackNote[],
+  patternBars: PatternBars,
+  currentSwing: number,
+  isExternalChange: boolean
+): number {
+  if (!isExternalChange) return currentSwing;
+  const hasOddStep = notes.some((note) => {
+    if (!isStepInPatternWindow(note.startBeat, patternBars)) return false;
+    return beatToStepIndex(note.startBeat) % 2 === 1;
+  });
+  if (!hasOddStep) return currentSwing;
+  return detectPatternSwingPercent(notes, patternBars);
+}
+
+export function resolveDrumDockSwitcherState(
+  isInstrumentTrack: boolean,
+  activeTab: string,
+  drumDockView: "sequencer" | "pads"
+): {
+  sequencerPressed: boolean;
+  padsPressed: boolean;
+  padsDisabled: boolean;
+} {
+  if (!isInstrumentTrack) {
+    return {
+      sequencerPressed: activeTab === "instrument",
+      padsPressed: false,
+      padsDisabled: true,
+    };
+  }
+  return {
+    sequencerPressed: activeTab === "instrument" && drumDockView === "sequencer",
+    padsPressed: activeTab === "instrument" && drumDockView === "pads",
+    padsDisabled: false,
+  };
+}
+
 export function resolvePlayheadStep(
   beat: number,
   isPlaying: boolean,

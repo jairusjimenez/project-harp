@@ -277,3 +277,39 @@ test("resolvePlayheadStep maps stopped, Bar 1, and Bar 2 playback positions clea
     activeBar: 0,
   });
 });
+
+test("isDrumTrackForPitchFilter matches both drum instruments and drum preset fallbacks", () => {
+  assert.equal(seq.isDrumTrackForPitchFilter("drums", true), true);
+  assert.equal(seq.isDrumTrackForPitchFilter("drums", false), true);
+  assert.equal(seq.isDrumTrackForPitchFilter("synth", true), true);
+  assert.equal(seq.isDrumTrackForPitchFilter("piano", false), false);
+});
+
+test("resolveExternalSwingSync resyncs on external Undo/Redo while preserving local Swing choice on even-only grids", () => {
+  const straightOdd = [makeNote("n1", 42, 0.25, 0.25, 90, "Closed Hat")];
+  const swungOdd = [makeNote("n1", 42, 0.25 + 1 / 12, 0.25, 90, "Closed Hat")];
+  const evenOnly = [makeNote("n1", 36, 0.0, 0.25, 110, "Kick")];
+
+  // Local commit never overrides user's slider
+  assert.equal(seq.resolveExternalSwingSync(straightOdd, 1, 45, false), 45);
+  // External Undo back to straight odd steps resets slider to 0%
+  assert.equal(seq.resolveExternalSwingSync(straightOdd, 1, 50, true), 0);
+  // External Redo to 50%-swung odd steps restores slider to 50%
+  const redone = seq.resolveExternalSwingSync(swungOdd, 1, 0, true);
+  assert.ok(redone >= 48 && redone <= 52, `Expected ~50, got ${redone}`);
+  // External edit with no odd steps preserves user's chosen swing
+  assert.equal(seq.resolveExternalSwingSync(evenOnly, 1, 40, true), 40);
+});
+
+test("resolveDrumDockSwitcherState disables Drum Pads on Audio-active Smart Hybrid tracks", () => {
+  const audioActive = seq.resolveDrumDockSwitcherState(false, "instrument", "pads");
+  assert.equal(audioActive.padsDisabled, true);
+  assert.equal(audioActive.padsPressed, false);
+  assert.equal(audioActive.sequencerPressed, true);
+
+  const midiActivePads = seq.resolveDrumDockSwitcherState(true, "instrument", "pads");
+  assert.equal(midiActivePads.padsDisabled, false);
+  assert.equal(midiActivePads.padsPressed, true);
+  assert.equal(midiActivePads.sequencerPressed, false);
+});
+

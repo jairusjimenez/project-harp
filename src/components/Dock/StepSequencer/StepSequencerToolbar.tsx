@@ -64,6 +64,27 @@ export function StepSequencerToolbar({
   const patternBtnRef = useRef<HTMLButtonElement | null>(null);
   const patternMenuRef = useRef<HTMLDivElement | null>(null);
   const swingDraggingRef = useRef(false);
+  const latestSwingRef = useRef(swingPercent);
+  latestSwingRef.current = swingPercent;
+  const onSwingChangeEndRef = useRef(onSwingChangeEnd);
+  onSwingChangeEndRef.current = onSwingChangeEnd;
+
+  useEffect(() => {
+    const finishOnBlur = () => {
+      if (swingDraggingRef.current) {
+        swingDraggingRef.current = false;
+        onSwingChangeEndRef.current(latestSwingRef.current);
+      }
+    };
+    window.addEventListener("blur", finishOnBlur);
+    return () => {
+      window.removeEventListener("blur", finishOnBlur);
+      if (swingDraggingRef.current) {
+        swingDraggingRef.current = false;
+        onSwingChangeEndRef.current(latestSwingRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!patternsOpen) return;
@@ -261,6 +282,7 @@ export function StepSequencerToolbar({
             }}
             onChange={(e) => {
               const val = Number(e.target.value);
+              latestSwingRef.current = val;
               if (!swingDraggingRef.current) {
                 beginSwing();
               }

@@ -14,6 +14,7 @@ import {
 import { normalizeFxParams } from "../../lib/fxCatalog";
 import { DRUM_PADS, getInstrumentById } from "../../lib/instruments";
 import { drumActionId, formatKeycapShort } from "../../lib/keybinds";
+import { resolveDrumDockSwitcherState } from "../../lib/stepSequencer";
 import { isTrackMidiActive, useDawStore } from "../../store/useDawStore";
 import { useKeybindStore } from "../../store/useKeybindStore";
 import { usePluginsStore } from "../../store/usePluginsStore";
@@ -95,6 +96,12 @@ export function BottomDock() {
     activeTab === "instrument" &&
     isDrumTrack &&
     (drumDockView === "sequencer" || !isInstrumentTrack);
+
+  const drumSwitcher = resolveDrumDockSwitcherState(
+    isInstrumentTrack,
+    activeTab,
+    drumDockView
+  );
 
   const hasActiveFx =
     selectedTrack !== null &&
@@ -334,14 +341,14 @@ export function BottomDock() {
                 <button
                   type="button"
                   onClick={() => {
-                    setDrumDockView("sequencer");
+                    if (isInstrumentTrack) {
+                      setDrumDockView("sequencer");
+                    }
                     setActiveTab("instrument");
                   }}
-                  aria-pressed={
-                    activeTab === "instrument" && drumDockView === "sequencer"
-                  }
+                  aria-pressed={drumSwitcher.sequencerPressed}
                   className={`h-7 px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    activeTab === "instrument" && drumDockView === "sequencer"
+                    drumSwitcher.sequencerPressed
                       ? "bg-[#F59E0B]/20 text-[#FDE68A] border border-[#F59E0B]/40"
                       : "text-[#8F99AB] hover:text-[#F1F4F9]"
                   }`}
@@ -351,17 +358,24 @@ export function BottomDock() {
                 </button>
                 <button
                   type="button"
+                  disabled={drumSwitcher.padsDisabled}
+                  title={
+                    drumSwitcher.padsDisabled
+                      ? "Switch to MIDI Mode to play Drum Pads"
+                      : "Play live Drum Pads"
+                  }
                   onClick={() => {
+                    if (drumSwitcher.padsDisabled) return;
                     setDrumDockView("pads");
                     setActiveTab("instrument");
                   }}
-                  aria-pressed={
-                    activeTab === "instrument" && drumDockView === "pads"
-                  }
-                  className={`h-7 px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    activeTab === "instrument" && drumDockView === "pads"
-                      ? "bg-[#F59E0B]/20 text-[#FDE68A] border border-[#F59E0B]/40"
-                      : "text-[#8F99AB] hover:text-[#F1F4F9]"
+                  aria-pressed={drumSwitcher.padsPressed}
+                  className={`h-7 px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition-colors ${
+                    drumSwitcher.padsDisabled
+                      ? "text-[#5A6478] opacity-55 cursor-not-allowed"
+                      : drumSwitcher.padsPressed
+                        ? "bg-[#F59E0B]/20 text-[#FDE68A] border border-[#F59E0B]/40 cursor-pointer"
+                        : "text-[#8F99AB] hover:text-[#F1F4F9] cursor-pointer"
                   }`}
                 >
                   <Grid2X2 className="w-3 h-3" />

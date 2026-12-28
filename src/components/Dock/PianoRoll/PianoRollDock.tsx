@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Music2, Sparkles } from "lucide-react";
 import { audioApi } from "../../../lib/audioApi";
 import {
-  drumNoteToLabel,
   getInstrumentById,
   midiToNoteName,
   parseMusicalKey,
@@ -22,6 +21,7 @@ import {
   MIN_NOTE_DURATION_BEATS,
   moveSelectedNotes,
   pasteNotesFromClipboard,
+  pianoRollDrumLabel,
   quantizeNotes,
   resizeSelectedNotes,
   resolveSliceHit,
@@ -443,8 +443,8 @@ export function PianoRollDock({
     const rulerCanvas = rulerCanvasRef.current;
     const rulerWrap = rulerWrapRef.current;
     if (rulerCanvas && rulerWrap) {
-      const rw = Math.max(160, rulerWrap.clientWidth);
-      const rh = Math.max(24, rulerWrap.clientHeight);
+      const rw = Math.max(160, Math.min(4096, Math.ceil(rulerWrap.clientWidth)));
+      const rh = Math.max(24, Math.min(4096, Math.ceil(rulerWrap.clientHeight)));
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const targetW = Math.ceil(rw * dpr);
       const targetH = Math.ceil(rh * dpr);
@@ -470,6 +470,26 @@ export function PianoRollDock({
             rctx.fillStyle = "#F59E0B";
             rctx.fillRect(Math.max(0, lx1), 0, Math.min(rw, lx2) - Math.max(0, lx1), 2);
           }
+        }
+
+        // Beat ticks when zoomed in enough
+        if (state.zoomX >= 48) {
+          const totalRulerBeats = Math.max(1, state.totalBars * BEATS_PER_BAR);
+          const firstBeat = Math.max(1, Math.floor(scrollLeft / state.zoomX));
+          const lastBeat = Math.min(
+            totalRulerBeats - 1,
+            Math.ceil((scrollLeft + rw) / state.zoomX)
+          );
+          rctx.strokeStyle = "rgba(96, 110, 138, 0.38)";
+          rctx.lineWidth = 1;
+          rctx.beginPath();
+          for (let beat = firstBeat; beat <= lastBeat; beat++) {
+            if (beat % BEATS_PER_BAR === 0) continue;
+            const bx = Math.floor(beat * state.zoomX - scrollLeft) + 0.5;
+            rctx.moveTo(bx, rh - 5);
+            rctx.lineTo(bx, rh);
+          }
+          rctx.stroke();
         }
 
         const barWidth = BEATS_PER_BAR * state.zoomX;
@@ -754,7 +774,7 @@ export function PianoRollDock({
 
       // Paste at playhead (snapped)
       if (mod && lower === "v") {
-        if (!clipboardRef.current || clipboardRef.current.notes.length === 0) return;
+        if (e.repeat || !clipboardRef.current || clipboardRef.current.notes.length === 0) return;
         e.preventDefault();
         const pasteBeat = snapBeatToGrid(
           playbackClock.getBeat(),
@@ -776,7 +796,7 @@ export function PianoRollDock({
 
       // Duplicate (respecting Fold to Scale visibility)
       if (mod && lower === "d") {
-        if (state.selectedIdsSet.size === 0) return;
+        if (e.repeat || state.selectedIdsSet.size === 0) return;
         e.preventDefault();
         const dup = duplicateSelectedNotes(
           track.notes,
@@ -793,7 +813,7 @@ export function PianoRollDock({
         return;
       }
 
-      // Transpose Up/Down (±1 semitone or scale step when folded; Shift = ±1 octave)
+      // Transpose Up/Down (±1 semitone, drum row, or scale step when folded; Shift = ±1 octave for melodic)
       if (
         (e.key === "ArrowUp" || e.key === "ArrowDown") &&
         state.selectedIdsSet.size > 0 &&
@@ -803,7 +823,7 @@ export function PianoRollDock({
         e.preventDefault();
         const dir = e.key === "ArrowUp" ? 1 : -1;
         const useFoldStep = !e.shiftKey && state.foldToScale && !state.isDrum;
-        const steps = e.shiftKey ? dir * 12 : dir;
+        const steps = e.shiftKey && !state.isDrum ? dir * 12 : dir;
         const nextNotes = transposeSelectedNotes(
           track.notes,
           state.selectedIdsSet,
@@ -1044,7 +1064,7 @@ export function PianoRollDock({
       durationBeats: defaultDur,
       velocity: 102,
       label: state.isDrum
-        ? drumNoteToLabel(row.pitch)
+        ? pianoRollDrumLabel(row.pitch)
         : midiToNoteName(row.pitch),
     };
     const nextNotes = [...track.notes, created];
@@ -1481,6 +1501,13 @@ export function PianoRollDock({
   };
 
   // Toolbar handlers
+  const handleChangeMusicalKey = (nextKey: string | null) => {
+    setMusicalKey(nextKey);
+    if (!nextKey) {
+      setFoldToScale(false);
+    }
+  };
+
   const handleToggleScaleHighlight = () => {
     if (!musicalKey) {
       setMusicalKey("C Major");
@@ -1576,7 +1603,7 @@ export function PianoRollDock({
         snapDivision={snapDivision}
         onChangeSnap={setSnapDivision}
         musicalKey={musicalKey}
-        onChangeMusicalKey={setMusicalKey}
+        onChangeMusicalKey={handleChangeMusicalKey}
         scaleHighlight={highlightScaleKeys}
         onToggleScaleHighlight={handleToggleScaleHighlight}
         foldToScale={foldToScale}

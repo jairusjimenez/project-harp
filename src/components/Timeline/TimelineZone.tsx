@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   LayoutTemplate,
   Magnet,
@@ -59,6 +59,10 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
   const selectedNoteId = useDawStore((s) => s.selectedNoteId);
   const selectedNoteIds = useDawStore((s) => s.selectedNoteIds);
+  const selectedNoteIdsSet = useMemo(
+    () => new Set(selectedNoteIds),
+    [selectedNoteIds]
+  );
   const selectedClipId = useDawStore((s) => s.selectedClipId);
   const bpm = useDawStore((s) => s.bpm);
   const isRecording = useDawStore((s) => s.isRecording);
@@ -648,7 +652,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                       track.notes.map((note) => {
                       const isNoteSelected =
                         note.id === selectedNoteId ||
-                        selectedNoteIds.includes(note.id);
+                        selectedNoteIdsSet.has(note.id);
                       if (
                         !isNoteSelected &&
                         (note.startBeat + note.durationBeats < visibleStartBeat ||

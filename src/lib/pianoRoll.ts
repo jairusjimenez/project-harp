@@ -53,13 +53,20 @@ export interface PianoRollClipboard {
 
 const BLACK_PITCH_CLASSES = new Set([1, 3, 6, 8, 10]);
 const EPSILON = 1e-6;
+const DRUM_PAD_LABEL_BY_MIDI = new Map<number, string>(
+  DRUM_PADS.map((pad) => [pad.midi, pad.label])
+);
 
 function roundBeat(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
 }
 
+export function pianoRollDrumLabel(pitch: number): string {
+  return DRUM_PAD_LABEL_BY_MIDI.get(pitch) ?? drumNoteToLabel(pitch);
+}
+
 function labelForPitch(pitch: number, isDrum: boolean): string {
-  return isDrum ? drumNoteToLabel(pitch) : midiToNoteName(pitch);
+  return isDrum ? pianoRollDrumLabel(pitch) : midiToNoteName(pitch);
 }
 
 export function snapDivisionToBeats(division: SnapDivision): number | null {
@@ -405,23 +412,23 @@ export function sliceNotesAtBeat(
     }
 
     const dur = Math.max(MIN_NOTE_DURATION_BEATS, note.durationBeats);
-    const leftDur = cutBeat - note.startBeat;
-    const rightDur = note.startBeat + dur - cutBeat;
+    const snappedCut = Math.max(0, roundBeat(cutBeat));
+    const leftDur = roundBeat(snappedCut - note.startBeat);
+    const rightDur = roundBeat(note.startBeat + dur - snappedCut);
 
     if (
       leftDur >= MIN_NOTE_DURATION_BEATS - EPSILON &&
       rightDur >= MIN_NOTE_DURATION_BEATS - EPSILON
     ) {
-      const snappedCut = roundBeat(cutBeat);
       nextNotes.push({
         ...note,
-        durationBeats: Math.max(MIN_NOTE_DURATION_BEATS, roundBeat(leftDur)),
+        durationBeats: Math.max(MIN_NOTE_DURATION_BEATS, leftDur),
       });
       nextNotes.push({
         ...note,
         id: makeId(),
-        startBeat: Math.max(0, snappedCut),
-        durationBeats: Math.max(MIN_NOTE_DURATION_BEATS, roundBeat(rightDur)),
+        startBeat: snappedCut,
+        durationBeats: Math.max(MIN_NOTE_DURATION_BEATS, rightDur),
       });
       slicedCount++;
     } else {
@@ -474,8 +481,8 @@ export function transposeSelectedNotes(
 ): TrackNote[] {
   if (steps === 0 || selectedIds.size === 0) return notes;
 
-  if (foldToScale && !isDrum && rows.length > 0) {
-    // Rows are descending (index 0 = highest pitch), so +steps moves to lower row index
+  if ((isDrum || foldToScale) && rows.length > 0) {
+    // Rows are top-to-bottom (index 0 = top row), so +steps moves up to a lower row index
     const pitchToRow = new Map<number, number>();
     for (let i = 0; i < rows.length; i++) {
       pitchToRow.set(rows[i].pitch, i);
@@ -506,7 +513,7 @@ export function transposeSelectedNotes(
       return {
         ...note,
         pitch: nextPitch,
-        label: labelForPitch(nextPitch, false),
+        label: labelForPitch(nextPitch, isDrum),
       };
     });
   }

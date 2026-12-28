@@ -446,3 +446,44 @@ test("resolveSliceHit hit-tests the snapped cutBeat so pointerdown matches the v
   assert.equal(resolved.hit?.note.id, "n2");
   assert.ok(notes.length === 1);
 });
+
+test("sliceNotesAtBeat computes left and right durations from rounded cutBeat without rounding drift", () => {
+  let seq = 0;
+  const notes = [makeNote("n1", 60, 0.2, 0.5, 100, "C4")];
+  const res = pr.sliceNotesAtBeat(notes, 0.4000005, null, () => `c-${++seq}`);
+  assert.equal(res.slicedCount, 1);
+  const left = res.nextNotes.find((n) => n.id === "n1");
+  const right = res.nextNotes.find((n) => n.id === "c-1");
+  assert.equal(
+    Math.round((left.startBeat + left.durationBeats) * 1_000_000) / 1_000_000,
+    right.startBeat
+  );
+  assert.equal(
+    Math.round((left.durationBeats + right.durationBeats) * 1_000_000) / 1_000_000,
+    0.5
+  );
+});
+
+test("transposeSelectedNotes steps drums in DRUM_PADS visual order with unified pad labels", () => {
+  const { rows: drumRows } = pr.buildPitchRows({
+    isDrum: true,
+    trackNotes: [],
+    parsedKey: null,
+    foldToScale: false,
+  });
+  // DRUM_PADS order: 0=Kick(36), 1=Snare(38), 2=Closed Hat(42), ..., 6=Tom 1(48), 7=Tom 2(45), 8=Rimshot(37)
+  const snare = [makeNote("s1", 38, 0, 0.25, 100, "Snare")];
+  const upToKick = pr.transposeSelectedNotes(snare, new Set(["s1"]), 1, drumRows, false, true);
+  assert.equal(upToKick[0].pitch, 36);
+  assert.equal(upToKick[0].label, "Kick");
+
+  const downToHat = pr.transposeSelectedNotes(snare, new Set(["s1"]), -1, drumRows, false, true);
+  assert.equal(downToHat[0].pitch, 42);
+  assert.equal(downToHat[0].label, "Closed Hat");
+
+  // Tom 2 (row 7, pitch 45) -> down 1 row to Rimshot (row 8, pitch 37) uses unified "Rimshot" label
+  const tom2 = [makeNote("t2", 45, 0, 0.25, 100, "Tom 2")];
+  const downToRim = pr.transposeSelectedNotes(tom2, new Set(["t2"]), -1, drumRows, false, true);
+  assert.equal(downToRim[0].pitch, 37);
+  assert.equal(downToRim[0].label, "Rimshot");
+});

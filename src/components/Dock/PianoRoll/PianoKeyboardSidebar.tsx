@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { PitchRow } from "../../../lib/pianoRoll";
 
 interface PianoKeyboardSidebarProps {
@@ -56,12 +56,17 @@ export function PianoKeyboardSidebar({
     }
   };
 
-  const finishDrag = () => {
+  const finishDrag = useCallback(() => {
     if (!draggingRef.current) return;
     draggingRef.current = false;
     lastPitchRef.current = null;
     onKeyUpPitch();
-  };
+  }, [onKeyUpPitch]);
+
+  useEffect(() => {
+    window.addEventListener("blur", finishDrag);
+    return () => window.removeEventListener("blur", finishDrag);
+  }, [finishDrag]);
 
   return (
     <div

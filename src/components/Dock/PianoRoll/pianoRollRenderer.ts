@@ -375,7 +375,7 @@ export function drawPianoRollCanvas(params: PianoRollRenderParams): void {
       ctx.rect(x + 3, y, w - 6, h);
       ctx.clip();
       ctx.globalAlpha = 0.92;
-      ctx.fillStyle = "#0B0E14";
+      ctx.fillStyle = velNorm < 0.45 ? "#F1F4F9" : "#0B0E14";
       ctx.fillText(note.label, x + 4.5, y + h * 0.5 + 0.5);
       ctx.restore();
     }

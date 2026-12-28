@@ -1,4 +1,4 @@
-import { lazy, Suspense, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   Grid3X3,
   Keyboard,
@@ -53,10 +53,19 @@ export function BottomDock() {
   const [libraryRefresh, setLibraryRefresh] = useState(0);
   const [manualHeight, setManualHeight] = useState<number | null>(null);
   const [pianoRollExpanded, setPianoRollExpanded] = useState(false);
+  const [viewportHeight, setViewportHeight] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerHeight : 900
+  );
   const resizeDragRef = useRef<{ startY: number; startHeight: number } | null>(
     null
   );
   const sectionRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const onResize = () => setViewportHeight(window.innerHeight);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const instrument = selectedTrack
     ? getInstrumentById(selectedTrack.instrumentId)
@@ -74,10 +83,9 @@ export function BottomDock() {
   const computedHeight = (() => {
     if (manualHeight !== null) return manualHeight;
     if (activeTab === "pianoRoll") {
-      const vh = typeof window !== "undefined" ? window.innerHeight : 900;
       return pianoRollExpanded
-        ? Math.max(380, Math.round(vh * 0.72))
-        : Math.min(460, Math.max(340, Math.round(vh * 0.52)));
+        ? Math.max(380, Math.round(viewportHeight * 0.72))
+        : Math.min(460, Math.max(340, Math.round(viewportHeight * 0.52)));
     }
     return undefined;
   })();
@@ -96,8 +104,7 @@ export function BottomDock() {
   const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = resizeDragRef.current;
     if (!drag) return;
-    const vh = typeof window !== "undefined" ? window.innerHeight : 900;
-    const maxH = Math.max(340, Math.round(vh * 0.78));
+    const maxH = Math.max(340, Math.round(viewportHeight * 0.78));
     const nextH = Math.round(
       Math.max(220, Math.min(maxH, drag.startHeight + (drag.startY - e.clientY)))
     );
@@ -132,6 +139,7 @@ export function BottomDock() {
         onPointerMove={handleResizePointerMove}
         onPointerUp={handleResizePointerUp}
         onPointerCancel={handleResizePointerUp}
+        onLostPointerCapture={handleResizePointerUp}
         onDoubleClick={() => {
           setManualHeight(null);
           setPianoRollExpanded(false);

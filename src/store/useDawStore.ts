@@ -123,14 +123,29 @@ interface HistorySnapshot {
   bpm: number;
 }
 
-export type DockTab = "instrument" | "fx" | "extractor" | "library" | "plugins";
+export type DockTab =
+  | "instrument"
+  | "pianoRoll"
+  | "fx"
+  | "extractor"
+  | "library"
+  | "plugins";
+
+export interface PianoRollFocusRequest {
+  trackId: string;
+  beat?: number;
+  pitch?: number;
+  seq: number;
+}
 
 interface DawState {
   // Musical project state (participates in Undo/Redo)
   tracks: Track[];
   selectedTrackId: string | null;
   selectedNoteId: string | null;
+  selectedNoteIds: string[];
   selectedClipId: string | null;
+  pianoRollFocusRequest: PianoRollFocusRequest | null;
   bpm: number;
   musicalKey: string | null;
   highlightScaleKeys: boolean;
@@ -181,8 +196,13 @@ interface DawState {
 
   selectTrack: (trackId: string) => void;
   setActiveDockTab: (tab: DockTab) => void;
+  openPianoRoll: (
+    trackId: string,
+    focus?: { beat?: number; pitch?: number }
+  ) => void;
   renameProject: (name: string) => void;
   selectNote: (noteId: string | null) => void;
+  selectNotes: (noteIds: string[]) => void;
   selectClip: (clipId: string | null) => void;
   addTrack: (preset: TrackPreset) => void;
   removeTrack: (trackId: string) => void;
@@ -290,6 +310,17 @@ interface DawState {
   dropFxClipOnTimeline: (item: FxLibraryItem, targetTrackId?: string) => void;
   pushHistoryCheckpoint: () => void;
   deleteNote: (trackId: string, noteId: string) => void;
+  deleteSelectedNotes: (trackId: string) => void;
+  commitTrackNotes: (
+    trackId: string,
+    nextNotes: TrackNote[],
+    options?: {
+      selectedNoteIds?: string[];
+      recordHistory?: boolean;
+      toast?: string;
+    }
+  ) => void;
+  previewTrackNotesSync: (trackId: string, draftNotes: TrackNote[]) => void;
   clearTrackNotes: (trackId: string) => void;
   humanizeTrack: (
     trackId: string,
@@ -554,6 +585,7 @@ async function applyHydratedProject(
     tracks: hydratedTracks,
     selectedTrackId,
     selectedNoteId: null,
+    selectedNoteIds: [],
     selectedClipId: null,
     bpm: nextBpm,
     musicalKey: project.musicalKey ?? null,
@@ -576,12 +608,15 @@ const INITIAL_PROJECT = createBlankProject();
 const INITIAL_TRACKS: Track[] = INITIAL_PROJECT.tracks;
 
 let toastTimer: number | null = null;
+let pianoRollFocusSeq = 0;
 
 export const useDawStore = create<DawState>((set, get) => ({
   tracks: INITIAL_TRACKS,
   selectedTrackId: INITIAL_TRACKS[0].id,
   selectedNoteId: null,
+  selectedNoteIds: [],
   selectedClipId: null,
+  pianoRollFocusRequest: null,
   bpm: INITIAL_PROJECT.bpm,
   masterVolume: INITIAL_PROJECT.masterVolume,
   projectName: INITIAL_PROJECT.name,
@@ -915,9 +950,36 @@ export const useDawStore = create<DawState>((set, get) => ({
     set({ zoom: Math.round(Math.min(128, Math.max(24, zoom))) }),
 
   selectTrack: (trackId: string) =>
-    set({ selectedTrackId: trackId, selectedNoteId: null, selectedClipId: null }),
+    set({
+      selectedTrackId: trackId,
+      selectedNoteId: null,
+      selectedNoteIds: [],
+      selectedClipId: null,
+    }),
 
   setActiveDockTab: (tab: DockTab) => set({ activeDockTab: tab }),
+
+  openPianoRoll: (
+    trackId: string,
+    focus?: { beat?: number; pitch?: number }
+  ) => {
+    pianoRollFocusSeq += 1;
+    set((state) => {
+      const switchedTrack = state.selectedTrackId !== trackId;
+      return {
+        selectedTrackId: trackId,
+        selectedClipId: null,
+        ...(switchedTrack ? { selectedNoteId: null, selectedNoteIds: [] } : {}),
+        activeDockTab: "pianoRoll",
+        pianoRollFocusRequest: {
+          trackId,
+          beat: focus?.beat,
+          pitch: focus?.pitch,
+          seq: pianoRollFocusSeq,
+        },
+      };
+    });
+  },
 
   renameProject: (name: string) => {
     const trimmed = name.trim();
@@ -930,10 +992,30 @@ export const useDawStore = create<DawState>((set, get) => ({
   },
 
   selectNote: (noteId: string | null) =>
-    set({ selectedNoteId: noteId, selectedClipId: null }),
+    set({
+      selectedNoteId: noteId,
+      selectedNoteIds: noteId ? [noteId] : [],
+      selectedClipId: null,
+    }),
+
+  selectNotes: (noteIds: string[]) => {
+    const seen = new Set<string>();
+    const deduped: string[] = [];
+    for (const id of noteIds) {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        deduped.push(id);
+      }
+    }
+    set({
+      selectedNoteIds: deduped,
+      selectedNoteId: deduped[0] ?? null,
+      selectedClipId: null,
+    });
+  },
 
   selectClip: (clipId: string | null) =>
-    set({ selectedClipId: clipId, selectedNoteId: null }),
+    set({ selectedClipId: clipId, selectedNoteId: null, selectedNoteIds: [] }),
 
   addTrack: (preset: TrackPreset) => {
     const meta = TRACK_PRESETS[preset];
@@ -968,6 +1050,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         tracks: nextTracks,
         selectedTrackId: newTrack.id,
         selectedNoteId: null,
+        selectedNoteIds: [],
         isDirty: true,
       };
     });
@@ -987,6 +1070,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         tracks: remaining,
         selectedTrackId: nextSelected,
         selectedNoteId: null,
+        selectedNoteIds: [],
         isDirty: true,
       };
     });
@@ -2840,21 +2924,104 @@ export const useDawStore = create<DawState>((set, get) => ({
 
   deleteNote: (trackId, noteId) => {
     set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target || !isTrackMidiActive(target)) return state;
       const nextTracks = state.tracks.map((t) =>
         t.id === trackId
           ? { ...t, notes: t.notes.filter((n) => n.id !== noteId) }
           : t
+      );
+      const nextSelectedIds = state.selectedNoteIds.filter((id) => id !== noteId);
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        selectedNoteIds: nextSelectedIds,
+        selectedNoteId: nextSelectedIds[0] ?? null,
+        isDirty: true,
+      };
+    });
+  },
+
+  deleteSelectedNotes: (trackId) => {
+    set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target || !isTrackMidiActive(target)) return state;
+      const toDelete = new Set<string>(
+        state.selectedNoteIds.length > 0
+          ? state.selectedNoteIds
+          : state.selectedNoteId
+            ? [state.selectedNoteId]
+            : []
+      );
+      if (toDelete.size === 0) return state;
+      const filteredNotes = target.notes.filter((n) => !toDelete.has(n.id));
+      if (filteredNotes.length === target.notes.length) return state;
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, notes: filteredNotes } : t
       );
       syncSequencer(nextTracks);
       return {
         past: pushPast(state),
         future: [],
         tracks: nextTracks,
-        selectedNoteId:
-          state.selectedNoteId === noteId ? null : state.selectedNoteId,
+        selectedNoteId: null,
+        selectedNoteIds: [],
         isDirty: true,
       };
     });
+  },
+
+  commitTrackNotes: (trackId, nextNotes, options) => {
+    let committed = false;
+    set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target || !isTrackMidiActive(target)) return state;
+      committed = true;
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, notes: nextNotes } : t
+      );
+      syncSequencer(nextTracks);
+      const selectionPatch = options?.selectedNoteIds
+        ? (() => {
+            const seen = new Set<string>();
+            const deduped: string[] = [];
+            for (const id of options.selectedNoteIds) {
+              if (id && !seen.has(id)) {
+                seen.add(id);
+                deduped.push(id);
+              }
+            }
+            return {
+              selectedNoteIds: deduped,
+              selectedNoteId: deduped[0] ?? null,
+              selectedClipId: null,
+            };
+          })()
+        : {};
+      return {
+        ...(options?.recordHistory === false
+          ? {}
+          : { past: pushPast(state), future: [] }),
+        tracks: nextTracks,
+        ...selectionPatch,
+        isDirty: true,
+      };
+    });
+    if (committed && options?.toast) {
+      get().showToast(options.toast);
+    }
+  },
+
+  previewTrackNotesSync: (trackId, draftNotes) => {
+    const tracks = get().tracks;
+    const target = tracks.find((t) => t.id === trackId);
+    if (!target || !isTrackMidiActive(target)) return;
+    const previewTracks = tracks.map((t) =>
+      t.id === trackId ? { ...t, notes: draftNotes } : t
+    );
+    audioApi.syncSequencerNotes(buildScheduledNotes(previewTracks));
   },
 
   clearTrackNotes: (trackId) => {
@@ -2868,6 +3035,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         future: [],
         tracks: nextTracks,
         selectedNoteId: null,
+        selectedNoteIds: [],
         selectedClipId: null,
         isDirty: true,
       };
@@ -2885,6 +3053,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       tracks: previous.tracks,
       selectedTrackId: previous.selectedTrackId,
       selectedNoteId: null,
+      selectedNoteIds: [],
       selectedClipId: null,
       bpm: previous.bpm,
       past: remainingPast,
@@ -2909,6 +3078,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       tracks: next.tracks,
       selectedTrackId: next.selectedTrackId,
       selectedNoteId: null,
+      selectedNoteIds: [],
       selectedClipId: null,
       bpm: next.bpm,
       past: [...state.past, currentSnap].slice(-MAX_HISTORY),

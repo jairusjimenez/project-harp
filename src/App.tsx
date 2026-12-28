@@ -39,7 +39,7 @@ export function App() {
   const toggleLoop = useDawStore((s) => s.toggleLoop);
   const undo = useDawStore((s) => s.undo);
   const redo = useDawStore((s) => s.redo);
-  const deleteNote = useDawStore((s) => s.deleteNote);
+  const deleteSelectedNotes = useDawStore((s) => s.deleteSelectedNotes);
   const deleteAudioClip = useDawStore((s) => s.deleteAudioClip);
   const saveProject = useDawStore((s) => s.saveProject);
   const openProject = useDawStore((s) => s.openProject);
@@ -210,11 +210,15 @@ export function App() {
       }
 
       if (e.key === "Delete" || e.key === "Backspace") {
-        const { selectedTrackId, selectedNoteId, selectedClipId } =
-          useDawStore.getState();
-        if (selectedTrackId && selectedNoteId) {
+        const {
+          selectedTrackId,
+          selectedNoteId,
+          selectedNoteIds,
+          selectedClipId,
+        } = useDawStore.getState();
+        if (selectedTrackId && (selectedNoteIds.length > 0 || selectedNoteId)) {
           e.preventDefault();
-          deleteNote(selectedTrackId, selectedNoteId);
+          deleteSelectedNotes(selectedTrackId);
           return;
         }
         if (selectedTrackId && selectedClipId) {
@@ -247,7 +251,7 @@ export function App() {
     toggleLoop,
     undo,
     redo,
-    deleteNote,
+    deleteSelectedNotes,
     deleteAudioClip,
     saveProject,
     openProject,

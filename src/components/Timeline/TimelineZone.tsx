@@ -42,7 +42,7 @@ function noteTopPercent(
 ): number {
   if (isDrum) {
     // Spread common GM percussion notes vertically (Kick low, Snare mid, Hats/Crash high)
-    const drumOrder = [36, 43, 45, 48, 38, 39, 37, 42, 46, 70, 51, 49];
+    const drumOrder = [36, 43, 45, 47, 48, 50, 38, 39, 37, 42, 46, 70, 51, 49];
     const idx = drumOrder.indexOf(pitch);
     const normalized = idx >= 0 ? idx / (drumOrder.length - 1) : 0.5;
     return 8 + (1 - normalized) * 66;

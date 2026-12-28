@@ -136,6 +136,10 @@ pub struct ProjectTrack {
     pub muted: bool,
     #[serde(default)]
     pub solo: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub muted_drum_pitches: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solo_drum_pitches: Vec<u8>,
     pub volume: f32,
     #[serde(default)]
     pub pan: f32,
@@ -547,6 +551,8 @@ mod tests {
                 color: "#FB7185".to_string(),
                 muted: false,
                 solo: false,
+                muted_drum_pitches: vec![],
+                solo_drum_pitches: vec![],
                 volume: 85.0,
                 pan: -25.0,
                 octave: 4,
@@ -732,6 +738,8 @@ mod tests {
                 color: "#F97316".to_string(),
                 muted: false,
                 solo: false,
+                muted_drum_pitches: vec![],
+                solo_drum_pitches: vec![],
                 volume: 85.0,
                 pan: 0.0,
                 octave: 4,
@@ -834,6 +842,8 @@ mod tests {
                 midi_channel: 0,
                 muted: false,
                 solo: false,
+                muted_drum_pitches: vec![],
+                solo_drum_pitches: vec![],
                 volume: 85.0,
                 pan: 0.0,
                 octave: 4,
@@ -1005,5 +1015,26 @@ mod tests {
             serde_json::from_str(r#"{"volume":85,"pan":0,"hallSend":0,"fx":{}}"#)
                 .expect("legacy snapshot");
         assert_eq!(legacy_snap.sidechain_duck, 0.0);
+    }
+
+    #[test]
+    fn project_track_roundtrips_drum_row_mute_solo_and_defaults_legacy() {
+        let legacy = r##"{"id":"t-drums","name":"Drums","preset":"drums","instrumentId":"gm-drums-standard","midiChannel":9,"color":"#F59E0B","volume":85,"octave":4,"mic":{}}"##;
+        let parsed: ProjectTrack = serde_json::from_str(legacy).expect("legacy drum track ok");
+        assert!(parsed.muted_drum_pitches.is_empty());
+        assert!(parsed.solo_drum_pitches.is_empty());
+
+        let legacy_reserialized =
+            serde_json::to_string(&parsed).expect("serialize empty drum mute/solo");
+        assert!(!legacy_reserialized.contains("mutedDrumPitches"));
+        assert!(!legacy_reserialized.contains("soloDrumPitches"));
+
+        let mut upgraded = parsed;
+        upgraded.muted_drum_pitches = vec![42, 46];
+        upgraded.solo_drum_pitches = vec![36];
+        let json = serde_json::to_string(&upgraded).expect("serialize drum mute/solo");
+        let rt: ProjectTrack = serde_json::from_str(&json).expect("deserialize drum mute/solo");
+        assert_eq!(rt.muted_drum_pitches, vec![42, 46]);
+        assert_eq!(rt.solo_drum_pitches, vec![36]);
     }
 }

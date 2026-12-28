@@ -243,6 +243,8 @@ export interface Track {
   color: string;
   muted: boolean;
   solo: boolean;
+  mutedDrumPitches?: number[];
+  soloDrumPitches?: number[];
   volume: number; // 0..100
   pan: number; // -100 (L) .. 0 (C) .. +100 (R)
   octave: number; // 2..6 for melodic dock

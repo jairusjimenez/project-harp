@@ -28,6 +28,7 @@ import {
   isTrackAudioActive,
   isTrackMidiActive,
 } from "../lib/smartHybrid";
+import { isDrumPitchAudible, togglePitchInList } from "../lib/stepSequencer";
 export { isTrackAudioActive, isTrackMidiActive } from "../lib/smartHybrid";
 import {
   createBlankProject,
@@ -131,6 +132,8 @@ export type DockTab =
   | "library"
   | "plugins";
 
+export type DrumDockView = "sequencer" | "pads";
+
 export interface PianoRollFocusRequest {
   trackId: string;
   beat?: number;
@@ -170,6 +173,7 @@ interface DawState {
   liveRecording: LiveRecordingClip | null;
   toastMessage: string | null;
   activeDockTab: DockTab;
+  drumDockView: DrumDockView;
 
   // Undo / Redo stacks
   past: HistorySnapshot[];
@@ -196,6 +200,7 @@ interface DawState {
 
   selectTrack: (trackId: string) => void;
   setActiveDockTab: (tab: DockTab) => void;
+  setDrumDockView: (view: DrumDockView) => void;
   openPianoRoll: (
     trackId: string,
     focus?: { beat?: number; pitch?: number }
@@ -223,6 +228,8 @@ interface DawState {
   ) => void;
   toggleMute: (trackId: string) => void;
   toggleSolo: (trackId: string) => void;
+  toggleDrumPitchMute: (trackId: string, pitch: number) => void;
+  toggleDrumPitchSolo: (trackId: string, pitch: number) => void;
   setTrackVolume: (trackId: string, volume: number) => void;
   setTrackPan: (trackId: string, pan: number) => void;
   setMasterVolume: (volume: number) => void;
@@ -358,6 +365,8 @@ export function snapBeat(
 function cloneTracks(tracks: Track[]): Track[] {
   return tracks.map((t) => ({
     ...t,
+    mutedDrumPitches: t.mutedDrumPitches ? [...t.mutedDrumPitches] : undefined,
+    soloDrumPitches: t.soloDrumPitches ? [...t.soloDrumPitches] : undefined,
     notes: t.notes.map((n) => ({ ...n })),
     controlEvents: t.controlEvents
       ? t.controlEvents.map((c) => ({ beat: c.beat, kind: { ...c.kind } }))
@@ -397,6 +406,7 @@ function buildScheduledNotes(tracks: Track[]): ScheduledNote[] {
     const inst = getInstrumentById(track.instrumentId);
 
     for (const note of track.notes) {
+      if (inst.isDrum && !isDrumPitchAudible(track, note.pitch)) continue;
       scheduled.push({
         channel: track.midiChannel,
         bank: inst.bank,
@@ -544,6 +554,12 @@ async function applyHydratedProject(
   const hydratedTracks: Track[] = project.tracks.map((t) => ({
     ...t,
     pan: typeof t.pan === "number" ? t.pan : 0,
+    mutedDrumPitches: Array.isArray(t.mutedDrumPitches)
+      ? [...t.mutedDrumPitches]
+      : undefined,
+    soloDrumPitches: Array.isArray(t.soloDrumPitches)
+      ? [...t.soloDrumPitches]
+      : undefined,
     controlEvents: Array.isArray(t.controlEvents) ? t.controlEvents : [],
     fx: normalizeFxParams(t.fx),
     mic: { ...DEFAULT_MIC, ...t.mic },
@@ -623,6 +639,7 @@ export const useDawStore = create<DawState>((set, get) => ({
   projectDir: null,
   isDirty: false,
   activeDockTab: "instrument",
+  drumDockView: "sequencer",
 
   isPlaying: false,
   isRecording: false,
@@ -959,6 +976,8 @@ export const useDawStore = create<DawState>((set, get) => ({
 
   setActiveDockTab: (tab: DockTab) => set({ activeDockTab: tab }),
 
+  setDrumDockView: (view: DrumDockView) => set({ drumDockView: view }),
+
   openPianoRoll: (
     trackId: string,
     focus?: { beat?: number; pitch?: number }
@@ -1201,6 +1220,52 @@ export const useDawStore = create<DawState>((set, get) => ({
     });
   },
 
+  toggleDrumPitchMute: (trackId: string, pitch: number) => {
+    set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target || !isTrackMidiActive(target)) return state;
+      const nextList = togglePitchInList(target.mutedDrumPitches, pitch);
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId
+          ? {
+              ...t,
+              mutedDrumPitches: nextList.length > 0 ? nextList : undefined,
+            }
+          : t
+      );
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  toggleDrumPitchSolo: (trackId: string, pitch: number) => {
+    set((state) => {
+      const target = state.tracks.find((t) => t.id === trackId);
+      if (!target || !isTrackMidiActive(target)) return state;
+      const nextList = togglePitchInList(target.soloDrumPitches, pitch);
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId
+          ? {
+              ...t,
+              soloDrumPitches: nextList.length > 0 ? nextList : undefined,
+            }
+          : t
+      );
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
   setTrackVolume: (trackId: string, volume: number) => {
     const clamped = Math.round(Math.min(100, Math.max(0, volume)));
     set((state) => {
@@ -1388,16 +1453,18 @@ export const useDawStore = create<DawState>((set, get) => ({
           sidechainDuck: effectiveTrackSidechainDuck(track) / 100,
           hallSend: (track.hallSend ?? 0) / 100,
           notes: midiActive
-            ? track.notes.map((n) => ({
-                channel: bus,
-                bank: inst.bank,
-                program: inst.program,
-                isDrum: inst.isDrum,
-                note: n.pitch,
-                velocity: Math.max(1, Math.min(127, Math.round(n.velocity))),
-                startBeat: n.startBeat,
-                durationBeats: n.durationBeats,
-              }))
+            ? track.notes
+                .filter((n) => !inst.isDrum || isDrumPitchAudible(track, n.pitch))
+                .map((n) => ({
+                  channel: bus,
+                  bank: inst.bank,
+                  program: inst.program,
+                  isDrum: inst.isDrum,
+                  note: n.pitch,
+                  velocity: Math.max(1, Math.min(127, Math.round(n.velocity))),
+                  startBeat: n.startBeat,
+                  durationBeats: n.durationBeats,
+                }))
             : [],
           controlEvents:
             midiActive && track.controlEvents && track.controlEvents.length > 0
@@ -2479,18 +2546,22 @@ export const useDawStore = create<DawState>((set, get) => ({
       .filter((t) => isExportableMidiTrack(t, anySolo))
       .map((t) => {
         const inst = getInstrumentById(t.instrumentId);
+        const isDrum = inst.isDrum || t.preset === "drums";
         return {
           name: t.name,
-          isDrum: inst.isDrum || t.preset === "drums",
+          isDrum,
           program: inst.program,
-          notes: t.notes.map((n) => ({
-            pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
-            startBeat: Math.max(0, n.startBeat),
-            durationBeats: Math.max(0.05, n.durationBeats),
-            velocity: Math.max(1, Math.min(127, Math.round(n.velocity))),
-          })),
+          notes: t.notes
+            .filter((n) => !isDrum || isDrumPitchAudible(t, n.pitch))
+            .map((n) => ({
+              pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
+              startBeat: Math.max(0, n.startBeat),
+              durationBeats: Math.max(0.05, n.durationBeats),
+              velocity: Math.max(1, Math.min(127, Math.round(n.velocity))),
+            })),
         };
-      });
+      })
+      .filter((t) => t.notes.length > 0);
 
     if (midiTracks.length === 0) {
       throw new Error("No active MIDI tracks with notes to export.");

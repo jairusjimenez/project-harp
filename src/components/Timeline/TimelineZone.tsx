@@ -58,6 +58,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const tracks = useDawStore((s) => s.tracks);
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
   const selectedNoteId = useDawStore((s) => s.selectedNoteId);
+  const selectedNoteIds = useDawStore((s) => s.selectedNoteIds);
   const selectedClipId = useDawStore((s) => s.selectedClipId);
   const bpm = useDawStore((s) => s.bpm);
   const isRecording = useDawStore((s) => s.isRecording);
@@ -76,6 +77,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
 
   const selectTrack = useDawStore((s) => s.selectTrack);
   const setActiveDockTab = useDawStore((s) => s.setActiveDockTab);
+  const openPianoRoll = useDawStore((s) => s.openPianoRoll);
   const selectNote = useDawStore((s) => s.selectNote);
   const selectClip = useDawStore((s) => s.selectClip);
   const addTrack = useDawStore((s) => s.addTrack);
@@ -91,7 +93,6 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const toggleLoop = useDawStore((s) => s.toggleLoop);
   const setZoom = useDawStore((s) => s.setZoom);
   const seekToBeat = useDawStore((s) => s.seekToBeat);
-  const addQuickNote = useDawStore((s) => s.addQuickNote);
   const moveNote = useDawStore((s) => s.moveNote);
   const moveAudioClip = useDawStore((s) => s.moveAudioClip);
   const trimAudioClip = useDawStore((s) => s.trimAudioClip);
@@ -375,7 +376,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
             <span className="text-[11px] text-[#8F99AB] truncate hidden lg:inline">
               {isLiveRecording
                 ? "Recording live — play pads or keys to capture notes onto the selected track"
-                : "Drag notes to move • Right-click or Delete key to remove • Double-click lane to add"}
+                : "Drag notes to move • Right-click or Delete key to remove • Double-click MIDI lane or note to open Piano Roll"}
             </span>
           </div>
 
@@ -498,6 +499,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     onVolumeChange={setTrackVolume}
                     onPanChange={setTrackPan}
                     onOpenFx={handleOpenFx}
+                    onOpenPianoRoll={openPianoRoll}
                     onHumanize={(id, amt, style) => void humanizeTrack(id, amt, style)}
                     onExtractMidi={(id) => void extractStemMidi(id)}
                     onToggleHybridMode={(id) => void toggleHybridTrackMode(id)}
@@ -582,8 +584,8 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     onDoubleClick={(e) => {
                       if (!showMidi) return;
                       const rect = e.currentTarget.getBoundingClientRect();
-                      const beat = (e.clientX - rect.left) / zoom;
-                      addQuickNote(track.id, beat);
+                      const beat = Math.max(0, (e.clientX - rect.left) / zoom);
+                      openPianoRoll(track.id, { beat });
                     }}
                     style={{ height: `${TRACK_ROW_HEIGHT}px` }}
                     className={`relative border-b border-[#2E3442]/80 transition-colors ${
@@ -637,14 +639,16 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                             : !showMidi
                               ? "Drop trimmed sounds from Clip Extractor or FX Library here"
                               : inst.isDrum
-                                ? "Press A–K to play drums, or double-click here to add a beat"
-                                : "Press Z–M to play notes, or double-click here to add a note"}
+                                ? "Press A–K to play drums, or double-click here to open the Piano Roll"
+                                : "Press Z–M to play notes, or double-click here to open the Piano Roll"}
                         </div>
                       )}
 
                     {showMidi &&
                       track.notes.map((note) => {
-                      const isNoteSelected = note.id === selectedNoteId;
+                      const isNoteSelected =
+                        note.id === selectedNoteId ||
+                        selectedNoteIds.includes(note.id);
                       if (
                         !isNoteSelected &&
                         (note.startBeat + note.durationBeats < visibleStartBeat ||
@@ -671,7 +675,14 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                           role="button"
                           tabIndex={0}
                           aria-label={`${note.label} at beat ${note.startBeat + 1}`}
-                          title={`${note.label} • Drag to move, right-click or click × to delete`}
+                          title={`${note.label} • Double-click for Piano Roll, drag to move, right-click to delete`}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            openPianoRoll(track.id, {
+                              beat: note.startBeat,
+                              pitch: note.pitch,
+                            });
+                          }}
                           onPointerDown={(e) =>
                             handleNotePointerDown(e, track.id, note)
                           }

@@ -1,5 +1,6 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import {
+  Grid3X3,
   Keyboard,
   Library,
   Loader2,
@@ -30,6 +31,11 @@ const ClipExtractorDock = lazy(() =>
 const PluginsDock = lazy(() =>
   import("./PluginsDock").then((m) => ({ default: m.PluginsDock }))
 );
+const PianoRollDock = lazy(() =>
+  import("./PianoRoll/PianoRollDock").then((m) => ({
+    default: m.PianoRollDock,
+  }))
+);
 
 export function BottomDock() {
   const selectedTrack = useDawStore(
@@ -45,6 +51,12 @@ export function BottomDock() {
   );
 
   const [libraryRefresh, setLibraryRefresh] = useState(0);
+  const [manualHeight, setManualHeight] = useState<number | null>(null);
+  const [pianoRollExpanded, setPianoRollExpanded] = useState(false);
+  const resizeDragRef = useRef<{ startY: number; startHeight: number } | null>(
+    null
+  );
+  const sectionRef = useRef<HTMLElement | null>(null);
 
   const instrument = selectedTrack
     ? getInstrumentById(selectedTrack.instrumentId)
@@ -59,12 +71,77 @@ export function BottomDock() {
     (normalizeFxParams(selectedTrack.fx).slots?.some((s) => s.enabled) ??
       false);
 
+  const computedHeight = (() => {
+    if (manualHeight !== null) return manualHeight;
+    if (activeTab === "pianoRoll") {
+      const vh = typeof window !== "undefined" ? window.innerHeight : 900;
+      return pianoRollExpanded
+        ? Math.max(380, Math.round(vh * 0.72))
+        : Math.min(460, Math.max(340, Math.round(vh * 0.52)));
+    }
+    return undefined;
+  })();
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const currentH =
+      sectionRef.current?.getBoundingClientRect().height ??
+      computedHeight ??
+      280;
+    resizeDragRef.current = { startY: e.clientY, startHeight: currentH };
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = resizeDragRef.current;
+    if (!drag) return;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 900;
+    const maxH = Math.max(340, Math.round(vh * 0.78));
+    const nextH = Math.round(
+      Math.max(220, Math.min(maxH, drag.startHeight + (drag.startY - e.clientY)))
+    );
+    setManualHeight(nextH);
+  };
+
+  const handleResizePointerUp = () => {
+    resizeDragRef.current = null;
+  };
+
+  const handleTogglePianoRollExpand = () => {
+    setManualHeight(null);
+    setPianoRollExpanded((v) => !v);
+  };
+
   return (
     <section
+      ref={sectionRef}
       aria-label="Instrument and FX dock"
-      className="safe-bottom console-panel h-[232px] sm:h-[280px] shrink-0 bg-[#1A1D24] border-t border-[#2E3442] flex flex-col"
+      style={computedHeight ? { height: `${computedHeight}px` } : undefined}
+      className={`safe-bottom console-panel relative ${
+        computedHeight ? "" : "h-[232px] sm:h-[280px]"
+      } shrink-0 bg-[#1A1D24] border-t border-[#2E3442] flex flex-col`}
     >
-      {/* Dock Context Header + 5-Tab Switcher */}
+      {/* Top-edge drag handle for resizing Bottom Dock height */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize bottom dock height"
+        title="Drag to resize dock height (double-click to reset)"
+        onPointerDown={handleResizePointerDown}
+        onPointerMove={handleResizePointerMove}
+        onPointerUp={handleResizePointerUp}
+        onPointerCancel={handleResizePointerUp}
+        onDoubleClick={() => {
+          setManualHeight(null);
+          setPianoRollExpanded(false);
+        }}
+        className="absolute -top-1 left-0 right-0 h-2.5 z-30 cursor-ns-resize group flex items-center justify-center touch-none"
+      >
+        <span className="w-10 h-1 rounded-full bg-[#3D4557]/0 group-hover:bg-[#38BDF8]/70 transition-colors" />
+      </div>
+
+      {/* Dock Context Header + 6-Tab Switcher */}
       <div className="h-12 shrink-0 px-2.5 sm:px-4 border-b border-[#2E3442] flex items-center justify-between gap-2 overflow-x-auto">
         <div className="flex items-center gap-2.5 min-w-0">
           {/* Tab Switcher */}
@@ -86,6 +163,21 @@ export function BottomDock() {
             >
               <Music2 className="w-3.5 h-3.5" />
               <span>Instrument</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "pianoRoll"}
+              onClick={() => setActiveTab("pianoRoll")}
+              className={`h-8 px-3 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                activeTab === "pianoRoll"
+                  ? "bg-[#232732] text-[#F1F4F9]"
+                  : "text-[#8F99AB] hover:text-[#F1F4F9]"
+              }`}
+            >
+              <Grid3X3 className="w-3.5 h-3.5 text-[#38BDF8]" />
+              <span>Piano Roll</span>
             </button>
 
             <button
@@ -242,8 +334,28 @@ export function BottomDock() {
       </div>
 
       {/* Context-Aware Body */}
-      <div className="flex-1 min-h-0 p-3 sm:px-4 sm:py-2.5 overflow-x-auto">
-        {activeTab === "plugins" ? (
+      <div
+        className={
+          activeTab === "pianoRoll"
+            ? "flex-1 min-h-0 overflow-hidden"
+            : "flex-1 min-h-0 p-3 sm:px-4 sm:py-2.5 overflow-x-auto"
+        }
+      >
+        {activeTab === "pianoRoll" ? (
+          <Suspense
+            fallback={
+              <div className="h-full flex items-center justify-center text-xs text-[#8F99AB] gap-2">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Loading Piano Roll...</span>
+              </div>
+            }
+          >
+            <PianoRollDock
+              expanded={pianoRollExpanded}
+              onToggleExpand={handleTogglePianoRollExpand}
+            />
+          </Suspense>
+        ) : activeTab === "plugins" ? (
           <Suspense
             fallback={
               <div className="h-full flex items-center justify-center text-xs text-[#8F99AB] gap-2">

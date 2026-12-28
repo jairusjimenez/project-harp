@@ -1,6 +1,14 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Eraser, Loader2, Pencil, Sparkles, Trash2, Wand2 } from "lucide-react";
+import {
+  Eraser,
+  Grid3X3,
+  Loader2,
+  Pencil,
+  Sparkles,
+  Trash2,
+  Wand2,
+} from "lucide-react";
 import { normalizeFxParams } from "../../lib/fxCatalog";
 import { isTrackMidiActive } from "../../store/useDawStore";
 import { PresetIcon } from "./AddTrackMenu";
@@ -54,6 +62,7 @@ interface TrackHeaderProps {
   onVolumeChange: (id: string, volume: number) => void;
   onPanChange: (id: string, pan: number) => void;
   onOpenFx: (id: string) => void;
+  onOpenPianoRoll?: (id: string) => void;
   onHumanize: (id: string, amount: number, style: HumanizeStyle) => void;
   onExtractMidi?: (id: string) => void;
   onToggleHybridMode?: (id: string) => void;
@@ -77,6 +86,7 @@ export const TrackHeader = memo(function TrackHeader({
   onVolumeChange,
   onPanChange,
   onOpenFx,
+  onOpenPianoRoll,
   onHumanize,
   onExtractMidi,
   onToggleHybridMode,
@@ -294,6 +304,25 @@ export const TrackHeader = memo(function TrackHeader({
           >
             S
           </button>
+
+          {isInstrumentTrack && onOpenPianoRoll && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenPianoRoll(track.id);
+              }}
+              title="Open Piano Roll editor"
+              aria-label={`Open Piano Roll for ${track.name}`}
+              className={`touch-action-reveal p-1.5 rounded transition-opacity cursor-pointer ${
+                selected
+                  ? "text-[#8F99AB] hover:text-[#7DD3FC] hover:bg-[#121418] opacity-100"
+                  : "text-[#8F99AB] hover:text-[#7DD3FC] hover:bg-[#121418] opacity-0 group-hover:opacity-100 focus:opacity-100"
+              }`}
+            >
+              <Grid3X3 className="w-3.5 h-3.5" />
+            </button>
+          )}
 
           {isInstrumentTrack && track.notes.length > 0 && (
             <button

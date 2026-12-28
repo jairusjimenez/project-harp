@@ -220,13 +220,30 @@ impl TimelineSequencer {
             if !slot.active {
                 continue;
             }
-            let still_covered = active_window.iter().any(|n| {
-                !n.is_drum
-                    && ((n.channel as usize % MAX_FX_BUSES) as u8) == slot.channel
-                    && n.note == slot.note
-                    && (n.start_beat + n.duration_beats.max(0.0625)) > current_beat
-            });
-            if !still_covered {
+            let mut max_end: Option<f64> = None;
+            for n in active_window {
+                if n.is_drum
+                    || ((n.channel as usize % MAX_FX_BUSES) as u8) != slot.channel
+                    || n.note != slot.note
+                {
+                    continue;
+                }
+                let dur = if n.duration_beats.is_finite() {
+                    n.duration_beats.max(0.0625)
+                } else {
+                    0.0625
+                };
+                let end = n.start_beat + dur;
+                if end > current_beat {
+                    max_end = Some(match max_end {
+                        Some(prev) => prev.max(end),
+                        None => end,
+                    });
+                }
+            }
+            if let Some(new_end) = max_end {
+                slot.end_beat = new_end;
+            } else {
                 backend.note_off(slot.channel, slot.note);
                 slot.active = false;
             }
@@ -547,5 +564,79 @@ mod tests {
         seq.chase_controls_to(0.75, &mut backend);
         assert_eq!(backend.debug_channel_expression(0), 48);
         assert!(backend.debug_channel_sustain(0));
+    }
+
+    #[test]
+    fn replace_notes_with_release_updates_end_beat_for_resized_active_note() {
+        let sr = 48_000.0;
+        let mut seq = TimelineSequencer::new();
+        let mut backend = SynthBackend::fallback();
+
+        // 1. Shortening a currently sustaining note updates end_beat immediately
+        seq.replace_notes(vec![ScheduledNote {
+            channel: 0,
+            bank: 0,
+            program: 0,
+            is_drum: false,
+            note: 60,
+            velocity: 100,
+            start_beat: 0.0,
+            duration_beats: 4.0,
+        }]);
+        seq.process_window(0.0, 1.0, true, sr, &mut backend);
+        assert!(seq.active.iter().any(|s| s.active && s.channel == 0 && s.note == 60));
+
+        let _old = seq.replace_notes_with_release(
+            vec![ScheduledNote {
+                channel: 0,
+                bank: 0,
+                program: 0,
+                is_drum: false,
+                note: 60,
+                velocity: 100,
+                start_beat: 0.0,
+                duration_beats: 2.0,
+            }],
+            1.0,
+            &mut backend,
+        );
+        seq.process_window(1.0, 2.1, false, sr, &mut backend);
+        assert!(
+            !seq.active.iter().any(|s| s.active && s.channel == 0 && s.note == 60),
+            "shortened active note should release at beat 2.0 instead of beat 4.0"
+        );
+
+        // 2. Extending a currently sustaining note keeps it sounding past its original end_beat
+        seq.stop_all(&mut backend);
+        seq.replace_notes(vec![ScheduledNote {
+            channel: 0,
+            bank: 0,
+            program: 0,
+            is_drum: false,
+            note: 60,
+            velocity: 100,
+            start_beat: 0.0,
+            duration_beats: 2.0,
+        }]);
+        seq.process_window(0.0, 1.0, true, sr, &mut backend);
+        let _old = seq.replace_notes_with_release(
+            vec![ScheduledNote {
+                channel: 0,
+                bank: 0,
+                program: 0,
+                is_drum: false,
+                note: 60,
+                velocity: 100,
+                start_beat: 0.0,
+                duration_beats: 4.0,
+            }],
+            1.0,
+            &mut backend,
+        );
+        seq.process_window(1.0, 2.5, false, sr, &mut backend);
+        assert!(
+            seq.active.iter().any(|s| s.active && s.channel == 0 && s.note == 60),
+            "extended active note should remain active past beat 2.0 until beat 4.0"
+        );
     }
 }

@@ -4,7 +4,7 @@
 
 **A beginner-friendly, zero-clutter desktop beat-making studio built with Tauri v2, 100% pure Rust audio, and React.**
 
-[![Version](https://img.shields.io/badge/version-1.4.1-38BDF8?style=for-the-badge)](https://github.com/jairusjimenez/project-harp)
+[![Version](https://img.shields.io/badge/version-1.5.0-38BDF8?style=for-the-badge)](https://github.com/jairusjimenez/project-harp)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-FFC131?style=for-the-badge&logo=tauri&logoColor=121418)](https://v2.tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-Audio%20DSP-F97316?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![React 19](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61DAFB?style=for-the-badge&logo=react&logoColor=121418)](https://react.dev/)
@@ -27,7 +27,7 @@
 Everything lives in a clean **3-zone dark hardware-console layout**:
 1. **Top Transport Bar** — Play/Pause, Stop, Record, Metronome, BPM with `×2` / `÷2` quick-adjust, detected Musical Key, Master Volume & live level meter, Templates, Song Importer, Save/Open Project, and MP3 Export.
 2. **Center Multi-Track Timeline** — Color-coded tracks, 60 fps canvas grid with snap-to-grid & looping, live note/waveform editing, and per-track Volume, Pan, Mute, Solo, and Instrument pickers.
-3. **Bottom Context-Aware Dock** — Automatically switches between a playable Melodic Keyboard, 12-pad Drum Machine, Mic Recording Strip, Modular FX Rack, Video/Audio Clip Extractor, FX Library, and SoundFont Plugin Manager.
+3. **Bottom Context-Aware Dock** — Resizable dock that switches between a playable Melodic Keyboard, 12-pad Drum Machine, **60fps Piano Roll MIDI Editor**, Mic Recording Strip, Modular FX Rack, Video/Audio Clip Extractor, FX Library, and SoundFont/SFZ Plugin Manager.
 
 ---
 
@@ -51,6 +51,9 @@ Everything lives in a clean **3-zone dark hardware-console layout**:
 
 ## 🚀 Key Features
 
+- **60fps Piano Roll MIDI Editor (FL Studio Smart Tool Workflow)** — Double-click any MIDI lane or note (or click the **Piano Roll** dock tab / track header icon) to edit melodies, chords, and drum patterns on a virtualized HTML5 Canvas grid with a clickable live-preview piano/drum keyboard:
+  - **Smart Tool (`1`), Select (`2`), & Slice (`3`):** Left-click to draw & drag-size notes, drag bodies to move with live pitch preview, drag left/right edges to resize (with real-time loop-playback sync), right-click/sweep to delete, marquee box-select, split notes cleanly with Scissors, and use multi-note shortcuts (`Ctrl+C`/`V`/`D`/`A`, `↑`/`↓`, `Shift+↑`/`↓`, `Delete`, Undo/Redo).
+  - **Beginner Superpowers & Velocity Lane:** Snap Grid (`1/4`–`1/32`, `1/8T`/`1/16T` triplets, `Off`, `Alt` bypass), **Scale Highlight** & non-destructive **Fold to Scale**, **Ghost Notes** from other MIDI tracks, one-click **Quantize** (`50% Tight` vs `100% Exact`), and a collapsible **Velocity Lane** with real-time drag/sweep loudness editing.
 - **Pure-Rust Multi-Sample SFZ Engine & 6 Studio Sound Packs** — Direct-upstream downloads (zero self-hosted mirrors) with **Lean** and **Full** quality tiers, 1-click delta updates, custom storage folder support, and local `.sfz`/ZIP import, alongside `.sf2` SoundFont (`rustysynth`) and built-in fallback / Modern 808 & Trap synths.
 - **Smart Hybrid & Full MIDI Song Importer** — Drop in `.mp3`/`.wav` files or paste media URLs (`yt-dlp` + FFmpeg) and choose between:
   - **Smart Hybrid Mode (Recommended):** Separates Demucs stems aligned to BPM, Key, and Bar 1 (`stratum-dsp`), scores each stem's MIDI transcription in pure Rust against its own audio stem, automatically activates editable MIDI when confidence meets your threshold (default `>= 82%`, configurable `50%–99%` in Settings), and keeps complex stems (like vocals or dense orchestral layers) as synced audio stems — with a one-click **`MIDI • XX%` ↔ `Audio Stem`** toggle badge directly on every track header (including on-demand single-stem MIDI extraction) without losing edits or timeline alignment.

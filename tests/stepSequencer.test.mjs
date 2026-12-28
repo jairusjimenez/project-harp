@@ -271,7 +271,7 @@ test("resolvePlayheadStep maps stopped, Bar 1, and Bar 2 playback positions clea
     activeCol: 5,
     activeBar: 1,
   });
-  // Beat 9.0 wraps modulo 4 beats in 1-bar mode -> col 4 (beat 1.0)
+  // Beat 5.0 wraps modulo 4 beats in 1-bar mode -> col 4 (beat 1.0)
   assert.deepEqual(seq.resolvePlayheadStep(5.0, true, 0, 1), {
     activeCol: 4,
     activeBar: 0,

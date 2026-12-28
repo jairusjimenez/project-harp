@@ -109,6 +109,7 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
   const prevPlayColRef = useRef<number | null>(null);
   const prevPlayBarRef = useRef<0 | 1 | null>(null);
   const rowMenuRef = useRef<HTMLDivElement | null>(null);
+  const rowMenuTriggerRef = useRef<HTMLElement | null>(null);
 
   // Refs synced for the playbackClock subscription without re-subscribing
   const isPlayingRef = useRef(isPlaying);
@@ -178,24 +179,25 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     id: track.id,
     notes: track.notes,
   });
+  if (prevTrackRef.current.id === track.id) {
+    prevTrackRef.current.notes = track.notes;
+  }
   useEffect(() => {
-    if (prevTrackRef.current.id === track.id) {
-      prevTrackRef.current = { id: track.id, notes: track.notes };
-      return;
-    }
+    if (prevTrackRef.current.id === track.id) return;
     const previous = prevTrackRef.current;
-    prevTrackRef.current = { id: track.id, notes: track.notes };
+    const nextNotes = trackNotesRef.current;
+    prevTrackRef.current = { id: track.id, notes: nextNotes };
 
     flushActiveDraft(previous.id, previous.notes);
     lastLocalCommitNotesRef.current = null;
     setRowMenu(null);
 
-    const nextBars: PatternBars = hasBarTwoNotes(track.notes) ? 2 : 1;
+    const nextBars: PatternBars = hasBarTwoNotes(nextNotes) ? 2 : 1;
     setPatternBars(nextBars);
     setActiveBar(0);
-    setSwingPercent(detectPatternSwingPercent(track.notes, nextBars));
+    setSwingPercent(detectPatternSwingPercent(nextNotes, nextBars));
     setActiveRowPitch(36);
-  }, [track.id, track.notes, flushActiveDraft]);
+  }, [track.id, flushActiveDraft]);
 
   // Keep Swing slider in sync after external Undo/Redo or Piano Roll edits
   useEffect(() => {
@@ -320,23 +322,31 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     applyPlayheadDom(playbackClock.getBeat(), true);
   }, [isPlaying, activeBar, patternBars, rows.length, midiActive, applyPlayheadDom]);
 
-  // Close row Quick Fill menu on Escape, outside click, or window resize
+  // Focus first item and close row Quick Fill menu on Escape, outside tap/click, or scroll/resize
   useEffect(() => {
     if (!rowMenu) return;
-    const onMouseDown = (e: MouseEvent) => {
+    const firstItem = rowMenuRef.current?.querySelector<HTMLElement>(
+      '[role="menuitem"]'
+    );
+    firstItem?.focus();
+
+    const onPointerDown = (e: PointerEvent) => {
       if (rowMenuRef.current?.contains(e.target as Node | null)) return;
       setRowMenu(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setRowMenu(null);
+      if (e.key === "Escape") {
+        setRowMenu(null);
+        rowMenuTriggerRef.current?.focus();
+      }
     };
     const onClose = () => setRowMenu(null);
-    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("resize", onClose);
     window.addEventListener("scroll", onClose, true);
     return () => {
-      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", onClose);
       window.removeEventListener("scroll", onClose, true);
@@ -652,12 +662,14 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
     pitch: number,
     label: string,
     anchorX: number,
-    anchorY: number
+    anchorY: number,
+    triggerEl?: HTMLElement | null
   ) => {
     const menuW = 186;
     const menuH = 168;
     const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, anchorX));
     const top = Math.max(8, Math.min(window.innerHeight - menuH - 8, anchorY));
+    rowMenuTriggerRef.current = triggerEl ?? null;
     setActiveRowPitch(pitch);
     setRowMenu({ pitch, label, top, left });
   };
@@ -935,7 +947,8 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
                           row.pitch,
                           row.label,
                           rect.left,
-                          rect.bottom + 4
+                          rect.bottom + 4,
+                          e.currentTarget
                         );
                       }}
                       aria-label={`Quick fill options for ${row.label}`}
@@ -981,6 +994,9 @@ export function StepSequencerDock({ track }: StepSequencerDockProps) {
                                 handleTouchPointerDown(e, row.pitch, colIdx);
                               }}
                               onPointerUp={handleTouchPointerUp}
+                              onPointerCancel={() => {
+                                touchStartRef.current = null;
+                              }}
                               onClick={(e) =>
                                 handleStepKeyboardClick(e, row.pitch, colIdx)
                               }

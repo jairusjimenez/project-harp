@@ -88,7 +88,12 @@ export function StepSequencerToolbar({
 
   useEffect(() => {
     if (!patternsOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const firstItem = patternMenuRef.current?.querySelector<HTMLElement>(
+      '[role="menuitem"]'
+    );
+    firstItem?.focus();
+
+    const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (
         patternMenuRef.current?.contains(target) ||
@@ -101,15 +106,16 @@ export function StepSequencerToolbar({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setPatternsOpen(false);
+        patternBtnRef.current?.focus();
       }
     };
     const onScrollOrResize = () => setPatternsOpen(false);
 
-    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("resize", onScrollOrResize);
     return () => {
-      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", onScrollOrResize);
     };

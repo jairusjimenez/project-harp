@@ -1323,10 +1323,10 @@ impl RenderState {
 
             // Drain live mic/guitar input samples lock-free for routing through the armed track's FX bus.
             let monitor_bus_opt = shared.monitor_bus();
-            for i in 0..chunk {
+            for slot in &mut self.monitor_chunk[..chunk] {
                 let raw = consumers.monitor_rx.pop().unwrap_or(0.0);
                 let safe = if raw.is_finite() { raw } else { 0.0 };
-                self.monitor_chunk[i] = if monitor_bus_opt.is_some() { safe } else { 0.0 };
+                *slot = if monitor_bus_opt.is_some() { safe } else { 0.0 };
             }
 
             for pass in 0..2 {

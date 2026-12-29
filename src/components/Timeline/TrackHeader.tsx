@@ -4,7 +4,9 @@ import {
   Activity,
   Eraser,
   Grid3X3,
+  Headphones,
   Loader2,
+  Mic,
   Pencil,
   Sparkles,
   Trash2,
@@ -15,6 +17,7 @@ import {
   hasTrackAutomation,
 } from "../../lib/automation";
 import { normalizeFxParams } from "../../lib/fxCatalog";
+import { canTrackRecordAudio } from "../../lib/recording";
 import { isTrackMidiActive } from "../../store/useDawStore";
 import { PresetIcon } from "./AddTrackMenu";
 import { InstrumentPicker } from "./InstrumentPicker";
@@ -72,6 +75,8 @@ interface TrackHeaderProps {
   onMicDeviceChange: (id: string, deviceName: string | null) => void;
   onToggleMute: (id: string) => void;
   onToggleSolo: (id: string) => void;
+  onToggleArm?: (id: string) => void;
+  onToggleMonitor?: (id: string) => void;
   onVolumeChange: (id: string, volume: number) => void;
   onPanChange: (id: string, pan: number) => void;
   onOpenFx: (id: string) => void;
@@ -100,6 +105,8 @@ export const TrackHeader = memo(function TrackHeader({
   onMicDeviceChange,
   onToggleMute,
   onToggleSolo,
+  onToggleArm,
+  onToggleMonitor,
   onVolumeChange,
   onPanChange,
   onOpenFx,
@@ -216,6 +223,7 @@ export const TrackHeader = memo(function TrackHeader({
   const isHybridTrack =
     track.hybridSourceMode === "audio" || track.hybridSourceMode === "midi";
   const isInstrumentTrack = isTrackMidiActive(track);
+  const canArmAudio = canTrackRecordAudio(track);
   const trackHasAnyAutomation = hasTrackAutomation(track);
   const trackHasVolAutomation = hasTrackAutomation(track, "volume");
   const trackHasFilterAutomation = hasTrackAutomation(track, "filterCutoff");
@@ -328,21 +336,62 @@ export const TrackHeader = memo(function TrackHeader({
             </button>
           )}
 
-          {((isRecordingActive && selected) ||
-            (track.preset === "mic" && track.mic.armed)) && (
-            <span
-              className={`px-1.5 py-0.5 rounded text-[9px] font-bold tracking-wide shrink-0 ${
-                isRecordingActive && (selected || track.mic.armed)
-                  ? "bg-[#FF5A4E]/25 text-[#FF5A4E] animate-pulse"
-                  : "bg-[#FB7185]/15 text-[#FDA4AF]"
-              }`}
-            >
-              {isRecordingActive ? "REC" : "ARM"}
+          {isRecordingActive && (selected || (canArmAudio && track.mic.armed)) && (
+            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold tracking-wide shrink-0 bg-[#FF5A4E]/25 text-[#FF5A4E] animate-pulse">
+              REC
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {canArmAudio && onToggleArm && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleArm(track.id);
+              }}
+              aria-pressed={track.mic.armed}
+              aria-label={
+                track.mic.armed
+                  ? `Disarm ${track.name} for audio recording`
+                  : `Arm ${track.name} for mic or guitar recording`
+              }
+              title={
+                track.mic.armed
+                  ? "Armed for Live Recording — click to disarm"
+                  : "Arm Record (Mic / Direct Guitar)"
+              }
+              className={`h-7 w-7 pointer-coarse:h-10 pointer-coarse:w-10 rounded flex items-center justify-center transition-colors cursor-pointer border ${
+                isRecordingActive && track.mic.armed
+                  ? "bg-[#FF5A4E] border-[#FCA5A5] text-[#121418] animate-pulse"
+                  : track.mic.armed
+                    ? "bg-[#EF4444] border-[#FCA5A5]/80 text-white shadow-[0_0_10px_rgba(239,68,68,0.45)]"
+                    : "bg-[#121418] border-[#2E3442] text-[#8F99AB] hover:text-[#FB7185] hover:border-[#FB7185]/50"
+              }`}
+            >
+              <Mic className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {canArmAudio && track.mic.armed && onToggleMonitor && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleMonitor(track.id);
+              }}
+              aria-pressed={track.mic.monitor}
+              aria-label={`Toggle live input monitoring on ${track.name}`}
+              title="Live Input Monitor (routes through this track's FX Rack) — Use headphones to avoid feedback"
+              className={`h-7 w-7 pointer-coarse:h-10 pointer-coarse:w-10 rounded flex items-center justify-center transition-colors cursor-pointer border ${
+                track.mic.monitor
+                  ? "bg-[#F59E0B]/25 border-[#F59E0B]/70 text-[#FDE68A]"
+                  : "bg-[#121418] border-[#2E3442] text-[#8F99AB] hover:text-[#FDE68A]"
+              }`}
+            >
+              <Headphones className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={(e) => {

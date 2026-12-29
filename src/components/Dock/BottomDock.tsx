@@ -14,6 +14,7 @@ import {
 import { normalizeFxParams } from "../../lib/fxCatalog";
 import { DRUM_PADS, getInstrumentById } from "../../lib/instruments";
 import { drumActionId, formatKeycapShort } from "../../lib/keybinds";
+import { canTrackRecordAudio } from "../../lib/recording";
 import { resolveDrumDockSwitcherState } from "../../lib/stepSequencer";
 import { isTrackMidiActive, useDawStore } from "../../store/useDawStore";
 import { useKeybindStore } from "../../store/useKeybindStore";
@@ -499,7 +500,8 @@ export function BottomDock() {
             Click <strong className="mx-1 text-[#F1F4F9]">+ Add Track</strong>{" "}
             above to create a Drums, Piano, Guitar, Bass, Synth, Mic, or FX track.
           </div>
-        ) : selectedTrack.preset === "mic" ? (
+        ) : selectedTrack.preset === "mic" ||
+          (canTrackRecordAudio(selectedTrack) && selectedTrack.mic.armed) ? (
           <MicStripDock track={selectedTrack} />
         ) : isDrumTrack ? (
           drumDockView === "sequencer" || !isInstrumentTrack ? (

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Headphones, Mic, RefreshCw, RotateCcw } from "lucide-react";
-import { audioApi } from "../../lib/audioApi";
+import { audioApi, isTauriRuntime } from "../../lib/audioApi";
 import { useDawStore } from "../../store/useDawStore";
-import type { Track } from "../../types/daw";
+import type { MicMeterSnapshot, Track } from "../../types/daw";
 
 interface MicStripDockProps {
   track: Track;
@@ -17,6 +17,7 @@ export function MicStripDock({ track }: MicStripDockProps) {
   const selectMicDevice = useDawStore((s) => s.selectMicDevice);
   const isRecording = useDawStore((s) => s.isRecording);
   const isPlaying = useDawStore((s) => s.isPlaying);
+  const inputLatencyOffsetMs = useDawStore((s) => s.inputLatencyOffsetMs);
 
   const { armed, monitor, gain, inputDevice, latencyOffsetMs } = track.mic;
 
@@ -28,61 +29,79 @@ export function MicStripDock({ track }: MicStripDockProps) {
   const clipRef = useRef(false);
   const clipHoldUntilRef = useRef(0);
 
-  // Sync current track mic gain & monitor setting to Rust when opening the Mic dock.
+  // Sync current track mic gain & FX-bus monitor setting to Rust when opening the Mic dock.
   useEffect(() => {
-    audioApi.setMicSettings(gain, monitor);
-  }, [gain, monitor]);
+    audioApi.setMicSettings(gain, monitor, monitor ? track.midiChannel : null);
+  }, [gain, monitor, track.midiChannel]);
 
-  // Lightweight 25Hz meter poller updating DOM segments directly (zero 30fps React re-renders).
+  // Subscribe to ~30fps live mic-meter events (zero React re-renders on level bars),
+  // with an initial getMicMeter fetch and browser-preview polling fallback.
   useEffect(() => {
     let cancelled = false;
     let timer: number | null = null;
+    let unlisten: (() => void) | null = null;
 
-    const poll = async () => {
-      try {
-        const snap = await audioApi.getMicMeter();
-        if (cancelled) return;
-
-        const litCount = Math.round(
-          Math.max(0, Math.min(1, snap.level)) * METER_SEGMENTS
-        );
-        for (let i = 0; i < METER_SEGMENTS; i++) {
-          const el = segRefs.current[i];
-          if (!el) continue;
-          const isLit = i < litCount;
-          if (i >= 20) {
-            el.style.backgroundColor = isLit ? "#EF4444" : "#2A1F24";
-          } else if (i >= 15) {
-            el.style.backgroundColor = isLit ? "#F59E0B" : "#29261E";
-          } else {
-            el.style.backgroundColor = isLit ? "#22C55E" : "#1C2922";
-          }
+    const applySnapshot = (snap: MicMeterSnapshot) => {
+      if (cancelled) return;
+      const litCount = Math.round(
+        Math.max(0, Math.min(1, snap.level)) * METER_SEGMENTS
+      );
+      for (let i = 0; i < METER_SEGMENTS; i++) {
+        const el = segRefs.current[i];
+        if (!el) continue;
+        const isLit = i < litCount;
+        if (i >= 20) {
+          el.style.backgroundColor = isLit ? "#EF4444" : "#2A1F24";
+        } else if (i >= 15) {
+          el.style.backgroundColor = isLit ? "#F59E0B" : "#29261E";
+        } else {
+          el.style.backgroundColor = isLit ? "#22C55E" : "#1C2922";
         }
-
-        const now = performance.now();
-        if (snap.clipping) {
-          clipHoldUntilRef.current = now + 1500;
-        }
-        const heldClip = snap.clipping || now < clipHoldUntilRef.current;
-        if (heldClip !== clipRef.current) {
-          clipRef.current = heldClip;
-          setClipping(heldClip);
-        }
-        setActiveDeviceName((prev) =>
-          prev !== snap.activeDevice ? snap.activeDevice : prev
-        );
-        setMicError((prev) => (prev !== snap.error ? snap.error : prev));
-      } catch {
-        // ignore transient poll errors
       }
-      if (!cancelled) {
-        timer = window.setTimeout(() => void poll(), 40);
+
+      const now = performance.now();
+      if (snap.clipping) {
+        clipHoldUntilRef.current = now + 1500;
       }
+      const heldClip = snap.clipping || now < clipHoldUntilRef.current;
+      if (heldClip !== clipRef.current) {
+        clipRef.current = heldClip;
+        setClipping(heldClip);
+      }
+      setActiveDeviceName((prev) =>
+        prev !== snap.activeDevice ? snap.activeDevice : prev
+      );
+      setMicError((prev) => (prev !== snap.error ? snap.error : prev));
     };
 
-    void poll();
+    void audioApi.getMicMeter().then(applySnapshot).catch(() => {});
+
+    if (isTauriRuntime()) {
+      void audioApi.onMicMeter(applySnapshot).then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      });
+    } else {
+      const poll = async () => {
+        try {
+          const snap = await audioApi.getMicMeter();
+          applySnapshot(snap);
+        } catch {
+          // ignore
+        }
+        if (!cancelled) {
+          timer = window.setTimeout(() => void poll(), 60);
+        }
+      };
+      void poll();
+    }
+
     return () => {
       cancelled = true;
+      if (unlisten) unlisten();
       if (timer !== null) window.clearTimeout(timer);
     };
   }, []);
@@ -192,7 +211,7 @@ export function MicStripDock({ track }: MicStripDockProps) {
             type="button"
             onClick={() => updateTrackMic(track.id, { monitor: !monitor })}
             aria-pressed={monitor}
-            title="Hear your mic through headphones while recording. Keep OFF on speakers to prevent feedback."
+            title="Hear your mic or direct guitar through this track's FX Rack (GuitarAmp, Reverb). Use headphones to avoid feedback."
             className={`h-9 px-3 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
               monitor
                 ? "bg-[#F59E0B]/20 border-[#F59E0B]/60 text-[#FDE68A]"
@@ -213,8 +232,8 @@ export function MicStripDock({ track }: MicStripDockProps) {
           ) : (
             <span className="text-[11px] text-[#8F99AB] hidden md:inline">
               {monitor
-                ? "Use headphones to avoid speaker feedback"
-                : "Off by default to prevent speaker feedback"}
+                ? "Routing live through track FX Rack — use headphones to avoid feedback"
+                : "Use headphones to avoid feedback when Live Monitor is ON"}
             </span>
           )}
         </div>
@@ -239,12 +258,14 @@ export function MicStripDock({ track }: MicStripDockProps) {
             </span>
           </div>
 
-          {/* Latency Offset (ms) */}
+          {/* Per-Track Fine Latency Trim (adds to global Settings Input Latency Offset) */}
           <div
-            title="Shift newly recorded audio earlier (negative ms) or later (positive ms) so vocals lock tightly to the beat."
+            title={`Global Input Latency Offset is ${inputLatencyOffsetMs} ms (adjustable in Settings). Fine-tune this track earlier or later here.`}
             className="flex items-center gap-2 bg-[#1A1D24] border border-[#2E3442] rounded-lg px-2.5 h-9"
           >
-            <span className="text-[11px] text-[#8F99AB]">Latency Offset</span>
+            <span className="text-[11px] text-[#8F99AB]">
+              Latency Trim ({inputLatencyOffsetMs}ms base)
+            </span>
             <input
               type="range"
               min={-200}

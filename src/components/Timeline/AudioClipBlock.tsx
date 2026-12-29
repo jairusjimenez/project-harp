@@ -964,6 +964,7 @@ export const LiveRecordingClipBlock = memo(function LiveRecordingClipBlock({
 }: LiveRecordingClipBlockProps) {
   const boxRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const elapsedRef = useRef<HTMLSpanElement | null>(null);
   const leftPx = live.startBeat * zoom + 1;
 
   useEffect(() => {
@@ -989,6 +990,9 @@ export const LiveRecordingClipBlock = memo(function LiveRecordingClipBlock({
           lastVersion = liveRecordingBuffer.version;
           lastWidth = widthPx;
           box.style.width = `${widthPx}px`;
+          if (elapsedRef.current) {
+            elapsedRef.current.textContent = `${durSecs.toFixed(1)}s`;
+          }
 
           const drawW = Math.min(
             MAX_WAVEFORM_CANVAS_CSS_WIDTH,
@@ -1025,7 +1029,7 @@ export const LiveRecordingClipBlock = memo(function LiveRecordingClipBlock({
               const barPitch = 3;
               const barCount = Math.max(1, Math.floor(drawW / barPitch));
               const maxAmp = h * 0.43;
-              ctx.fillStyle = color;
+              ctx.fillStyle = "#FCA5A5";
               for (let b = 0; b < barCount; b++) {
                 const i0 = Math.floor((b / barCount) * peaks.length);
                 const i1 = Math.max(
@@ -1055,16 +1059,22 @@ export const LiveRecordingClipBlock = memo(function LiveRecordingClipBlock({
       ref={boxRef}
       style={{
         left: `${leftPx}px`,
-        width: "36px",
+        width: "44px",
         borderColor: "#FF5A4E",
-        backgroundColor: "rgba(255, 90, 78, 0.18)",
+        backgroundColor: "rgba(239, 68, 68, 0.24)",
       }}
-      className="absolute top-[6px] bottom-[6px] z-10 rounded-md border border-dashed overflow-hidden pointer-events-none flex flex-col"
+      className="absolute top-[6px] bottom-[6px] z-10 rounded-md border border-dashed overflow-hidden pointer-events-none flex flex-col shadow-[0_0_16px_rgba(239,68,68,0.28)]"
     >
-      <div className="h-[18px] px-1.5 bg-[#FF5A4E]/35 flex items-center justify-between gap-1 shrink-0">
+      <div className="h-[18px] px-1.5 bg-[#EF4444]/45 flex items-center justify-between gap-1 shrink-0">
         <span className="text-[10px] font-bold text-[#FFE4E6] truncate leading-none flex items-center gap-1">
-          <span className="w-1.5 h-1.5 rounded-full bg-[#FF5A4E] animate-pulse" />
-          Recording {live.name}
+          <span className="w-1.5 h-1.5 rounded-full bg-[#FF5A4E] animate-pulse shrink-0" />
+          REC {live.name}
+        </span>
+        <span
+          ref={elapsedRef}
+          className="text-[9px] font-semibold tabular-nums text-[#FECACA] shrink-0"
+        >
+          0.0s
         </span>
       </div>
       <div className="flex-1 flex items-center overflow-hidden px-0.5">

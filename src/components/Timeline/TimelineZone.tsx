@@ -13,6 +13,7 @@ import { areTracksCompatibleForClip } from "../../lib/arrangement";
 import { getTrackAutomationLane } from "../../lib/automation";
 import { getInstrumentById } from "../../lib/instruments";
 import { formatKeybind } from "../../lib/keybinds";
+import { canTrackRecordAudio } from "../../lib/recording";
 import { isDrumTrackForPitchFilter } from "../../lib/stepSequencer";
 import {
   BEATS_PER_BAR,
@@ -27,6 +28,7 @@ import type { Track } from "../../types/daw";
 import { AddTrackMenu } from "./AddTrackMenu";
 import { AudioClipBlock, LiveRecordingClipBlock } from "./AudioClipBlock";
 import { AutomationLaneOverlay } from "./AutomationLaneOverlay";
+import { CountInOverlay } from "./CountInOverlay";
 import {
   MidiClipBlock,
   type AltCloneDragStartPayload,
@@ -72,6 +74,10 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const zoom = useDawStore((s) => s.zoom);
   const micDevices = useDawStore((s) => s.micDevices);
   const liveRecording = useDawStore((s) => s.liveRecording);
+  const countInState = useDawStore((s) => s.countInState);
+  const cancelCountIn = useDawStore((s) => s.cancelCountIn);
+  const toggleArmTrack = useDawStore((s) => s.toggleArmTrack);
+  const updateTrackMic = useDawStore((s) => s.updateTrackMic);
   const extractingStemTrackIds = useDawStore((s) => s.extractingStemTrackIds);
   const trackAutomationView = useDawStore((s) => s.trackAutomationView);
   const extractStemMidi = useDawStore((s) => s.extractStemMidi);
@@ -639,6 +645,11 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     onMicDeviceChange={handleMicDeviceChange}
                     onToggleMute={toggleMute}
                     onToggleSolo={toggleSolo}
+                    onToggleArm={toggleArmTrack}
+                    onToggleMonitor={(id) => {
+                      const tr = tracks.find((t) => t.id === id);
+                      if (tr) updateTrackMic(id, { monitor: !tr.mic.monitor });
+                    }}
                     onVolumeChange={setTrackVolume}
                     onPanChange={setTrackPan}
                     onOpenFx={handleOpenFx}
@@ -861,8 +872,8 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                       (!showAudio || track.audioClips.length === 0) &&
                       (!liveRecording || liveRecording.trackId !== track.id) && (
                         <div className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-[11px] text-[#7E899E]/75 select-none">
-                          {track.preset === "mic"
-                            ? "Arm this track below and press Record to capture vocals or audio"
+                          {canTrackRecordAudio(track)
+                            ? "Arm this track (red Mic button) and press Record to capture vocals or direct guitar"
                             : !showMidi
                               ? "Drop trimmed sounds from Clip Extractor or FX Library here"
                               : inst.isDrum
@@ -884,6 +895,14 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
           />
         </div>
       </div>
+
+      {countInState?.active && (
+        <CountInOverlay
+          countIn={countInState}
+          bpm={bpm}
+          onCancel={cancelCountIn}
+        />
+      )}
     </section>
   );
 }

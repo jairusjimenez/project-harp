@@ -38,6 +38,7 @@ import {
   DEFAULT_SMART_HYBRID_THRESHOLD,
   useDawStore,
 } from "../store/useDawStore";
+import { DEFAULT_INPUT_LATENCY_OFFSET_MS } from "../lib/recording";
 import { useKeybindStore } from "../store/useKeybindStore";
 import { usePluginsStore } from "../store/usePluginsStore";
 import type { AudioCacheStats } from "../types/daw";
@@ -91,6 +92,10 @@ export function SettingsModal({
   const showToast = useDawStore((s) => s.showToast);
   const smartHybridThreshold = useDawStore((s) => s.smartHybridThreshold);
   const setSmartHybridThreshold = useDawStore((s) => s.setSmartHybridThreshold);
+  const inputLatencyOffsetMs = useDawStore((s) => s.inputLatencyOffsetMs);
+  const setInputLatencyOffsetMs = useDawStore((s) => s.setInputLatencyOffsetMs);
+  const countInEnabled = useDawStore((s) => s.countInEnabled);
+  const setCountInEnabled = useDawStore((s) => s.setCountInEnabled);
   const packStorage = usePluginsStore((s) => s.packStorage);
   const refreshSfzPacks = usePluginsStore((s) => s.refreshSfzPacks);
   const changePackStorageDir = usePluginsStore((s) => s.changePackStorageDir);
@@ -413,6 +418,62 @@ export function SettingsModal({
         {/* Tab Content */}
         {activeTab === "general" ? (
           <div className="p-5 overflow-y-auto flex-1 space-y-4">
+            {/* Live Mic & Direct Guitar Recording Settings */}
+            <div className="rounded-xl bg-[#14171F] border border-[#2A3040] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[#9BA5B8]">
+                    Live Recording &amp; Input Latency Offset
+                  </span>
+                  <p className="text-[11px] text-[#8F99AB] mt-0.5">
+                    Automatically shifts newly recorded mic &amp; guitar takes earlier by this
+                    amount so performances land tightly on the beat grid.
+                  </p>
+                </div>
+                <span className="text-xs font-bold tabular-nums text-[#FCA5A5] bg-[#EF4444]/15 border border-[#EF4444]/40 px-2 py-0.5 rounded-md shrink-0">
+                  {inputLatencyOffsetMs} ms
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <input
+                  type="range"
+                  min={0}
+                  max={200}
+                  step={1}
+                  value={inputLatencyOffsetMs}
+                  aria-label="Global input latency offset in milliseconds"
+                  onChange={(e) =>
+                    setInputLatencyOffsetMs(Number(e.target.value))
+                  }
+                  className="studio-slider flex-1"
+                />
+                <button
+                  type="button"
+                  disabled={inputLatencyOffsetMs === DEFAULT_INPUT_LATENCY_OFFSET_MS}
+                  onClick={() =>
+                    setInputLatencyOffsetMs(DEFAULT_INPUT_LATENCY_OFFSET_MS)
+                  }
+                  className="h-8 px-2.5 rounded-lg bg-[#232732] hover:bg-[#2E3442] disabled:opacity-40 border border-[#3D4557] text-[11px] font-medium text-[#E2E8F0] flex items-center gap-1 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Reset ({DEFAULT_INPUT_LATENCY_OFFSET_MS} ms)</span>
+                </button>
+              </div>
+
+              <label className="flex items-center justify-between gap-2 pt-1 border-t border-[#272D3C] cursor-pointer">
+                <span className="text-[11px] text-[#C9D1DF]">
+                  4-Beat Metronome Count-In before live audio recording
+                </span>
+                <input
+                  type="checkbox"
+                  checked={countInEnabled}
+                  onChange={(e) => setCountInEnabled(e.target.checked)}
+                  className="accent-[#FF5A4E] h-4 w-4 cursor-pointer"
+                />
+              </label>
+            </div>
+
             <div className="rounded-xl bg-[#14171F] border border-[#2A3040] p-4 flex flex-col gap-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-wider text-[#9BA5B8]">

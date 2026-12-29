@@ -149,6 +149,11 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (e.key === "Escape" && useDawStore.getState().countInState?.active) {
+        e.preventDefault();
+        useDawStore.getState().cancelCountIn();
+        return;
+      }
       if (shouldIgnoreStudioShortcut(e.target)) return;
 
       const { bindings } = useKeybindStore.getState();

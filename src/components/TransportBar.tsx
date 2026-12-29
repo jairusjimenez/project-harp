@@ -8,6 +8,7 @@ import {
   HelpCircle,
   LayoutTemplate,
   Loader2,
+  Mic,
   Minus,
   Music2,
   Pause,
@@ -44,6 +45,9 @@ export function TransportBar({
   const isPlaying = useDawStore((s) => s.isPlaying);
   const isRecording = useDawStore((s) => s.isRecording);
   const metronomeEnabled = useDawStore((s) => s.metronomeEnabled);
+  const countInEnabled = useDawStore((s) => s.countInEnabled);
+  const micDevices = useDawStore((s) => s.micDevices);
+  const activeInputDevice = useDawStore((s) => s.activeInputDevice);
   const bpm = useDawStore((s) => s.bpm);
   const musicalKey = useDawStore((s) => s.musicalKey);
   const masterVolume = useDawStore((s) => s.masterVolume);
@@ -58,6 +62,8 @@ export function TransportBar({
   const stopTransport = useDawStore((s) => s.stopTransport);
   const toggleRecord = useDawStore((s) => s.toggleRecord);
   const toggleMetronome = useDawStore((s) => s.toggleMetronome);
+  const setCountInEnabled = useDawStore((s) => s.setCountInEnabled);
+  const selectGlobalInputDevice = useDawStore((s) => s.selectGlobalInputDevice);
   const setBpm = useDawStore((s) => s.setBpm);
   const setMusicalKey = useDawStore((s) => s.setMusicalKey);
   const setMasterVolume = useDawStore((s) => s.setMasterVolume);
@@ -73,6 +79,7 @@ export function TransportBar({
   const meterLeftRef = useRef<HTMLDivElement | null>(null);
   const meterRightRef = useRef<HTMLDivElement | null>(null);
   const meterClipRef = useRef<HTMLSpanElement | null>(null);
+  const inputMeterSegRefs = useRef<Array<HTMLDivElement | null>>([]);
   const helpBtnRef = useRef<HTMLButtonElement | null>(null);
   const helpPopoverRef = useRef<HTMLDivElement | null>(null);
   const keyBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -263,6 +270,45 @@ export function TransportBar({
       alive = false;
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (timer !== null) window.clearTimeout(timer);
+    };
+  }, []);
+
+  // Subscribe to ~30fps live mic/guitar input meter events into DOM refs (0 React re-renders)
+  useEffect(() => {
+    const segCount = 8;
+    const paint = (level: number) => {
+      const lit = Math.round(Math.max(0, Math.min(1, level)) * segCount);
+      for (let i = 0; i < segCount; i++) {
+        const el = inputMeterSegRefs.current[i];
+        if (!el) continue;
+        const on = i < lit;
+        if (i >= 7) {
+          el.style.backgroundColor = on ? "#EF4444" : "#2A1F24";
+        } else if (i >= 5) {
+          el.style.backgroundColor = on ? "#F59E0B" : "#29261E";
+        } else {
+          el.style.backgroundColor = on ? "#22C55E" : "#1C2922";
+        }
+      }
+    };
+
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void audioApi
+      .onMicMeter((snap) => {
+        if (!disposed) paint(snap.level);
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      });
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
     };
   }, []);
 
@@ -788,6 +834,68 @@ export function TransportBar({
           </svg>
           <span className="hidden sm:inline">Metronome</span>
         </button>
+
+        {/* 4-Beat Count-In Toggle */}
+        <button
+          type="button"
+          onClick={() => setCountInEnabled(!countInEnabled)}
+          aria-pressed={countInEnabled}
+          title={
+            countInEnabled
+              ? "4-Beat Count-In ON: plays 4 metronome clicks before live recording starts"
+              : "4-Beat Count-In OFF: live recording starts immediately"
+          }
+          className={`h-10 px-2 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer ${
+            countInEnabled
+              ? "bg-[#FF5A4E]/15 border-[#FF5A4E]/50 text-[#FCA5A5]"
+              : "bg-[#121418] border-[#2E3442] text-[#8F99AB] hover:text-[#F1F4F9] hover:bg-[#232732]"
+          }`}
+        >
+          <span className="tabular-nums">4-Beat</span>
+        </button>
+
+        {/* Quick Audio Input Device Selector + Live Input Level Meter */}
+        <div
+          className="hidden xl:flex items-center gap-1.5 h-10 px-2 rounded-lg bg-[#121418] border border-[#2E3442]"
+          title="Live audio input device (Mic or USB Audio Interface for Direct Guitar)"
+        >
+          <Mic className="w-3.5 h-3.5 text-[#FB7185] shrink-0" />
+          <select
+            value={activeInputDevice ?? ""}
+            aria-label="Audio input device"
+            onChange={(e) => {
+              void selectGlobalInputDevice(
+                e.target.value === "" ? null : e.target.value
+              );
+              e.currentTarget.blur();
+            }}
+            className="h-7 max-w-[118px] bg-transparent text-[11px] text-[#E2E8F0] truncate focus:outline-none cursor-pointer"
+          >
+            <option value="" className="bg-[#181B24]">
+              Default Input
+            </option>
+            {micDevices.map((dev) => (
+              <option key={dev.id} value={dev.name} className="bg-[#181B24]">
+                {dev.isDefault ? `★ ${dev.name}` : dev.name}
+              </option>
+            ))}
+          </select>
+          <div
+            role="meter"
+            aria-label="Live input level"
+            className="flex items-center gap-[2px] h-3 px-1 rounded bg-[#0D1017] border border-[#262C38]"
+          >
+            {Array.from({ length: 8 }, (_, idx) => (
+              <div
+                key={idx}
+                ref={(el) => {
+                  inputMeterSegRefs.current[idx] = el;
+                }}
+                className="w-1 h-2 rounded-[1px] bg-[#1C2922]"
+              />
+            ))}
+          </div>
+        </div>
       </div>
 
       {/* Right: Master Volume + Stereo Meter + Undo/Redo + Export MP3 */}

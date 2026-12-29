@@ -259,6 +259,30 @@ export interface FxLibraryItem {
   peaks: number[];
 }
 
+export type AutomationTarget = "volume" | "filterCutoff";
+
+export type AutomationViewMode = "off" | AutomationTarget;
+
+export interface AutomationPoint {
+  beat: number;
+  value: number;
+}
+
+export interface AutomationLane {
+  target: AutomationTarget;
+  points: AutomationPoint[];
+}
+
+export type AutomationPresetId =
+  | "fade_in_2_bars"
+  | "fade_out_2_bars"
+  | "filter_sweep_drop";
+
+export interface TrackAutomationSyncInput {
+  bus: number;
+  lanes: AutomationLane[];
+}
+
 export type HybridSourceMode = "audio" | "midi";
 
 export interface HybridStemSnapshot {
@@ -296,6 +320,7 @@ export interface Track {
   midiClips?: MidiClip[];
   controlEvents?: TrackControlEvent[];
   audioClips: AudioClip[];
+  automationLanes?: AutomationLane[];
   fx: FxParams;
   mic: MicSettings;
 }
@@ -388,6 +413,7 @@ export interface MixdownTrack {
   notes: ScheduledNote[];
   controlEvents?: ScheduledControlEvent[];
   midiFadeRegions?: ScheduledMidiFadeRegion[];
+  automationLanes?: AutomationLane[];
   audioClips: ScheduledAudioClipInput[];
 }
 

@@ -1,69 +1,65 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Copy,
   LayoutTemplate,
   Magnet,
   Plus,
   Repeat,
-  X,
+  Scissors,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { areTracksCompatibleForClip } from "../../lib/arrangement";
 import { getInstrumentById } from "../../lib/instruments";
 import { formatKeybind } from "../../lib/keybinds";
+import { isDrumTrackForPitchFilter } from "../../lib/stepSequencer";
 import {
   BEATS_PER_BAR,
   computeTimelineTotalBars,
   isTrackAudioActive,
   isTrackMidiActive,
+  SNAP_SUBDIVISION_BEATS,
   useDawStore,
 } from "../../store/useDawStore";
 import { useKeybindStore } from "../../store/useKeybindStore";
-import type { TrackNote } from "../../types/daw";
+import type { Track } from "../../types/daw";
 import { AddTrackMenu } from "./AddTrackMenu";
 import { AudioClipBlock, LiveRecordingClipBlock } from "./AudioClipBlock";
+import {
+  MidiClipBlock,
+  type AltCloneDragStartPayload,
+} from "./MidiClipBlock";
 import { PlayheadOverlay } from "./PlayheadOverlay";
+import {
+  SectionMarkerLane,
+  type ExternalMarkerAddRequest,
+} from "./SectionMarkerLane";
 import { TimelineGridCanvas } from "./TimelineGridCanvas";
 import { TrackHeader } from "./TrackHeader";
 
 const TRACK_HEADER_WIDTH_DESKTOP = 268;
 const TRACK_HEADER_WIDTH_COMPACT = 210;
 const TRACK_ROW_HEIGHT = 86;
+const RULER_TOTAL_HEIGHT_PX = 52; // 24px SectionMarkerLane + 28px Bar Ruler
 
 interface TimelineZoneProps {
   onOpenTemplates: () => void;
 }
 
-/** Maps a note's MIDI pitch to a clean vertical position inside its timeline lane (0..100%). */
-function noteTopPercent(
-  pitch: number,
-  isDrum: boolean,
-  minPitch: number,
-  maxPitch: number
-): number {
-  if (isDrum) {
-    // Spread common GM percussion notes vertically (Kick low, Snare mid, Hats/Crash high)
-    const drumOrder = [36, 43, 45, 47, 48, 50, 38, 39, 37, 42, 46, 70, 51, 49];
-    const idx = drumOrder.indexOf(pitch);
-    const normalized = idx >= 0 ? idx / (drumOrder.length - 1) : 0.5;
-    return 8 + (1 - normalized) * 66;
-  }
-  // Auto-fit melodic notes across the track's own pitch span (min 12 semitones)
-  // so 3-note chords fan out cleanly across the row without colliding labels.
-  const span = Math.max(12, maxPitch - minPitch);
-  const norm = Math.max(0, Math.min(1, (pitch - minPitch) / span));
-  return 6 + (1 - norm) * 68;
+interface AltCloneGhost {
+  payload: AltCloneDragStartPayload;
+  targetTrackId: string;
+  targetTrackIdx: number;
+  targetStartBeat: number;
+  compatible: boolean;
+  didMove: boolean;
 }
 
 export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const tracks = useDawStore((s) => s.tracks);
+  const markers = useDawStore((s) => s.markers);
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
-  const selectedNoteId = useDawStore((s) => s.selectedNoteId);
-  const selectedNoteIds = useDawStore((s) => s.selectedNoteIds);
-  const selectedNoteIdsSet = useMemo(
-    () => new Set(selectedNoteIds),
-    [selectedNoteIds]
-  );
-  const selectedClipId = useDawStore((s) => s.selectedClipId);
+  const selectedClips = useDawStore((s) => s.selectedClips);
   const bpm = useDawStore((s) => s.bpm);
   const isRecording = useDawStore((s) => s.isRecording);
   const isPlaying = useDawStore((s) => s.isPlaying);
@@ -84,6 +80,12 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const openPianoRoll = useDawStore((s) => s.openPianoRoll);
   const selectNote = useDawStore((s) => s.selectNote);
   const selectClip = useDawStore((s) => s.selectClip);
+  const selectClips = useDawStore((s) => s.selectClips);
+  const toggleClipSelection = useDawStore((s) => s.toggleClipSelection);
+  const addSectionMarker = useDawStore((s) => s.addSectionMarker);
+  const updateSectionMarker = useDawStore((s) => s.updateSectionMarker);
+  const moveSectionMarker = useDawStore((s) => s.moveSectionMarker);
+  const deleteSectionMarker = useDawStore((s) => s.deleteSectionMarker);
   const addTrack = useDawStore((s) => s.addTrack);
   const removeTrack = useDawStore((s) => s.removeTrack);
   const renameTrack = useDawStore((s) => s.renameTrack);
@@ -97,64 +99,47 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const toggleLoop = useDawStore((s) => s.toggleLoop);
   const setZoom = useDawStore((s) => s.setZoom);
   const seekToBeat = useDawStore((s) => s.seekToBeat);
-  const moveNote = useDawStore((s) => s.moveNote);
   const moveAudioClip = useDawStore((s) => s.moveAudioClip);
   const trimAudioClip = useDawStore((s) => s.trimAudioClip);
+  const loopDragAudioClip = useDawStore((s) => s.loopDragAudioClip);
+  const setAudioClipFades = useDawStore((s) => s.setAudioClipFades);
+  const moveMidiClip = useDawStore((s) => s.moveMidiClip);
+  const trimMidiClip = useDawStore((s) => s.trimMidiClip);
+  const loopDragMidiClip = useDawStore((s) => s.loopDragMidiClip);
+  const setMidiClipFades = useDawStore((s) => s.setMidiClipFades);
+  const deleteMidiClip = useDawStore((s) => s.deleteMidiClip);
+  const splitSelectedClipsAtPlayhead = useDawStore(
+    (s) => s.splitSelectedClipsAtPlayhead
+  );
+  const cloneClipToTrack = useDawStore((s) => s.cloneClipToTrack);
   const commitSequencerSync = useDawStore((s) => s.commitSequencerSync);
   const toggleClipSyncToBpm = useDawStore((s) => s.toggleClipSyncToBpm);
   const setClipPitchSemitones = useDawStore((s) => s.setClipPitchSemitones);
   const deleteAudioClip = useDawStore((s) => s.deleteAudioClip);
   const pushHistoryCheckpoint = useDawStore((s) => s.pushHistoryCheckpoint);
-  const deleteNote = useDawStore((s) => s.deleteNote);
   const clearTrackNotes = useDawStore((s) => s.clearTrackNotes);
   const humanizeTrack = useDawStore((s) => s.humanizeTrack);
   const toggleHybridTrackMode = useDawStore((s) => s.toggleHybridTrackMode);
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [externalMarkerAdd, setExternalMarkerAdd] =
+    useState<ExternalMarkerAddRequest | null>(null);
+  const [altCloneGhost, setAltCloneGhost] = useState<AltCloneGhost | null>(null);
+
   const addTrackButtonRef = useRef<HTMLButtonElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const lanesContainerRef = useRef<HTMLDivElement | null>(null);
   const rulerScrubRef = useRef(false);
+  const markerSeqRef = useRef(0);
+  const altCloneRef = useRef<AltCloneGhost | null>(null);
 
-  // Track horizontal scroll viewport so 3,000+ note songs only render visible notes (60 FPS)
-  const [viewportPx, setViewportPx] = useState<{ left: number; width: number }>(
-    () => ({
-      left: 0,
-      width: typeof window !== "undefined" ? window.innerWidth : 1440,
-    })
+  const selectedClipKeys = useMemo(
+    () =>
+      new Set(
+        selectedClips.map((c) => `${c.trackId}:${c.kind}:${c.clipId}`)
+      ),
+    [selectedClips]
   );
-
-  useEffect(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    let rafId = 0;
-    const syncViewport = () => {
-      rafId = 0;
-      const nextLeft = el.scrollLeft;
-      const nextWidth = el.clientWidth || window.innerWidth;
-      setViewportPx((prev) =>
-        Math.abs(prev.left - nextLeft) < 24 && Math.abs(prev.width - nextWidth) < 24
-          ? prev
-          : { left: nextLeft, width: nextWidth }
-      );
-    };
-    const scheduleSync = () => {
-      if (!rafId) {
-        rafId = requestAnimationFrame(syncViewport);
-      }
-    };
-    syncViewport();
-    el.addEventListener("scroll", scheduleSync, { passive: true });
-    const ro =
-      typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(scheduleSync)
-        : null;
-    ro?.observe(el);
-    return () => {
-      el.removeEventListener("scroll", scheduleSync);
-      ro?.disconnect();
-      if (rafId) cancelAnimationFrame(rafId);
-    };
-  }, []);
 
   const handleMicDeviceChange = useCallback(
     (id: string, dev: string | null) => {
@@ -171,12 +156,28 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
     [selectTrack, setActiveDockTab]
   );
 
-  const handleSelectClip = useCallback(
-    (tid: string, cid: string) => {
-      selectTrack(tid);
-      selectClip(cid);
+  const handleSelectAudioClip = useCallback(
+    (tid: string, cid: string, additive = false) => {
+      if (additive) {
+        toggleClipSelection({ trackId: tid, clipId: cid, kind: "audio" });
+      } else {
+        selectTrack(tid);
+        selectClips([{ trackId: tid, clipId: cid, kind: "audio" }]);
+      }
     },
-    [selectTrack, selectClip]
+    [selectTrack, selectClips, toggleClipSelection]
+  );
+
+  const handleSelectMidiClip = useCallback(
+    (tid: string, cid: string, additive: boolean) => {
+      if (additive) {
+        toggleClipSelection({ trackId: tid, clipId: cid, kind: "midi" });
+      } else {
+        selectTrack(tid);
+        selectClips([{ trackId: tid, clipId: cid, kind: "midi" }]);
+      }
+    },
+    [selectTrack, selectClips, toggleClipSelection]
   );
 
   const handleMoveAudioClip = useCallback(
@@ -185,6 +186,124 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
     },
     [moveAudioClip]
   );
+
+  const handleMoveMidiClip = useCallback(
+    (tid: string, cid: string, nextBeat: number) => {
+      moveMidiClip(tid, cid, nextBeat, false, false);
+    },
+    [moveMidiClip]
+  );
+
+  const handleOpenPianoRollFromClip = useCallback(
+    (tid: string, beat: number) => {
+      openPianoRoll(tid, { beat });
+    },
+    [openPianoRoll]
+  );
+
+  const handleJumpToMarkerBeat = useCallback(
+    (beat: number) => {
+      void seekToBeat(beat);
+    },
+    [seekToBeat]
+  );
+
+  const handleAltCloneStart = useCallback(
+    (payload: AltCloneDragStartPayload) => {
+      const idx = tracks.findIndex((t) => t.id === payload.sourceTrackId);
+      const initial: AltCloneGhost = {
+        payload,
+        targetTrackId: payload.sourceTrackId,
+        targetTrackIdx: Math.max(0, idx),
+        targetStartBeat: payload.origStartBeat,
+        compatible: true,
+        didMove: false,
+      };
+      altCloneRef.current = initial;
+      setAltCloneGhost(initial);
+    },
+    [tracks]
+  );
+
+  // Window pointer tracking while Alt+Dragging a clip clone across bars and tracks
+  useEffect(() => {
+    if (!altCloneGhost) return;
+
+    const isDrumTrack = (t: Track) => {
+      const inst = getInstrumentById(t.instrumentId);
+      return isDrumTrackForPitchFilter(t.preset, inst.isDrum);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const cur = altCloneRef.current;
+      if (!cur) return;
+      const dx = e.clientX - cur.payload.startClientX;
+      const dy = e.clientY - cur.payload.startClientY;
+      const didMove = cur.didMove || Math.hypot(dx, dy) >= 4;
+
+      const rawBeat = Math.max(0, cur.payload.origStartBeat + dx / zoom);
+      const snappedBeat = snapEnabled
+        ? Math.round(rawBeat / SNAP_SUBDIVISION_BEATS) * SNAP_SUBDIVISION_BEATS
+        : Math.round(rawBeat * 100) / 100;
+
+      let targetIdx = cur.targetTrackIdx;
+      const lanesEl = lanesContainerRef.current;
+      if (lanesEl && tracks.length > 0) {
+        const rect = lanesEl.getBoundingClientRect();
+        const localY = e.clientY - rect.top;
+        targetIdx = Math.max(
+          0,
+          Math.min(tracks.length - 1, Math.floor(localY / TRACK_ROW_HEIGHT))
+        );
+      }
+
+      const sourceTrack = tracks.find((t) => t.id === cur.payload.sourceTrackId);
+      const targetTrack = tracks[targetIdx];
+      const compatible =
+        Boolean(sourceTrack && targetTrack) &&
+        areTracksCompatibleForClip(
+          sourceTrack!,
+          targetTrack!,
+          cur.payload.kind,
+          isDrumTrack
+        );
+
+      const next: AltCloneGhost = {
+        ...cur,
+        targetTrackId: targetTrack?.id ?? cur.payload.sourceTrackId,
+        targetTrackIdx: targetIdx,
+        targetStartBeat: snappedBeat,
+        compatible,
+        didMove,
+      };
+      altCloneRef.current = next;
+      setAltCloneGhost(next);
+    };
+
+    const onPointerUp = () => {
+      const cur = altCloneRef.current;
+      altCloneRef.current = null;
+      setAltCloneGhost(null);
+      if (cur && cur.didMove && cur.compatible) {
+        cloneClipToTrack(
+          cur.payload.sourceTrackId,
+          cur.payload.clipId,
+          cur.payload.kind,
+          cur.targetTrackId,
+          cur.targetStartBeat
+        );
+      }
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, [Boolean(altCloneGhost), zoom, snapEnabled, tracks, cloneClipToTrack]);
 
   const [headerWidth, setHeaderWidth] = useState(() =>
     typeof window !== "undefined" && window.innerWidth < 768
@@ -203,27 +322,11 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
     return () => mq.removeEventListener("change", update);
   }, []);
 
-  const dragRef = useRef<{
-    trackId: string;
-    noteId: string;
-    startClientX: number;
-    origStartBeat: number;
-    didMove: boolean;
-  } | null>(null);
-
-  const totalBars = computeTimelineTotalBars(tracks, bpm);
+  const totalBars = computeTimelineTotalBars(tracks, bpm, markers);
   const totalBeats = totalBars * BEATS_PER_BAR;
   const totalGridWidth = totalBeats * zoom;
   const totalLanesHeight = Math.max(tracks.length * TRACK_ROW_HEIGHT, 240);
   const isLiveRecording = isRecording && isPlaying;
-
-  // Visible beat window with 6-beat overscan on each side for smooth 60 FPS scrolling
-  const visibleStartBeat = Math.max(
-    0,
-    (viewportPx.left - headerWidth) / zoom - 6
-  );
-  const visibleEndBeat =
-    (viewportPx.left + viewportPx.width) / zoom + 6;
 
   const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -251,54 +354,16 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
     }
   };
 
-  const handleNotePointerDown = (
-    e: React.PointerEvent<HTMLDivElement>,
-    trackId: string,
-    note: TrackNote
-  ) => {
-    if (e.button !== 0) return;
-
-    e.stopPropagation();
-    selectTrack(trackId);
-    selectNote(note.id);
-    e.currentTarget.setPointerCapture(e.pointerId);
-
-    dragRef.current = {
-      trackId,
-      noteId: note.id,
-      startClientX: e.clientX,
-      origStartBeat: note.startBeat,
-      didMove: false,
-    };
-  };
-
-  const handleNotePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag) return;
-    const dx = e.clientX - drag.startClientX;
-    if (!drag.didMove && Math.abs(dx) < 3) return;
-
-    if (!drag.didMove) {
-      drag.didMove = true;
-      pushHistoryCheckpoint();
-    }
-    const nextBeat = drag.origStartBeat + dx / zoom;
-    moveNote(drag.trackId, drag.noteId, nextBeat, false);
-  };
-
-  const handleNotePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (drag) {
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore if not captured
-      }
-      dragRef.current = null;
-      if (drag.didMove) {
-        commitSequencerSync();
-      }
-    }
+  const handleRulerDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const beat = Math.max(0, (e.clientX - rect.left) / zoom);
+    markerSeqRef.current += 1;
+    setExternalMarkerAdd({
+      beat,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      seq: markerSeqRef.current,
+    });
   };
 
   return (
@@ -335,14 +400,14 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
           />
         </div>
 
-        {/* Right: Snap-to-grid + Helper hint + Zoom */}
+        {/* Right: Snap, Loop, Split, Helper hint + Zoom */}
         <div className="flex-1 flex items-center justify-between gap-3 pl-3 min-w-0">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={toggleSnap}
               aria-pressed={snapEnabled}
-              title={`Snap recorded and dragged notes to the 1/16 beat grid (${formatKeybind(snapKeybind)})`}
+              title={`Snap recorded and dragged clips to the 1/16 beat grid (${formatKeybind(snapKeybind)})`}
               className={`h-7 px-2.5 rounded-md border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
                 snapEnabled
                   ? "bg-[#38BDF8]/15 border-[#38BDF8]/50 text-[#7DD3FC]"
@@ -377,10 +442,21 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
               </span>
             </button>
 
-            <span className="text-[11px] text-[#8F99AB] truncate hidden lg:inline">
+            <button
+              type="button"
+              disabled={selectedClips.length === 0}
+              onClick={(e) => splitSelectedClipsAtPlayhead(e.altKey)}
+              title="Split selected clip(s) at the playhead (S • Alt+S for free unsnapped split)"
+              className="h-7 px-2.5 rounded-md border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 bg-[#121418] border-[#2E3442] text-[#C9D1DF] hover:text-white hover:border-[#38BDF8]/60 hover:bg-[#38BDF8]/10 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Scissors className="w-3.5 h-3.5 text-[#38BDF8]" />
+              <span>Split (S)</span>
+            </button>
+
+            <span className="text-[11px] text-[#8F99AB] truncate hidden xl:inline ml-1">
               {isLiveRecording
                 ? "Recording live — play pads or keys to capture notes onto the selected track"
-                : "Drag notes to move • Right-click or Delete key to remove • Double-click MIDI lane or note to open Piano Roll"}
+                : "Upper-right corner loops • Top corners fade • S splits • Ctrl+D duplicates • Alt+Drag clones • Double-click MIDI clip for Piano Roll"}
             </span>
           </div>
 
@@ -425,49 +501,66 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
           style={{ width: `${headerWidth + totalGridWidth}px` }}
           className="relative min-h-full flex flex-col"
         >
-          {/* Sticky Ruler Row */}
-          <div className="sticky top-0 z-20 h-8 flex bg-[#171A21] border-b border-[#2E3442]">
-            <div
-              style={{ width: `${headerWidth}px` }}
-              className="sticky left-0 z-30 shrink-0 h-full bg-[#171A21] border-r border-[#2E3442] px-3 flex items-center justify-between text-[11px] text-[#8F99AB]"
-            >
-              <span>4/4 Grid</span>
-              <span>1/16 Snap</span>
-            </div>
+          {/* Sticky Ruler Stack: Section Marker Lane (24px) + Bar Ruler (28px) = 52px */}
+          <div className="sticky top-0 z-20 flex flex-col bg-[#171A21] border-b border-[#2E3442]">
+            <SectionMarkerLane
+              markers={markers}
+              totalGridWidth={totalGridWidth}
+              headerWidth={headerWidth}
+              zoom={zoom}
+              externalAddRequest={externalMarkerAdd}
+              onAddMarker={addSectionMarker}
+              onJumpToBeat={handleJumpToMarkerBeat}
+              onPushHistory={pushHistoryCheckpoint}
+              onMoveMarker={moveSectionMarker}
+              onUpdateMarker={updateSectionMarker}
+              onDeleteMarker={deleteSectionMarker}
+            />
 
-            <div
-              onPointerDown={handleRulerPointerDown}
-              onPointerMove={handleRulerPointerMove}
-              onPointerUp={handleRulerPointerUp}
-              onPointerCancel={handleRulerPointerUp}
-              style={{ width: `${totalGridWidth}px`, touchAction: "none" }}
-              title="Click or drag to scrub playhead"
-              className="relative h-full cursor-ew-resize select-none"
-            >
-              {loopEnabled && loopEndBeat > loopStartBeat && (
-                <div
-                  aria-label="Active loop region"
-                  style={{
-                    left: `${loopStartBeat * zoom}px`,
-                    width: `${(loopEndBeat - loopStartBeat) * zoom}px`,
-                  }}
-                  className="pointer-events-none absolute inset-y-0 bg-[#F59E0B]/15 border-t-2 border-x border-[#F59E0B]/70"
-                />
-              )}
-              {Array.from({ length: totalBars }, (_, barIdx) => (
-                <div
-                  key={barIdx}
-                  style={{
-                    left: `${barIdx * BEATS_PER_BAR * zoom}px`,
-                    width: `${BEATS_PER_BAR * zoom}px`,
-                  }}
-                  className="absolute top-0 bottom-0 border-l border-[#3D4557] px-1.5 flex items-center"
-                >
-                  <span className="text-[11px] font-medium tabular-nums text-[#9BA5B8]">
-                    {barIdx + 1}
-                  </span>
-                </div>
-              ))}
+            <div className="h-7 flex bg-[#171A21]">
+              <div
+                style={{ width: `${headerWidth}px` }}
+                className="sticky left-0 z-30 shrink-0 h-full bg-[#171A21] border-r border-[#2E3442] px-3 flex items-center justify-between text-[11px] text-[#8F99AB]"
+              >
+                <span>4/4 Grid</span>
+                <span>1/16 Snap</span>
+              </div>
+
+              <div
+                onPointerDown={handleRulerPointerDown}
+                onPointerMove={handleRulerPointerMove}
+                onPointerUp={handleRulerPointerUp}
+                onPointerCancel={handleRulerPointerUp}
+                onDoubleClick={handleRulerDoubleClick}
+                style={{ width: `${totalGridWidth}px`, touchAction: "none" }}
+                title="Click or drag to scrub playhead • Double-click to add a Section Marker"
+                className="relative h-full cursor-ew-resize select-none"
+              >
+                {loopEnabled && loopEndBeat > loopStartBeat && (
+                  <div
+                    aria-label="Active loop region"
+                    style={{
+                      left: `${loopStartBeat * zoom}px`,
+                      width: `${(loopEndBeat - loopStartBeat) * zoom}px`,
+                    }}
+                    className="pointer-events-none absolute inset-y-0 bg-[#F59E0B]/15 border-t-2 border-x border-[#F59E0B]/70"
+                  />
+                )}
+                {Array.from({ length: totalBars }, (_, barIdx) => (
+                  <div
+                    key={barIdx}
+                    style={{
+                      left: `${barIdx * BEATS_PER_BAR * zoom}px`,
+                      width: `${BEATS_PER_BAR * zoom}px`,
+                    }}
+                    className="absolute top-0 bottom-0 border-l border-[#3D4557] px-1.5 flex items-center"
+                  >
+                    <span className="text-[11px] font-medium tabular-nums text-[#9BA5B8]">
+                      {barIdx + 1}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
 
@@ -516,6 +609,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
 
             {/* Timeline Lanes + Canvas Grid */}
             <div
+              ref={lanesContainerRef}
               style={{
                 width: `${totalGridWidth}px`,
                 minHeight: `${totalLanesHeight}px`,
@@ -566,16 +660,10 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                 const showMidi = isTrackMidiActive(track);
                 const showAudio = isTrackAudioActive(track);
                 const inst = getInstrumentById(track.instrumentId);
-                let minPitch = 60;
-                let maxPitch = 72;
-                if (showMidi && !inst.isDrum && track.notes.length > 0) {
-                  minPitch = track.notes[0].pitch;
-                  maxPitch = track.notes[0].pitch;
-                  for (const n of track.notes) {
-                    if (n.pitch < minPitch) minPitch = n.pitch;
-                    if (n.pitch > maxPitch) maxPitch = n.pitch;
-                  }
-                }
+                const midiClips = track.midiClips ?? [];
+                const isAltCloneTarget =
+                  altCloneGhost?.didMove &&
+                  altCloneGhost.targetTrackId === track.id;
 
                 return (
                   <div
@@ -593,11 +681,15 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     }}
                     style={{ height: `${TRACK_ROW_HEIGHT}px` }}
                     className={`relative border-b border-[#2E3442]/80 transition-colors ${
-                      isSelected
-                        ? isLiveRecording
-                          ? "bg-[#FF5A4E]/[0.06]"
-                          : "bg-white/[0.025]"
-                        : ""
+                      isAltCloneTarget
+                        ? altCloneGhost.compatible
+                          ? "bg-[#38BDF8]/10 ring-1 ring-inset ring-[#38BDF8]/60"
+                          : "bg-[#EF4444]/10 ring-1 ring-inset ring-[#EF4444]/50"
+                        : isSelected
+                          ? isLiveRecording
+                            ? "bg-[#FF5A4E]/[0.06]"
+                            : "bg-white/[0.025]"
+                          : ""
                     }`}
                   >
                     {showAudio &&
@@ -608,19 +700,54 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                           trackId={track.id}
                           color={track.color}
                           muted={track.muted}
-                          selected={clip.id === selectedClipId}
+                          selected={selectedClipKeys.has(
+                            `${track.id}:audio:${clip.id}`
+                          )}
+                          snapEnabled={snapEnabled}
                           zoom={zoom}
                           bpm={bpm}
                           headerWidth={headerWidth}
                           scrollContainerRef={scrollContainerRef}
-                          onSelect={handleSelectClip}
+                          onSelect={handleSelectAudioClip}
                           onPushHistory={pushHistoryCheckpoint}
                           onMove={handleMoveAudioClip}
                           onTrim={trimAudioClip}
+                          onLoopDrag={loopDragAudioClip}
+                          onSetFades={setAudioClipFades}
                           onCommitDrag={commitSequencerSync}
                           onToggleSyncToBpm={toggleClipSyncToBpm}
                           onSetPitchSemitones={setClipPitchSemitones}
                           onDelete={deleteAudioClip}
+                          onAltCloneStart={handleAltCloneStart}
+                        />
+                      ))}
+
+                    {showMidi &&
+                      midiClips.map((clip) => (
+                        <MidiClipBlock
+                          key={clip.id}
+                          clip={clip}
+                          trackId={track.id}
+                          color={track.color}
+                          isDrum={inst.isDrum}
+                          muted={track.muted}
+                          selected={selectedClipKeys.has(
+                            `${track.id}:midi:${clip.id}`
+                          )}
+                          snapEnabled={snapEnabled}
+                          zoom={zoom}
+                          headerWidth={headerWidth}
+                          scrollContainerRef={scrollContainerRef}
+                          onSelect={handleSelectMidiClip}
+                          onOpenPianoRoll={handleOpenPianoRollFromClip}
+                          onPushHistory={pushHistoryCheckpoint}
+                          onMove={handleMoveMidiClip}
+                          onTrim={trimMidiClip}
+                          onLoopDrag={loopDragMidiClip}
+                          onSetFades={setMidiClipFades}
+                          onCommitDrag={commitSequencerSync}
+                          onDelete={deleteMidiClip}
+                          onAltCloneStart={handleAltCloneStart}
                         />
                       ))}
 
@@ -633,8 +760,32 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                       />
                     )}
 
+                    {/* Floating Alt+Drag Clone Ghost Preview */}
+                    {isAltCloneTarget && altCloneGhost && (
+                      <div
+                        style={{
+                          left: `${altCloneGhost.targetStartBeat * zoom + 1}px`,
+                          width: `${Math.max(28, altCloneGhost.payload.lengthBeats * zoom - 2)}px`,
+                          borderColor: altCloneGhost.compatible
+                            ? "#38BDF8"
+                            : "#EF4444",
+                          backgroundColor: altCloneGhost.compatible
+                            ? `${altCloneGhost.payload.color}40`
+                            : "rgba(239, 68, 68, 0.22)",
+                        }}
+                        className="pointer-events-none absolute top-[6px] bottom-[6px] z-30 rounded-md border-2 border-dashed flex items-center justify-center gap-1.5 px-2 shadow-xl"
+                      >
+                        <Copy className="w-3.5 h-3.5 text-white shrink-0" />
+                        <span className="text-[11px] font-bold text-white truncate">
+                          {altCloneGhost.compatible
+                            ? `Clone "${altCloneGhost.payload.name}"`
+                            : "Incompatible track"}
+                        </span>
+                      </div>
+                    )}
+
                     {isSelected &&
-                      (!showMidi || track.notes.length === 0) &&
+                      (!showMidi || midiClips.length === 0) &&
                       (!showAudio || track.audioClips.length === 0) &&
                       (!liveRecording || liveRecording.trackId !== track.id) && (
                         <div className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-[11px] text-[#7E899E]/75 select-none">
@@ -647,97 +798,6 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                                 : "Press Z–M to play notes, or double-click here to open the Piano Roll"}
                         </div>
                       )}
-
-                    {showMidi &&
-                      track.notes.map((note) => {
-                      const isNoteSelected =
-                        note.id === selectedNoteId ||
-                        selectedNoteIdsSet.has(note.id);
-                      if (
-                        !isNoteSelected &&
-                        (note.startBeat + note.durationBeats < visibleStartBeat ||
-                          note.startBeat > visibleEndBeat)
-                      ) {
-                        return null;
-                      }
-                      const widthPx = Math.max(
-                        inst.isDrum ? 24 : 28,
-                        note.durationBeats * zoom - 2
-                      );
-                      const topPct = noteTopPercent(
-                        note.pitch,
-                        inst.isDrum,
-                        minPitch,
-                        maxPitch
-                      );
-                      const compactLabel =
-                        widthPx < 42 ? note.label.slice(0, 2) : note.label;
-
-                      return (
-                        <div
-                          key={note.id}
-                          role="button"
-                          tabIndex={0}
-                          aria-label={`${note.label} at beat ${note.startBeat + 1}`}
-                          title={`${note.label} • Double-click for Piano Roll, drag to move, right-click to delete`}
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            openPianoRoll(track.id, {
-                              beat: note.startBeat,
-                              pitch: note.pitch,
-                            });
-                          }}
-                          onPointerDown={(e) =>
-                            handleNotePointerDown(e, track.id, note)
-                          }
-                          onPointerMove={handleNotePointerMove}
-                          onPointerUp={handleNotePointerUp}
-                          onPointerCancel={handleNotePointerUp}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            deleteNote(track.id, note.id);
-                          }}
-                          style={{
-                            left: `${note.startBeat * zoom + 1}px`,
-                            top: `${topPct}%`,
-                            width: `${widthPx}px`,
-                            borderColor: isNoteSelected
-                              ? "#FFFFFF"
-                              : track.color,
-                            backgroundColor: isNoteSelected
-                              ? `${track.color}66`
-                              : `${track.color}38`,
-                            touchAction: "none",
-                          }}
-                          className={`coarse-note-block group/note absolute h-[18px] rounded-[5px] border px-1.5 flex items-center justify-between gap-1 select-none cursor-grab active:cursor-grabbing ${
-                            track.muted ? "opacity-35" : "opacity-100"
-                          } ${isNoteSelected ? "z-10 shadow-md" : "z-[5]"}`}
-                        >
-                          <span className="text-[9px] font-semibold text-[#F1F4F9] truncate leading-none pointer-events-none">
-                            {compactLabel}
-                          </span>
-
-                          <button
-                            type="button"
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              deleteNote(track.id, note.id);
-                            }}
-                            title={`Delete ${note.label}`}
-                            aria-label={`Delete ${note.label}`}
-                            className={`touch-action-reveal shrink-0 rounded hover:bg-black/40 p-0.5 text-[#F1F4F9] cursor-pointer transition-opacity ${
-                              isNoteSelected
-                                ? "opacity-100"
-                                : "opacity-0 group-hover/note:opacity-100 focus:opacity-100"
-                            }`}
-                          >
-                            <X className="w-2.5 h-2.5" />
-                          </button>
-                        </div>
-                      );
-                    })}
                   </div>
                 );
               })}
@@ -745,7 +805,11 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
           </div>
 
           {/* 60fps Ref-Driven Playhead Overlay */}
-          <PlayheadOverlay zoom={zoom} headerWidth={headerWidth} />
+          <PlayheadOverlay
+            zoom={zoom}
+            headerWidth={headerWidth}
+            rulerHeightPx={RULER_TOTAL_HEIGHT_PX}
+          />
         </div>
       </div>
     </section>

@@ -40,7 +40,11 @@ export function App() {
   const undo = useDawStore((s) => s.undo);
   const redo = useDawStore((s) => s.redo);
   const deleteSelectedNotes = useDawStore((s) => s.deleteSelectedNotes);
-  const deleteAudioClip = useDawStore((s) => s.deleteAudioClip);
+  const deleteSelectedClips = useDawStore((s) => s.deleteSelectedClips);
+  const splitSelectedClipsAtPlayhead = useDawStore(
+    (s) => s.splitSelectedClipsAtPlayhead
+  );
+  const duplicateSelectedClips = useDawStore((s) => s.duplicateSelectedClips);
   const saveProject = useDawStore((s) => s.saveProject);
   const openProject = useDawStore((s) => s.openProject);
   const loadTemplate = useDawStore((s) => s.loadTemplate);
@@ -214,16 +218,32 @@ export function App() {
           selectedTrackId,
           selectedNoteId,
           selectedNoteIds,
-          selectedClipId,
+          selectedClips,
         } = useDawStore.getState();
         if (selectedTrackId && (selectedNoteIds.length > 0 || selectedNoteId)) {
           e.preventDefault();
           deleteSelectedNotes(selectedTrackId);
           return;
         }
-        if (selectedTrackId && selectedClipId) {
+        if (selectedClips.length > 0) {
           e.preventDefault();
-          deleteAudioClip(selectedTrackId, selectedClipId);
+          deleteSelectedClips();
+          return;
+        }
+      }
+
+      // One-Key Split (`S` or `Alt+S` for unsnapped): only intercept when timeline clips are
+      // selected and not actively recording, so live Snare (`S`) and Piano `C#` (`S`) keep working.
+      if (
+        e.code === "KeyS" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey
+      ) {
+        const { selectedClips, isRecording } = useDawStore.getState();
+        if (selectedClips.length > 0 && !isRecording) {
+          e.preventDefault();
+          splitSelectedClipsAtPlayhead(e.altKey);
           return;
         }
       }
@@ -236,6 +256,17 @@ export function App() {
         } else if (lower === "o") {
           e.preventDefault();
           void openProject();
+        } else if (lower === "d") {
+          const { selectedClips, selectedNoteIds, selectedNoteId } =
+            useDawStore.getState();
+          if (
+            selectedClips.length > 0 &&
+            selectedNoteIds.length === 0 &&
+            !selectedNoteId
+          ) {
+            e.preventDefault();
+            duplicateSelectedClips();
+          }
         }
       }
     };
@@ -252,7 +283,9 @@ export function App() {
     undo,
     redo,
     deleteSelectedNotes,
-    deleteAudioClip,
+    deleteSelectedClips,
+    splitSelectedClipsAtPlayhead,
+    duplicateSelectedClips,
     saveProject,
     openProject,
   ]);

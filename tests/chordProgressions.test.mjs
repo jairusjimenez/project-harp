@@ -308,3 +308,184 @@ test("buildChordPreviewEvents produces bounded, deterministic schedules across r
     assert.ok(firstChord[i].velocity > firstChord[i - 1].velocity);
   }
 });
+
+test("handles flat keys (Bb Major, F Major, Eb Minor), all 6 F#m progressions, and non-finite BPM/playhead inputs", () => {
+  const byId = (list, id) => list.find((p) => p.id === id);
+
+  // Bb Major (flat spelling)
+  const bbMaj = chords.resolveAllProgressionsForKey("Bb Major");
+  assert.equal(bbMaj[0].keyLabel, "Bb Major");
+  assert.equal(bbMaj[0].isDefaultKey, false);
+  assert.deepEqual(
+    byId(bbMaj, "pop-anthem").chords.map((c) => c.symbol),
+    ["Bb", "F", "Gm", "Eb"]
+  );
+  assert.deepEqual(
+    byId(bbMaj, "lofi-chill").chords.map((c) => c.symbol),
+    ["Cm7", "F7", "Bbmaj7", "Gm7"]
+  );
+
+  // F Major (flat key without accidental in root name)
+  const fMaj = chords.resolveAllProgressionsForKey("F Major");
+  assert.deepEqual(
+    byId(fMaj, "pop-anthem").chords.map((c) => c.symbol),
+    ["F", "C", "Dm", "Bb"]
+  );
+
+  // Eb Minor (all 6 diatonic in Eb Minor with flat spelling)
+  const ebMin = chords.resolveAllProgressionsForKey("Eb Minor");
+  const ebScale = instruments.parseMusicalKey("Eb Minor").scalePitchClasses;
+  assert.deepEqual(
+    byId(ebMin, "dark-trap").chords.map((c) => c.symbol),
+    ["Ebm", "B", "Gb", "Db"]
+  );
+  for (const prog of ebMin) {
+    assert.equal(prog.hasBorrowedChords, false);
+    for (const chord of prog.chords) {
+      for (const pitch of chord.pitches) {
+        assert.ok(ebScale.has(pitch % 12));
+      }
+    }
+  }
+
+  // Shorthand "F#m" matches "F# Minor" across all 6 progressions
+  const fsFull = chords.resolveAllProgressionsForKey("F# Minor");
+  const fsShort = chords.resolveAllProgressionsForKey("F#m");
+  assert.deepEqual(
+    fsShort.map((p) => p.chords.map((c) => c.symbol)),
+    fsFull.map((p) => p.chords.map((c) => c.symbol))
+  );
+
+  // Non-finite / out-of-range BPM & playhead inputs stay safe and finite
+  assert.equal(chords.resolveChordInsertStartBeat(4, Number.NaN), 0);
+  assert.equal(chords.resolveChordInsertStartBeat(4, Number.POSITIVE_INFINITY), 0);
+  for (const badBpm of [Number.NaN, 0, -50, 500]) {
+    let seq = 0;
+    const notes = chords.buildChordProgressionNotes({
+      progression: byId(bbMaj, "lofi-chill"),
+      rhythmStyle: "strummed",
+      startBeat: Number.NaN,
+      bpm: badBpm,
+      createId: () => `bad-${++seq}`,
+    });
+    assert.equal(notes.length, 16);
+    assert.ok(
+      notes.every(
+        (n) =>
+          Number.isFinite(n.startBeat) &&
+          n.startBeat >= 0 &&
+          Number.isFinite(n.durationBeats) &&
+          n.durationBeats >= 0.5
+      )
+    );
+    const preview = chords.buildChordPreviewEvents(
+      byId(bbMaj, "lofi-chill").chords,
+      "strummed",
+      badBpm
+    );
+    assert.ok(preview.chordSlotMs >= 700 && preview.chordSlotMs <= 1200);
+  }
+});
+
+test("createChordPreviewController stops synchronously before a new piano-key noteOn and leaves zero stuck voices", () => {
+  const cMaj = chords.resolveAllProgressionsForKey("C Major");
+  const pop = cMaj.find((p) => p.id === "pop-anthem");
+  const firstPitch = pop.chords[0].pitches[0];
+
+  // Deterministic virtual clock
+  let now = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const log = [];
+  const highlights = [];
+
+  const scheduler = {
+    setTimeout: (fn, delayMs) => {
+      const id = nextTimerId++;
+      timers.set(id, { at: now + delayMs, fn });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+  };
+  const advanceTo = (targetMs) => {
+    while (true) {
+      let earliestId = null;
+      let earliestAt = Infinity;
+      for (const [id, entry] of timers.entries()) {
+        if (entry.at <= targetMs && entry.at < earliestAt) {
+          earliestAt = entry.at;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) break;
+      const entry = timers.get(earliestId);
+      timers.delete(earliestId);
+      now = entry.at;
+      entry.fn();
+    }
+    now = targetMs;
+  };
+
+  const controller = chords.createChordPreviewController({
+    noteOn: (ch, pitch, vel) => log.push({ type: "on", ch, pitch, vel, at: now }),
+    noteOff: (ch, pitch) => log.push({ type: "off", ch, pitch, at: now }),
+    onStateChange: (st) => highlights.push(st),
+    setTimeout: scheduler.setTimeout,
+    clearTimeout: scheduler.clearTimeout,
+  });
+
+  // Start strummed preview on channel 0
+  controller.start({
+    progression: pop,
+    rhythmStyle: "strummed",
+    bpm: 120,
+    channel: 0,
+    program: 0,
+    bank: 0,
+  });
+  assert.equal(controller.isActive(), true);
+
+  // Advance 10ms so voice 0 (firstPitch) is sounding, voices 1..2 still pending
+  advanceTo(10);
+  assert.ok(log.some((e) => e.type === "on" && e.pitch === firstPitch));
+
+  // Synchronous stop BEFORE user clicks piano key with the same pitch
+  controller.stop();
+  assert.equal(controller.isActive(), false);
+  const logCountAfterStop = log.length;
+  // Every sounding pitch was turned off synchronously
+  assert.equal(log[logCountAfterStop - 1].type, "off");
+  assert.equal(log[logCountAfterStop - 1].pitch, firstPitch);
+
+  // User strikes the same pitch immediately after stop()
+  log.push({ type: "user-on", ch: 0, pitch: firstPitch, at: now });
+
+  // Advance well past original 4-bar preview end: ZERO stale timers or noteOffs may fire
+  advanceTo(10_000);
+  assert.equal(log.length, logCountAfterStop + 1);
+  assert.equal(timers.size, 0);
+  assert.equal(highlights[highlights.length - 1], null);
+});
+
+test("ChordPaletteDrawer avoids nested interactive buttons inside role=button and accepts trackId + imperative stopPreview", async () => {
+  const fs = await import("node:fs");
+  const drawerSrc = fs.readFileSync(
+    path.resolve("src/components/Dock/PianoRoll/ChordPaletteDrawer.tsx"),
+    "utf8"
+  );
+  assert.equal(
+    drawerSrc.includes('role="button"'),
+    false,
+    "ChordPaletteDrawer must not nest <button> elements inside a div[role=button]"
+  );
+  assert.ok(
+    drawerSrc.includes("trackId: string"),
+    "ChordPaletteDrawerProps must accept trackId so switching tracks sharing a channel stops preview"
+  );
+  assert.ok(
+    drawerSrc.includes("useImperativeHandle"),
+    "ChordPaletteDrawer must expose synchronous stopPreview via useImperativeHandle"
+  );
+});

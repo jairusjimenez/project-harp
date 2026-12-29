@@ -49,7 +49,10 @@ import {
   useDawStore,
 } from "../../../store/useDawStore";
 import type { TrackNote } from "../../../types/daw";
-import { ChordPaletteDrawer } from "./ChordPaletteDrawer";
+import {
+  ChordPaletteDrawer,
+  type ChordPaletteDrawerHandle,
+} from "./ChordPaletteDrawer";
 import { PianoKeyboardSidebar } from "./PianoKeyboardSidebar";
 import {
   drawPianoRollCanvas,
@@ -164,7 +167,6 @@ export function PianoRollDock({
   const [chordPaletteOpen, setChordPaletteOpen] = useState(false);
   const [chordRhythmStyle, setChordRhythmStyle] =
     useState<ChordRhythmStyle>("sustained");
-  const [stopChordPreviewSignal, setStopChordPreviewSignal] = useState(0);
   const [zoomX, setZoomX] = useState(96);
   const [melodicRowHeight, setMelodicRowHeight] = useState(18);
   const [drumRowHeight, setDrumRowHeight] = useState(24);
@@ -280,7 +282,7 @@ export function PianoRollDock({
   const lastAutoScrolledTrackIdRef = useRef<string | null>(null);
   const lastHandledFocusSeqRef = useRef<number | null>(null);
   const rulerScrubRef = useRef(false);
-  const chordPreviewActiveRef = useRef(false);
+  const chordPaletteRef = useRef<ChordPaletteDrawerHandle | null>(null);
 
   // Live snapshot ref so rAF draw & event handlers always read fresh state without re-binding listeners
   const latestRef = useRef({
@@ -352,9 +354,7 @@ export function PianoRollDock({
     (pitch: number, velocity = 104, autoReleaseMs?: number) => {
       const { selectedTrack: track, instrument: inst } = latestRef.current;
       if (!track || !inst) return;
-      if (chordPreviewActiveRef.current) {
-        setStopChordPreviewSignal((n) => n + 1);
-      }
+      chordPaletteRef.current?.stopPreview();
       releasePreviewNote();
       const clampedPitch = Math.max(0, Math.min(127, Math.round(pitch)));
       const clampedVel = Math.max(1, Math.min(127, Math.round(velocity)));
@@ -756,9 +756,9 @@ export function PianoRollDock({
           return;
         }
         if (e.key === "Escape") {
-          if (chordPreviewActiveRef.current) {
+          if (chordPaletteRef.current?.isPreviewActive()) {
             e.preventDefault();
-            setStopChordPreviewSignal((n) => n + 1);
+            chordPaletteRef.current.stopPreview();
             return;
           }
           if (state.selectedIdsSet.size > 0) {
@@ -1817,6 +1817,8 @@ export function PianoRollDock({
         {/* Collapsible Right-Hand Chord Progression Palette Drawer */}
         {!isDrum && chordPaletteOpen && instrument && (
           <ChordPaletteDrawer
+            ref={chordPaletteRef}
+            trackId={selectedTrack.id}
             musicalKey={musicalKey}
             bpm={bpm}
             midiChannel={selectedTrack.midiChannel}
@@ -1826,10 +1828,6 @@ export function PianoRollDock({
             onChangeRhythmStyle={setChordRhythmStyle}
             onInsertProgression={handleInsertProgression}
             onClose={() => setChordPaletteOpen(false)}
-            stopPreviewSignal={stopChordPreviewSignal}
-            onPreviewActiveChange={(active) => {
-              chordPreviewActiveRef.current = active;
-            }}
           />
         )}
       </div>

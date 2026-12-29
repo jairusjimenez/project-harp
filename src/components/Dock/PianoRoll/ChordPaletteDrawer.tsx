@@ -1,16 +1,32 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Music2, Play, Plus, Square, X } from "lucide-react";
 import { audioApi } from "../../../lib/audioApi";
 import {
-  buildChordPreviewEvents,
   CHORD_RHYTHM_OPTIONS,
+  createChordPreviewController,
   resolveAllProgressionsForKey,
+  type ChordPreviewController,
+  type ChordPreviewState,
   type ChordRhythmStyle,
   type ResolvedProgression,
 } from "../../../lib/chordProgressions";
 import type { InstrumentDef } from "../../../lib/instruments";
 
+export interface ChordPaletteDrawerHandle {
+  stopPreview: () => void;
+  isPreviewActive: () => boolean;
+}
+
 export interface ChordPaletteDrawerProps {
+  trackId: string;
   musicalKey: string | null;
   bpm: number;
   midiChannel: number;
@@ -23,28 +39,26 @@ export interface ChordPaletteDrawerProps {
     rhythmStyle: ChordRhythmStyle
   ) => void;
   onClose: () => void;
-  stopPreviewSignal: number;
-  onPreviewActiveChange?: (active: boolean) => void;
 }
 
-interface PlayingPreviewState {
-  progressionId: string;
-  chordIndex: number;
-}
-
-export function ChordPaletteDrawer({
-  musicalKey,
-  bpm,
-  midiChannel,
-  instrument,
-  isPlaying,
-  rhythmStyle,
-  onChangeRhythmStyle,
-  onInsertProgression,
-  onClose,
-  stopPreviewSignal,
-  onPreviewActiveChange,
-}: ChordPaletteDrawerProps) {
+export const ChordPaletteDrawer = forwardRef<
+  ChordPaletteDrawerHandle,
+  ChordPaletteDrawerProps
+>(function ChordPaletteDrawer(
+  {
+    trackId,
+    musicalKey,
+    bpm,
+    midiChannel,
+    instrument,
+    isPlaying,
+    rhythmStyle,
+    onChangeRhythmStyle,
+    onInsertProgression,
+    onClose,
+  },
+  ref
+) {
   const progressions = useMemo(
     () => resolveAllProgressionsForKey(musicalKey),
     [musicalKey]
@@ -52,35 +66,34 @@ export function ChordPaletteDrawer({
   const activeKeyLabel = progressions[0]?.keyLabel ?? "C Major";
   const isDefaultKey = progressions[0]?.isDefaultKey ?? true;
 
-  const [playingState, setPlayingState] = useState<PlayingPreviewState | null>(
+  const [playingState, setPlayingState] = useState<ChordPreviewState | null>(
     null
   );
 
-  const timersRef = useRef<number[]>([]);
-  const activeVoicesRef = useRef<
-    Map<string, { channel: number; pitch: number; token: number }>
-  >(new Map());
-  const previewGenerationRef = useRef(0);
-  const voiceTokenRef = useRef(0);
-  const onPreviewActiveChangeRef = useRef(onPreviewActiveChange);
-  onPreviewActiveChangeRef.current = onPreviewActiveChange;
+  const controllerRef = useRef<ChordPreviewController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = createChordPreviewController({
+      noteOn: (ch, pitch, vel, program, isDrum, bank) =>
+        audioApi.noteOn(ch, pitch, vel, program, isDrum, bank),
+      noteOff: (ch, pitch) => audioApi.noteOff(ch, pitch),
+      onStateChange: (next) => setPlayingState(next),
+    });
+  }
 
   const stopPreview = useCallback(() => {
-    previewGenerationRef.current += 1;
-    for (const id of timersRef.current) {
-      window.clearTimeout(id);
-    }
-    timersRef.current = [];
-    for (const voice of activeVoicesRef.current.values()) {
-      audioApi.noteOff(voice.channel, voice.pitch);
-    }
-    activeVoicesRef.current.clear();
-    setPlayingState(null);
-    onPreviewActiveChangeRef.current?.(false);
+    controllerRef.current?.stop();
   }, []);
 
-  // Stop audition whenever playback starts, key/style/track changes, window blurs,
-  // parent signals stop, or drawer unmounts.
+  useImperativeHandle(
+    ref,
+    () => ({
+      stopPreview,
+      isPreviewActive: () => controllerRef.current?.isActive() ?? false,
+    }),
+    [stopPreview]
+  );
+
+  // Stop audition whenever playback starts, key/style/track changes, window blurs, or drawer unmounts.
   useEffect(() => {
     if (isPlaying) {
       stopPreview();
@@ -89,7 +102,7 @@ export function ChordPaletteDrawer({
 
   useEffect(() => {
     stopPreview();
-  }, [musicalKey, rhythmStyle, midiChannel, instrument.id, stopPreviewSignal, stopPreview]);
+  }, [trackId, musicalKey, rhythmStyle, midiChannel, instrument.id, stopPreview]);
 
   useEffect(() => {
     window.addEventListener("blur", stopPreview);
@@ -99,93 +112,27 @@ export function ChordPaletteDrawer({
     };
   }, [stopPreview]);
 
-  const startPreview = useCallback(
+  const togglePreview = useCallback(
     (progression: ResolvedProgression) => {
-      // Toggle off if clicking the currently auditioning progression
-      if (playingState?.progressionId === progression.id) {
-        stopPreview();
+      const ctrl = controllerRef.current;
+      if (!ctrl) return;
+      if (ctrl.getState()?.progressionId === progression.id) {
+        ctrl.stop();
         return;
       }
-
-      stopPreview();
-      const generation = previewGenerationRef.current;
-      const schedule = buildChordPreviewEvents(
-        progression.chords,
+      ctrl.start({
+        progression,
         rhythmStyle,
-        bpm
-      );
-      if (schedule.events.length === 0) return;
-
-      const channel = midiChannel;
-      const program = instrument.program;
-      const bank = instrument.bank;
-
-      setPlayingState({ progressionId: progression.id, chordIndex: 0 });
-      onPreviewActiveChangeRef.current?.(true);
-
-      // Schedule chord highlight steps
-      for (let idx = 1; idx < progression.chords.length; idx += 1) {
-        const highlightTimer = window.setTimeout(() => {
-          if (previewGenerationRef.current !== generation) return;
-          setPlayingState({ progressionId: progression.id, chordIndex: idx });
-        }, idx * schedule.chordSlotMs);
-        timersRef.current.push(highlightTimer);
-      }
-
-      // Schedule note-on / note-off pairs with per-pitch token ownership so
-      // overlapping repeated pitches never prematurely silence a fresh strike.
-      for (const ev of schedule.events) {
-        const onTimer = window.setTimeout(() => {
-          if (previewGenerationRef.current !== generation) return;
-          const voiceKey = `${channel}:${ev.pitch}`;
-          const existing = activeVoicesRef.current.get(voiceKey);
-          if (existing) {
-            audioApi.noteOff(existing.channel, existing.pitch);
-          }
-          voiceTokenRef.current += 1;
-          const token = voiceTokenRef.current;
-          activeVoicesRef.current.set(voiceKey, {
-            channel,
-            pitch: ev.pitch,
-            token,
-          });
-          audioApi.noteOn(channel, ev.pitch, ev.velocity, program, false, bank);
-
-          const offTimer = window.setTimeout(() => {
-            if (previewGenerationRef.current !== generation) return;
-            const current = activeVoicesRef.current.get(voiceKey);
-            if (current && current.token === token) {
-              activeVoicesRef.current.delete(voiceKey);
-              audioApi.noteOff(channel, ev.pitch);
-            }
-          }, ev.durationMs);
-          timersRef.current.push(offTimer);
-        }, ev.timeMs);
-        timersRef.current.push(onTimer);
-      }
-
-      const endTimer = window.setTimeout(() => {
-        if (previewGenerationRef.current !== generation) return;
-        stopPreview();
-      }, schedule.totalDurationMs + 40);
-      timersRef.current.push(endTimer);
+        bpm,
+        channel: midiChannel,
+        program: instrument.program,
+        bank: instrument.bank,
+      });
     },
-    [
-      playingState?.progressionId,
-      stopPreview,
-      rhythmStyle,
-      bpm,
-      midiChannel,
-      instrument.program,
-      instrument.bank,
-    ]
+    [rhythmStyle, bpm, midiChannel, instrument.program, instrument.bank]
   );
 
-  const handleInsert = (
-    e: React.MouseEvent,
-    progression: ResolvedProgression
-  ) => {
-    e.stopPropagation();
+  const handleInsert = (progression: ResolvedProgression) => {
     stopPreview();
     onInsertProgression(progression, rhythmStyle);
   };
@@ -205,7 +152,7 @@ export function ChordPaletteDrawer({
           <span
             title={
               isDefaultKey
-                ? "No project key set yet — defaulting to C Major. Change key in the Top Transport Bar anytime."
+                ? "No project key set yet — defaulting to C Major. Change key in the Top Transport Bar or Piano Roll toolbar anytime."
                 : `Transposed automatically to ${activeKeyLabel}`
             }
             className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-400/35 text-[10px] font-mono font-medium text-violet-200 shrink-0"
@@ -262,27 +209,27 @@ export function ChordPaletteDrawer({
         {progressions.map((prog) => {
           const isCardPlaying = playingState?.progressionId === prog.id;
           return (
-            <div
+            <article
               key={prog.id}
-              onClick={() => startPreview(prog)}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  startPreview(prog);
-                }
-              }}
-              aria-label={`${prog.name}: ${prog.chords.map((c) => c.symbol).join(", ")}. Click to preview.`}
-              className={`rounded-lg border p-2 transition-colors cursor-pointer ${
+              aria-label={prog.name}
+              className={`rounded-lg border p-2 transition-colors ${
                 isCardPlaying
                   ? "bg-[#1F2430] border-amber-400/60 shadow-[0_0_0_1px_rgba(251,191,36,0.2)]"
                   : "bg-[#1B1F27] border-[#2B3140] hover:border-[#3D465B] hover:bg-[#1E232D]"
               }`}
             >
-              {/* Card Title Row */}
+              {/* Card Title + Sibling Action Buttons (valid ARIA, no nested buttons) */}
               <div className="flex items-start justify-between gap-1.5 mb-1">
-                <div className="min-w-0">
+                <button
+                  type="button"
+                  onClick={() => togglePreview(prog)}
+                  title={
+                    isCardPlaying
+                      ? `Stop previewing ${prog.name}`
+                      : `Preview ${prog.name} on ${instrument.name}`
+                  }
+                  className="min-w-0 flex-1 text-left cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 rounded"
+                >
                   <div className="flex items-center gap-1.5">
                     <span className="text-[11px] font-semibold text-[#F1F4F9] truncate">
                       {prog.name}
@@ -299,16 +246,13 @@ export function ChordPaletteDrawer({
                   <div className="text-[10px] font-mono text-[#7E8799] truncate">
                     {prog.romanLabel}
                   </div>
-                </div>
+                </button>
 
                 {/* Play/Stop + Insert Actions */}
                 <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      startPreview(prog);
-                    }}
+                    onClick={() => togglePreview(prog)}
                     title={
                       isCardPlaying
                         ? "Stop chord preview"
@@ -334,7 +278,7 @@ export function ChordPaletteDrawer({
 
                   <button
                     type="button"
-                    onClick={(e) => handleInsert(e, prog)}
+                    onClick={() => handleInsert(prog)}
                     title={`Insert 4-bar ${prog.name} progression into the Piano Roll`}
                     className="h-6 px-2 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/40 text-[10px] font-semibold text-sky-200 flex items-center gap-0.5 cursor-pointer transition-colors"
                   >
@@ -344,13 +288,18 @@ export function ChordPaletteDrawer({
                 </div>
               </div>
 
-              {/* Transposed 4-Chord Strip */}
-              <div className="grid grid-cols-4 gap-1 mt-1.5">
+              {/* Transposed 4-Chord Strip (sibling button to preview on click) */}
+              <button
+                type="button"
+                onClick={() => togglePreview(prog)}
+                aria-label={`Preview ${prog.name} chords: ${prog.chords.map((c) => c.symbol).join(", ")}`}
+                className="w-full grid grid-cols-4 gap-1 mt-1.5 cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 rounded"
+              >
                 {prog.chords.map((chord, idx) => {
                   const isChordActive =
                     isCardPlaying && playingState?.chordIndex === idx;
                   return (
-                    <div
+                    <span
                       key={`${prog.id}-${idx}-${chord.symbol}`}
                       className={`px-1 py-1 rounded text-center font-mono text-[10px] font-semibold truncate border transition-colors ${
                         isChordActive
@@ -360,20 +309,20 @@ export function ChordPaletteDrawer({
                       title={`${chord.roman} — ${chord.symbol}`}
                     >
                       {chord.symbol}
-                    </div>
+                    </span>
                   );
                 })}
-              </div>
-            </div>
+              </button>
+            </article>
           );
         })}
       </div>
 
       {/* Footer Hint */}
       <div className="px-2.5 py-1.5 border-t border-[#2E3442] bg-[#13161C] text-[10px] text-[#7E8799] flex items-center justify-between gap-2 shrink-0">
-        <span className="truncate">Click card to preview</span>
+        <span className="truncate">Click chords to preview</span>
         <span className="font-mono text-[#9AA3B5] shrink-0">4 bars</span>
       </div>
     </aside>
   );
-}
+});

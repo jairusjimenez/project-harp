@@ -615,3 +615,138 @@ export function buildChordPreviewEvents(
   const totalDurationMs = chords.length * chordSlotMs;
   return { events, chordSlotMs, totalDurationMs };
 }
+
+export interface ChordPreviewState {
+  progressionId: string;
+  chordIndex: number;
+}
+
+export interface ChordPreviewController {
+  start: (options: {
+    progression: ResolvedProgression;
+    rhythmStyle: ChordRhythmStyle;
+    bpm: number;
+    channel: number;
+    program: number;
+    bank: number;
+  }) => void;
+  stop: () => void;
+  isActive: () => boolean;
+  getState: () => ChordPreviewState | null;
+}
+
+export function createChordPreviewController(sink: {
+  noteOn: (
+    channel: number,
+    pitch: number,
+    velocity: number,
+    program: number,
+    isDrum: boolean,
+    bank: number
+  ) => void;
+  noteOff: (channel: number, pitch: number) => void;
+  onStateChange?: (state: ChordPreviewState | null) => void;
+  setTimeout?: (fn: () => void, delayMs: number) => number;
+  clearTimeout?: (id: number) => void;
+}): ChordPreviewController {
+  const scheduleTimer =
+    sink.setTimeout ?? ((fn: () => void, ms: number) => window.setTimeout(fn, ms));
+  const cancelTimer =
+    sink.clearTimeout ?? ((id: number) => window.clearTimeout(id));
+
+  let timers: number[] = [];
+  const activeVoices = new Map<
+    string,
+    { channel: number; pitch: number; token: number }
+  >();
+  let generation = 0;
+  let voiceToken = 0;
+  let currentState: ChordPreviewState | null = null;
+
+  const setState = (next: ChordPreviewState | null) => {
+    currentState = next;
+    sink.onStateChange?.(next);
+  };
+
+  const stop = () => {
+    generation += 1;
+    for (const id of timers) {
+      cancelTimer(id);
+    }
+    timers = [];
+    for (const voice of activeVoices.values()) {
+      sink.noteOff(voice.channel, voice.pitch);
+    }
+    activeVoices.clear();
+    if (currentState !== null) {
+      setState(null);
+    }
+  };
+
+  const start: ChordPreviewController["start"] = ({
+    progression,
+    rhythmStyle,
+    bpm,
+    channel,
+    program,
+    bank,
+  }) => {
+    stop();
+    const activeGen = generation;
+    const schedule = buildChordPreviewEvents(
+      progression.chords,
+      rhythmStyle,
+      bpm
+    );
+    if (schedule.events.length === 0) return;
+
+    setState({ progressionId: progression.id, chordIndex: 0 });
+
+    for (let idx = 1; idx < progression.chords.length; idx += 1) {
+      const highlightTimer = scheduleTimer(() => {
+        if (generation !== activeGen) return;
+        setState({ progressionId: progression.id, chordIndex: idx });
+      }, idx * schedule.chordSlotMs);
+      timers.push(highlightTimer);
+    }
+
+    for (const ev of schedule.events) {
+      const onTimer = scheduleTimer(() => {
+        if (generation !== activeGen) return;
+        const voiceKey = `${channel}:${ev.pitch}`;
+        const existing = activeVoices.get(voiceKey);
+        if (existing) {
+          sink.noteOff(existing.channel, existing.pitch);
+        }
+        voiceToken += 1;
+        const token = voiceToken;
+        activeVoices.set(voiceKey, { channel, pitch: ev.pitch, token });
+        sink.noteOn(channel, ev.pitch, ev.velocity, program, false, bank);
+
+        const offTimer = scheduleTimer(() => {
+          if (generation !== activeGen) return;
+          const current = activeVoices.get(voiceKey);
+          if (current && current.token === token) {
+            activeVoices.delete(voiceKey);
+            sink.noteOff(channel, ev.pitch);
+          }
+        }, ev.durationMs);
+        timers.push(offTimer);
+      }, ev.timeMs);
+      timers.push(onTimer);
+    }
+
+    const endTimer = scheduleTimer(() => {
+      if (generation !== activeGen) return;
+      stop();
+    }, schedule.totalDurationMs + 40);
+    timers.push(endTimer);
+  };
+
+  return {
+    start,
+    stop,
+    isActive: () => currentState !== null || activeVoices.size > 0,
+    getState: () => currentState,
+  };
+}

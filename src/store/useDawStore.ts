@@ -1,5 +1,29 @@
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { create } from "zustand";
+import {
+  areTracksCompatibleForClip,
+  buildTrackMidiFadeRegions,
+  clampFadePair,
+  cloneAudioClipAt,
+  cloneMidiClipAt,
+  duplicateAudioClips,
+  duplicateMidiClips,
+  flattenMidiClipsToNotes,
+  getAudioClipEffectiveDurationBeats,
+  getAudioClipEffectiveDurationSecs,
+  hydrateTrackMidiClips,
+  loopDragAudioClip as applyLoopDragAudioClip,
+  loopDragMidiClip as applyLoopDragMidiClip,
+  projectClipsToEditableNotes,
+  reconcileGlobalNotesIntoClips,
+  SECTION_MARKER_PRESETS,
+  snapMarkerBeat,
+  sortSectionMarkers,
+  splitAudioClipAtBeat,
+  splitMidiClipAtBeat,
+  trimMidiClipLeft,
+  trimMidiClipRight,
+} from "../lib/arrangement";
 import { audioApi, isTauriRuntime } from "../lib/audioApi";
 import {
   buildFxParamsFromPreset,
@@ -53,13 +77,17 @@ import type {
   LiveRecordingClip,
   MicLivePeaksEvent,
   MicSettings,
+  MidiClip,
   MidiExportResult,
   MixdownRequest,
   ParsedMidiFile,
   ProjectFile,
   ScheduledAudioClipInput,
   ScheduledControlEvent,
+  ScheduledMidiFadeRegion,
   ScheduledNote,
+  SectionMarker,
+  SelectedClipRef,
   SoundFontPresetInfo,
   SoundFontStatus,
   Track,
@@ -95,28 +123,48 @@ function loadSmartHybridThreshold(): number {
 
 /** Computes an audio clip's beat duration, locking to originalBpm when syncToBpm is enabled. */
 export function getAudioClipDurationBeats(
-  clip: Pick<AudioClip, "durationSecs" | "originalBpm" | "syncToBpm">,
+  clip: Pick<AudioClip, "durationSecs" | "loopTotalSecs" | "originalBpm" | "syncToBpm">,
   projectBpm: number
 ): number {
   const refBpm =
     clip.syncToBpm && clip.originalBpm && clip.originalBpm > 1
       ? clip.originalBpm
       : Math.max(40, projectBpm || 120);
-  return Math.max(0.05, clip.durationSecs || 0) * (refBpm / 60);
+  const secs =
+    typeof clip.loopTotalSecs === "number" &&
+    Number.isFinite(clip.loopTotalSecs) &&
+    clip.loopTotalSecs > 0
+      ? clip.loopTotalSecs
+      : clip.durationSecs || 0;
+  return Math.max(0.05, secs) * (refBpm / 60);
 }
 
 /** Computes dynamic bar count so full 3–5 min imported songs never clip at Bar 32. */
-export function computeTimelineTotalBars(tracks: Track[], bpm: number): number {
+export function computeTimelineTotalBars(
+  tracks: Track[],
+  bpm: number,
+  markers: SectionMarker[] = []
+): number {
   let longestBeat = TOTAL_BEATS;
   for (const track of tracks) {
     for (const n of track.notes) {
       const end = n.startBeat + n.durationBeats;
       if (end > longestBeat) longestBeat = end;
     }
+    if (track.midiClips) {
+      for (const mc of track.midiClips) {
+        const end = mc.startBeat + mc.lengthBeats;
+        if (end > longestBeat) longestBeat = end;
+      }
+    }
     for (const clip of track.audioClips) {
-      const end = clip.startBeat + getAudioClipDurationBeats(clip, bpm);
+      const end = clip.startBeat + getAudioClipEffectiveDurationBeats(clip, bpm);
       if (end > longestBeat) longestBeat = end;
     }
+  }
+  for (const marker of markers) {
+    const end = marker.beat + BEATS_PER_BAR;
+    if (end > longestBeat) longestBeat = end;
   }
   const neededBars = Math.ceil(longestBeat / BEATS_PER_BAR) + 4;
   return Math.max(TOTAL_BARS, Math.min(512, neededBars));
@@ -124,6 +172,7 @@ export function computeTimelineTotalBars(tracks: Track[], bpm: number): number {
 
 interface HistorySnapshot {
   tracks: Track[];
+  markers: SectionMarker[];
   selectedTrackId: string | null;
   bpm: number;
 }
@@ -148,10 +197,12 @@ export interface PianoRollFocusRequest {
 interface DawState {
   // Musical project state (participates in Undo/Redo)
   tracks: Track[];
+  markers: SectionMarker[];
   selectedTrackId: string | null;
   selectedNoteId: string | null;
   selectedNoteIds: string[];
   selectedClipId: string | null;
+  selectedClips: SelectedClipRef[];
   pianoRollFocusRequest: PianoRollFocusRequest | null;
   bpm: number;
   musicalKey: string | null;
@@ -213,6 +264,71 @@ interface DawState {
   selectNote: (noteId: string | null) => void;
   selectNotes: (noteIds: string[]) => void;
   selectClip: (clipId: string | null) => void;
+  selectClips: (refs: SelectedClipRef[]) => void;
+  toggleClipSelection: (ref: SelectedClipRef) => void;
+  addSectionMarker: (beat: number, name?: string, color?: string) => void;
+  updateSectionMarker: (
+    id: string,
+    patch: Partial<Omit<SectionMarker, "id">>,
+    commitHistory?: boolean
+  ) => void;
+  moveSectionMarker: (
+    id: string,
+    nextBeat: number,
+    commitHistory?: boolean
+  ) => void;
+  deleteSectionMarker: (id: string) => void;
+  moveMidiClip: (
+    trackId: string,
+    clipId: string,
+    nextStartBeat: number,
+    commitHistory?: boolean,
+    syncNow?: boolean
+  ) => void;
+  trimMidiClip: (
+    trackId: string,
+    clipId: string,
+    edge: "left" | "right",
+    nextValue: number,
+    syncNow?: boolean
+  ) => void;
+  loopDragMidiClip: (
+    trackId: string,
+    clipId: string,
+    nextLengthBeats: number,
+    syncNow?: boolean
+  ) => void;
+  setMidiClipFades: (
+    trackId: string,
+    clipId: string,
+    fadeInBeats: number,
+    fadeOutBeats: number,
+    syncNow?: boolean
+  ) => void;
+  deleteMidiClip: (trackId: string, clipId: string) => void;
+  loopDragAudioClip: (
+    trackId: string,
+    clipId: string,
+    nextTotalSecs: number,
+    syncNow?: boolean
+  ) => void;
+  setAudioClipFades: (
+    trackId: string,
+    clipId: string,
+    fadeInSecs: number,
+    fadeOutSecs: number,
+    syncNow?: boolean
+  ) => void;
+  splitSelectedClipsAtPlayhead: (freeUnsnapped?: boolean) => void;
+  duplicateSelectedClips: () => void;
+  deleteSelectedClips: () => void;
+  cloneClipToTrack: (
+    sourceTrackId: string,
+    clipId: string,
+    kind: "audio" | "midi",
+    targetTrackId: string,
+    nextStartBeat: number
+  ) => void;
   addTrack: (preset: TrackPreset) => void;
   removeTrack: (trackId: string) => void;
   renameTrack: (trackId: string, name: string) => void;
@@ -372,6 +488,12 @@ function cloneTracks(tracks: Track[]): Track[] {
     mutedDrumPitches: t.mutedDrumPitches ? [...t.mutedDrumPitches] : undefined,
     soloDrumPitches: t.soloDrumPitches ? [...t.soloDrumPitches] : undefined,
     notes: t.notes.map((n) => ({ ...n })),
+    midiClips: t.midiClips
+      ? t.midiClips.map((mc) => ({
+          ...mc,
+          notes: mc.notes.map((n) => ({ ...n })),
+        }))
+      : undefined,
     controlEvents: t.controlEvents
       ? t.controlEvents.map((c) => ({ beat: c.beat, kind: { ...c.kind } }))
       : undefined,
@@ -384,14 +506,65 @@ function cloneTracks(tracks: Track[]): Track[] {
   }));
 }
 
+function cloneMarkers(markers: SectionMarker[]): SectionMarker[] {
+  return markers.map((m) => ({ ...m }));
+}
+
 function makeSnapshot(
-  state: Pick<DawState, "tracks" | "selectedTrackId" | "bpm">
+  state: Pick<DawState, "tracks" | "markers" | "selectedTrackId" | "bpm">
 ): HistorySnapshot {
   return {
     tracks: cloneTracks(state.tracks),
+    markers: cloneMarkers(state.markers),
     selectedTrackId: state.selectedTrackId,
     bpm: state.bpm,
   };
+}
+
+function ensureTrackMidiClips(track: Track): Track {
+  if (track.midiClips && track.midiClips.length > 0) {
+    const editable = projectClipsToEditableNotes(track.midiClips);
+    return { ...track, notes: editable };
+  }
+  if (track.notes.length > 0) {
+    const midiClips = hydrateTrackMidiClips(track, () => makeId("mclip"));
+    return {
+      ...track,
+      midiClips,
+      notes: projectClipsToEditableNotes(midiClips),
+    };
+  }
+  return { ...track, midiClips: track.midiClips ?? [] };
+}
+
+function withUpdatedMidiClips(track: Track, nextMidiClips: MidiClip[]): Track {
+  return {
+    ...track,
+    midiClips: nextMidiClips,
+    notes: projectClipsToEditableNotes(nextMidiClips),
+  };
+}
+
+function withReconciledTrackNotes(track: Track, nextGlobalNotes: TrackNote[]): Track {
+  const baseClips = hydrateTrackMidiClips(track, () => makeId("mclip"));
+  const nextMidiClips = reconcileGlobalNotesIntoClips(
+    baseClips,
+    nextGlobalNotes,
+    track.name,
+    () => makeId("mclip")
+  );
+  return {
+    ...track,
+    midiClips: nextMidiClips,
+    notes: projectClipsToEditableNotes(nextMidiClips),
+  };
+}
+
+function getTrackPlayableNotes(track: Track): TrackNote[] {
+  if (track.midiClips && track.midiClips.length > 0) {
+    return flattenMidiClipsToNotes(track.midiClips);
+  }
+  return track.notes;
 }
 
 function pushPast(state: DawState): HistorySnapshot[] {
@@ -409,8 +582,9 @@ function buildScheduledNotes(tracks: Track[]): ScheduledNote[] {
 
     const inst = getInstrumentById(track.instrumentId);
     const isDrumTrack = isDrumTrackForPitchFilter(track.preset, inst.isDrum);
+    const playableNotes = getTrackPlayableNotes(track);
 
-    for (const note of track.notes) {
+    for (const note of playableNotes) {
       if (isDrumTrack && !isDrumPitchAudible(track, note.pitch)) continue;
       scheduled.push({
         channel: track.midiChannel,
@@ -427,6 +601,17 @@ function buildScheduledNotes(tracks: Track[]): ScheduledNote[] {
 
   scheduled.sort((a, b) => a.startBeat - b.startBeat);
   return scheduled;
+}
+
+function buildScheduledMidiFades(tracks: Track[]): ScheduledMidiFadeRegion[] {
+  const regions: ScheduledMidiFadeRegion[] = [];
+  for (const track of tracks) {
+    const trackRegions = buildTrackMidiFadeRegions(track);
+    for (const r of trackRegions) {
+      regions.push(r);
+    }
+  }
+  return regions;
 }
 
 function buildScheduledControls(tracks: Track[]): ScheduledControlEvent[] {
@@ -462,6 +647,10 @@ function buildScheduledAudioClips(tracks: Track[]): ScheduledAudioClipInput[] {
         startBeat: clip.startBeat,
         trimStartSecs: clip.trimStartSecs,
         durationSecs: clip.durationSecs,
+        loopTotalSecs: clip.loopTotalSecs ?? null,
+        loopPhaseOffsetSecs: clip.loopPhaseOffsetSecs ?? 0,
+        fadeInSecs: clip.fadeInSecs ?? 0,
+        fadeOutSecs: clip.fadeOutSecs ?? 0,
         gain: 1.0,
         trackBus: track.midiChannel,
         originalBpm: clip.originalBpm ?? null,
@@ -505,6 +694,7 @@ function syncAllTrackMix(tracks: Track[]): void {
 function syncSequencer(tracks: Track[]): void {
   audioApi.syncSequencerNotes(buildScheduledNotes(tracks));
   audioApi.syncSequencerControls(buildScheduledControls(tracks));
+  audioApi.syncMidiFadeRegions(buildScheduledMidiFades(tracks));
   audioApi.syncAudioClips(buildScheduledAudioClips(tracks));
   syncAllTrackFx(tracks);
   syncAllTrackMix(tracks);
@@ -556,19 +746,32 @@ async function applyHydratedProject(
   set: (partial: Partial<DawState>) => void,
   get: () => DawState
 ): Promise<number> {
-  const hydratedTracks: Track[] = project.tracks.map((t) => ({
-    ...t,
-    pan: typeof t.pan === "number" ? t.pan : 0,
-    mutedDrumPitches: Array.isArray(t.mutedDrumPitches)
-      ? [...t.mutedDrumPitches]
-      : undefined,
-    soloDrumPitches: Array.isArray(t.soloDrumPitches)
-      ? [...t.soloDrumPitches]
-      : undefined,
-    controlEvents: Array.isArray(t.controlEvents) ? t.controlEvents : [],
-    fx: normalizeFxParams(t.fx),
-    mic: { ...DEFAULT_MIC, ...t.mic },
-  }));
+  const hydratedTracks: Track[] = project.tracks.map((t) =>
+    ensureTrackMidiClips({
+      ...t,
+      pan: typeof t.pan === "number" ? t.pan : 0,
+      mutedDrumPitches: Array.isArray(t.mutedDrumPitches)
+        ? [...t.mutedDrumPitches]
+        : undefined,
+      soloDrumPitches: Array.isArray(t.soloDrumPitches)
+        ? [...t.soloDrumPitches]
+        : undefined,
+      controlEvents: Array.isArray(t.controlEvents) ? t.controlEvents : [],
+      fx: normalizeFxParams(t.fx),
+      mic: { ...DEFAULT_MIC, ...t.mic },
+    })
+  );
+
+  const hydratedMarkers: SectionMarker[] = Array.isArray(project.markers)
+    ? sortSectionMarkers(
+        project.markers.map((m) => ({
+          id: m.id || makeId("marker"),
+          name: m.name || "Section",
+          beat: Number.isFinite(m.beat) ? Math.max(0, m.beat) : 0,
+          color: m.color || SECTION_MARKER_PRESETS[0].color,
+        }))
+      )
+    : [];
 
   const nextBpm = Math.round(Math.min(240, Math.max(40, project.bpm || 120)));
   const nextMaster = Math.round(
@@ -604,10 +807,12 @@ async function applyHydratedProject(
 
   set({
     tracks: hydratedTracks,
+    markers: hydratedMarkers,
     selectedTrackId,
     selectedNoteId: null,
     selectedNoteIds: [],
     selectedClipId: null,
+    selectedClips: [],
     bpm: nextBpm,
     musicalKey: project.musicalKey ?? null,
     masterVolume: nextMaster,
@@ -626,17 +831,19 @@ async function applyHydratedProject(
 }
 
 const INITIAL_PROJECT = createBlankProject();
-const INITIAL_TRACKS: Track[] = INITIAL_PROJECT.tracks;
+const INITIAL_TRACKS: Track[] = INITIAL_PROJECT.tracks.map(ensureTrackMidiClips);
 
 let toastTimer: number | null = null;
 let pianoRollFocusSeq = 0;
 
 export const useDawStore = create<DawState>((set, get) => ({
   tracks: INITIAL_TRACKS,
+  markers: [],
   selectedTrackId: INITIAL_TRACKS[0].id,
   selectedNoteId: null,
   selectedNoteIds: [],
   selectedClipId: null,
+  selectedClips: [],
   pianoRollFocusRequest: null,
   bpm: INITIAL_PROJECT.bpm,
   masterVolume: INITIAL_PROJECT.masterVolume,
@@ -933,8 +1140,8 @@ export const useDawStore = create<DawState>((set, get) => ({
   },
 
   seekToBeat: async (beat: number) => {
-    const { snapEnabled, tracks, bpm } = get();
-    const maxBeats = computeTimelineTotalBars(tracks, bpm) * BEATS_PER_BAR;
+    const { snapEnabled, tracks, bpm, markers } = get();
+    const maxBeats = computeTimelineTotalBars(tracks, bpm, markers) * BEATS_PER_BAR;
     const target = snapEnabled ? Math.round(beat * 2) / 2 : beat;
     const clamped = Math.max(0, Math.min(maxBeats, target));
     playbackClock.setLocalBeat(clamped);
@@ -977,6 +1184,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       selectedNoteId: null,
       selectedNoteIds: [],
       selectedClipId: null,
+      selectedClips: [],
     }),
 
   setActiveDockTab: (tab: DockTab) => set({ activeDockTab: tab }),
@@ -993,6 +1201,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       return {
         selectedTrackId: trackId,
         selectedClipId: null,
+        selectedClips: [],
         ...(switchedTrack ? { selectedNoteId: null, selectedNoteIds: [] } : {}),
         activeDockTab: "pianoRoll",
         pianoRollFocusRequest: {
@@ -1020,6 +1229,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       selectedNoteId: noteId,
       selectedNoteIds: noteId ? [noteId] : [],
       selectedClipId: null,
+      selectedClips: [],
     }),
 
   selectNotes: (noteIds: string[]) => {
@@ -1035,11 +1245,634 @@ export const useDawStore = create<DawState>((set, get) => ({
       selectedNoteIds: deduped,
       selectedNoteId: deduped[0] ?? null,
       selectedClipId: null,
+      selectedClips: [],
     });
   },
 
-  selectClip: (clipId: string | null) =>
-    set({ selectedClipId: clipId, selectedNoteId: null, selectedNoteIds: [] }),
+  selectClip: (clipId: string | null) => {
+    if (!clipId) {
+      set({
+        selectedClipId: null,
+        selectedClips: [],
+        selectedNoteId: null,
+        selectedNoteIds: [],
+      });
+      return;
+    }
+    const tracks = get().tracks;
+    let found: SelectedClipRef | null = null;
+    for (const t of tracks) {
+      if (t.audioClips.some((c) => c.id === clipId)) {
+        found = { trackId: t.id, clipId, kind: "audio" };
+        break;
+      }
+      if (t.midiClips?.some((c) => c.id === clipId)) {
+        found = { trackId: t.id, clipId, kind: "midi" };
+        break;
+      }
+    }
+    set({
+      selectedClipId: clipId,
+      selectedClips: found ? [found] : [],
+      selectedNoteId: null,
+      selectedNoteIds: [],
+    });
+  },
+
+  selectClips: (refs: SelectedClipRef[]) => {
+    const seen = new Set<string>();
+    const deduped: SelectedClipRef[] = [];
+    for (const r of refs) {
+      const k = `${r.trackId}:${r.kind}:${r.clipId}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        deduped.push(r);
+      }
+    }
+    set({
+      selectedClips: deduped,
+      selectedClipId: deduped[0]?.clipId ?? null,
+      selectedNoteId: null,
+      selectedNoteIds: [],
+    });
+  },
+
+  toggleClipSelection: (ref: SelectedClipRef) => {
+    set((state) => {
+      const exists = state.selectedClips.some(
+        (c) =>
+          c.trackId === ref.trackId &&
+          c.clipId === ref.clipId &&
+          c.kind === ref.kind
+      );
+      const next = exists
+        ? state.selectedClips.filter(
+            (c) =>
+              !(
+                c.trackId === ref.trackId &&
+                c.clipId === ref.clipId &&
+                c.kind === ref.kind
+              )
+          )
+        : [...state.selectedClips, ref];
+      return {
+        selectedClips: next,
+        selectedClipId: next[0]?.clipId ?? null,
+        selectedNoteId: null,
+        selectedNoteIds: [],
+      };
+    });
+  },
+
+  addSectionMarker: (beat, name, color) => {
+    const snapped = snapMarkerBeat(beat);
+    set((state) => {
+      const preset =
+        SECTION_MARKER_PRESETS[state.markers.length % SECTION_MARKER_PRESETS.length];
+      const nextMarker: SectionMarker = {
+        id: makeId("marker"),
+        name: (name?.trim() || preset.name).slice(0, 32),
+        beat: snapped,
+        color: color || preset.color,
+      };
+      return {
+        past: pushPast(state),
+        future: [],
+        markers: sortSectionMarkers([...state.markers, nextMarker]),
+        isDirty: true,
+      };
+    });
+  },
+
+  updateSectionMarker: (id, patch, commitHistory = true) => {
+    set((state) => {
+      if (!state.markers.some((m) => m.id === id)) return state;
+      const nextMarkers = sortSectionMarkers(
+        state.markers.map((m) => {
+          if (m.id !== id) return m;
+          const nextName =
+            patch.name !== undefined
+              ? patch.name.trim().slice(0, 32) || m.name
+              : m.name;
+          const nextBeat =
+            patch.beat !== undefined ? snapMarkerBeat(patch.beat) : m.beat;
+          return {
+            ...m,
+            ...patch,
+            name: nextName,
+            beat: nextBeat,
+          };
+        })
+      );
+      return commitHistory
+        ? {
+            past: pushPast(state),
+            future: [],
+            markers: nextMarkers,
+            isDirty: true,
+          }
+        : { markers: nextMarkers, isDirty: true };
+    });
+  },
+
+  moveSectionMarker: (id, nextBeat, commitHistory = false) => {
+    const snapped = snapMarkerBeat(nextBeat);
+    set((state) => {
+      const nextMarkers = sortSectionMarkers(
+        state.markers.map((m) => (m.id === id ? { ...m, beat: snapped } : m))
+      );
+      return commitHistory
+        ? {
+            past: pushPast(state),
+            future: [],
+            markers: nextMarkers,
+            isDirty: true,
+          }
+        : { markers: nextMarkers, isDirty: true };
+    });
+  },
+
+  deleteSectionMarker: (id) => {
+    set((state) => {
+      if (!state.markers.some((m) => m.id === id)) return state;
+      return {
+        past: pushPast(state),
+        future: [],
+        markers: state.markers.filter((m) => m.id !== id),
+        isDirty: true,
+      };
+    });
+  },
+
+  moveMidiClip: (
+    trackId,
+    clipId,
+    nextStartBeat,
+    commitHistory = false,
+    syncNow = false
+  ) => {
+    set((state) => {
+      const maxBeats =
+        computeTimelineTotalBars(state.tracks, state.bpm, state.markers) *
+        BEATS_PER_BAR;
+      const snapped = snapBeat(nextStartBeat, state.snapEnabled, maxBeats);
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId || !isTrackMidiActive(t)) return t;
+        const clips = (t.midiClips ?? []).map((mc) =>
+          mc.id === clipId ? { ...mc, startBeat: snapped } : mc
+        );
+        return withUpdatedMidiClips(t, clips);
+      });
+      if (syncNow || commitHistory) {
+        syncSequencer(nextTracks);
+      }
+      return commitHistory
+        ? {
+            past: pushPast(state),
+            future: [],
+            tracks: nextTracks,
+            isDirty: true,
+          }
+        : { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  trimMidiClip: (trackId, clipId, edge, nextValue, syncNow = false) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId || !isTrackMidiActive(t)) return t;
+        const clips = (t.midiClips ?? []).map((mc) => {
+          if (mc.id !== clipId) return mc;
+          return edge === "left"
+            ? trimMidiClipLeft(mc, nextValue)
+            : trimMidiClipRight(mc, nextValue);
+        });
+        return withUpdatedMidiClips(t, clips);
+      });
+      if (syncNow) {
+        syncSequencer(nextTracks);
+      }
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  loopDragMidiClip: (trackId, clipId, nextLengthBeats, syncNow = false) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId || !isTrackMidiActive(t)) return t;
+        const clips = (t.midiClips ?? []).map((mc) =>
+          mc.id === clipId ? applyLoopDragMidiClip(mc, nextLengthBeats) : mc
+        );
+        return withUpdatedMidiClips(t, clips);
+      });
+      if (syncNow) {
+        syncSequencer(nextTracks);
+      }
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  setMidiClipFades: (
+    trackId,
+    clipId,
+    fadeInBeats,
+    fadeOutBeats,
+    syncNow = false
+  ) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId || !isTrackMidiActive(t)) return t;
+        const clips = (t.midiClips ?? []).map((mc) => {
+          if (mc.id !== clipId) return mc;
+          const prevIn = mc.fadeInBeats ?? 0;
+          const changed: "in" | "out" =
+            Math.abs(fadeInBeats - prevIn) >= 1e-5 ? "in" : "out";
+          const clamped = clampFadePair(
+            fadeInBeats,
+            fadeOutBeats,
+            mc.lengthBeats,
+            changed
+          );
+          return {
+            ...mc,
+            fadeInBeats: clamped.fadeIn,
+            fadeOutBeats: clamped.fadeOut,
+          };
+        });
+        return { ...t, midiClips: clips };
+      });
+      if (syncNow) {
+        audioApi.syncMidiFadeRegions(buildScheduledMidiFades(nextTracks));
+      }
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  deleteMidiClip: (trackId, clipId) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId || !isTrackMidiActive(t)) return t;
+        const remaining = (t.midiClips ?? []).filter((mc) => mc.id !== clipId);
+        return withUpdatedMidiClips(t, remaining);
+      });
+      const nextSel = state.selectedClips.filter(
+        (c) => !(c.trackId === trackId && c.clipId === clipId && c.kind === "midi")
+      );
+      syncSequencer(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        selectedClips: nextSel,
+        selectedClipId: nextSel[0]?.clipId ?? null,
+        isDirty: true,
+      };
+    });
+  },
+
+  loopDragAudioClip: (trackId, clipId, nextTotalSecs, syncNow = false) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId || !isTrackAudioActive(t)) return t;
+        return {
+          ...t,
+          audioClips: t.audioClips.map((c) =>
+            c.id === clipId ? applyLoopDragAudioClip(c, nextTotalSecs) : c
+          ),
+        };
+      });
+      if (syncNow) {
+        syncSequencer(nextTracks);
+      }
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  setAudioClipFades: (
+    trackId,
+    clipId,
+    fadeInSecs,
+    fadeOutSecs,
+    syncNow = false
+  ) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId || !isTrackAudioActive(t)) return t;
+        return {
+          ...t,
+          audioClips: t.audioClips.map((c) => {
+            if (c.id !== clipId) return c;
+            const total = getAudioClipEffectiveDurationSecs(c);
+            const prevIn = c.fadeInSecs ?? 0;
+            const changed: "in" | "out" =
+              Math.abs(fadeInSecs - prevIn) >= 1e-5 ? "in" : "out";
+            const clamped = clampFadePair(fadeInSecs, fadeOutSecs, total, changed);
+            return {
+              ...c,
+              fadeInSecs: clamped.fadeIn,
+              fadeOutSecs: clamped.fadeOut,
+            };
+          }),
+        };
+      });
+      if (syncNow) {
+        audioApi.syncAudioClips(buildScheduledAudioClips(nextTracks));
+      }
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  splitSelectedClipsAtPlayhead: (freeUnsnapped = false) => {
+    const state = get();
+    if (state.selectedClips.length === 0) return;
+
+    const rawBeat = playbackClock.getBeat();
+    const cutBeat =
+      state.snapEnabled && !freeUnsnapped
+        ? Math.round(rawBeat / SNAP_SUBDIVISION_BEATS) * SNAP_SUBDIVISION_BEATS
+        : rawBeat;
+
+    let splitCount = 0;
+    const nextSelected: SelectedClipRef[] = [];
+
+    const nextTracks = state.tracks.map((track) => {
+      const selMidiIds = new Set(
+        state.selectedClips
+          .filter((r) => r.trackId === track.id && r.kind === "midi")
+          .map((r) => r.clipId)
+      );
+      const selAudioIds = new Set(
+        state.selectedClips
+          .filter((r) => r.trackId === track.id && r.kind === "audio")
+          .map((r) => r.clipId)
+      );
+
+      let updatedTrack = track;
+
+      if (selMidiIds.size > 0 && isTrackMidiActive(track)) {
+        const nextMidiClips: MidiClip[] = [];
+        let changed = false;
+        for (const mc of track.midiClips ?? []) {
+          if (!selMidiIds.has(mc.id)) {
+            nextMidiClips.push(mc);
+            continue;
+          }
+          const res = splitMidiClipAtBeat(mc, cutBeat, makeId);
+          if (res) {
+            nextMidiClips.push(res[0], res[1]);
+            nextSelected.push({
+              trackId: track.id,
+              clipId: res[1].id,
+              kind: "midi",
+            });
+            splitCount += 1;
+            changed = true;
+          } else {
+            nextMidiClips.push(mc);
+          }
+        }
+        if (changed) {
+          updatedTrack = withUpdatedMidiClips(updatedTrack, nextMidiClips);
+        }
+      }
+
+      if (selAudioIds.size > 0 && isTrackAudioActive(track)) {
+        const nextAudioClips: AudioClip[] = [];
+        let changed = false;
+        for (const ac of track.audioClips) {
+          if (!selAudioIds.has(ac.id)) {
+            nextAudioClips.push(ac);
+            continue;
+          }
+          const res = splitAudioClipAtBeat(ac, cutBeat, state.bpm, () =>
+            makeId("clip")
+          );
+          if (res) {
+            nextAudioClips.push(res[0], res[1]);
+            nextSelected.push({
+              trackId: track.id,
+              clipId: res[1].id,
+              kind: "audio",
+            });
+            splitCount += 1;
+            changed = true;
+          } else {
+            nextAudioClips.push(ac);
+          }
+        }
+        if (changed) {
+          updatedTrack = { ...updatedTrack, audioClips: nextAudioClips };
+        }
+      }
+
+      return updatedTrack;
+    });
+
+    if (splitCount === 0) {
+      get().showToast("Move the playhead inside a selected clip to split (S).");
+      return;
+    }
+
+    syncSequencer(nextTracks);
+    set({
+      past: pushPast(state),
+      future: [],
+      tracks: nextTracks,
+      selectedClips: nextSelected,
+      selectedClipId: nextSelected[0]?.clipId ?? null,
+      isDirty: true,
+    });
+    const bar = Math.floor(cutBeat / BEATS_PER_BAR) + 1;
+    const beatInBar = (cutBeat % BEATS_PER_BAR) + 1;
+    get().showToast(
+      `Split ${splitCount} clip${splitCount === 1 ? "" : "s"} at Bar ${bar}.${beatInBar.toFixed(1)}`
+    );
+  },
+
+  duplicateSelectedClips: () => {
+    const state = get();
+    if (state.selectedClips.length === 0) return;
+
+    let dupCount = 0;
+    const nextSelected: SelectedClipRef[] = [];
+
+    const nextTracks = state.tracks.map((track) => {
+      const selMidiIds = new Set(
+        state.selectedClips
+          .filter((r) => r.trackId === track.id && r.kind === "midi")
+          .map((r) => r.clipId)
+      );
+      const selAudioIds = new Set(
+        state.selectedClips
+          .filter((r) => r.trackId === track.id && r.kind === "audio")
+          .map((r) => r.clipId)
+      );
+
+      let updated = track;
+
+      if (selMidiIds.size > 0 && isTrackMidiActive(track)) {
+        const res = duplicateMidiClips(
+          track.midiClips ?? [],
+          selMidiIds,
+          makeId
+        );
+        if (res.duplicatedIds.length > 0) {
+          updated = withUpdatedMidiClips(updated, res.nextClips);
+          dupCount += res.duplicatedIds.length;
+          for (const id of res.duplicatedIds) {
+            nextSelected.push({ trackId: track.id, clipId: id, kind: "midi" });
+          }
+        }
+      }
+
+      if (selAudioIds.size > 0 && isTrackAudioActive(track)) {
+        const res = duplicateAudioClips(
+          track.audioClips,
+          selAudioIds,
+          state.bpm,
+          () => makeId("clip")
+        );
+        if (res.duplicatedIds.length > 0) {
+          updated = { ...updated, audioClips: res.nextClips };
+          dupCount += res.duplicatedIds.length;
+          for (const id of res.duplicatedIds) {
+            nextSelected.push({ trackId: track.id, clipId: id, kind: "audio" });
+          }
+        }
+      }
+
+      return updated;
+    });
+
+    if (dupCount === 0) return;
+    syncSequencer(nextTracks);
+    set({
+      past: pushPast(state),
+      future: [],
+      tracks: nextTracks,
+      selectedClips: nextSelected,
+      selectedClipId: nextSelected[0]?.clipId ?? null,
+      isDirty: true,
+    });
+    get().showToast(
+      `Duplicated ${dupCount} clip${dupCount === 1 ? "" : "s"}`
+    );
+  },
+
+  deleteSelectedClips: () => {
+    const state = get();
+    if (state.selectedClips.length === 0) return;
+
+    let removed = 0;
+    const nextTracks = state.tracks.map((track) => {
+      const selMidiIds = new Set(
+        state.selectedClips
+          .filter((r) => r.trackId === track.id && r.kind === "midi")
+          .map((r) => r.clipId)
+      );
+      const selAudioIds = new Set(
+        state.selectedClips
+          .filter((r) => r.trackId === track.id && r.kind === "audio")
+          .map((r) => r.clipId)
+      );
+
+      let updated = track;
+      if (selMidiIds.size > 0 && isTrackMidiActive(track)) {
+        const before = (track.midiClips ?? []).length;
+        const remaining = (track.midiClips ?? []).filter(
+          (c) => !selMidiIds.has(c.id)
+        );
+        if (remaining.length !== before) {
+          removed += before - remaining.length;
+          updated = withUpdatedMidiClips(updated, remaining);
+        }
+      }
+      if (selAudioIds.size > 0 && isTrackAudioActive(track)) {
+        const before = track.audioClips.length;
+        const remaining = track.audioClips.filter((c) => !selAudioIds.has(c.id));
+        if (remaining.length !== before) {
+          removed += before - remaining.length;
+          updated = { ...updated, audioClips: remaining };
+        }
+      }
+      return updated;
+    });
+
+    if (removed === 0) return;
+    syncSequencer(nextTracks);
+    set({
+      past: pushPast(state),
+      future: [],
+      tracks: nextTracks,
+      selectedClips: [],
+      selectedClipId: null,
+      isDirty: true,
+    });
+  },
+
+  cloneClipToTrack: (sourceTrackId, clipId, kind, targetTrackId, nextStartBeat) => {
+    const state = get();
+    const sourceTrack = state.tracks.find((t) => t.id === sourceTrackId);
+    const targetTrack = state.tracks.find((t) => t.id === targetTrackId);
+    if (!sourceTrack || !targetTrack) return;
+
+    const isDrumFn = (t: Track) => {
+      const inst = getInstrumentById(t.instrumentId);
+      return isDrumTrackForPitchFilter(t.preset, inst.isDrum);
+    };
+    if (!areTracksCompatibleForClip(sourceTrack, targetTrack, kind, isDrumFn)) {
+      get().showToast(`Cannot clone ${kind.toUpperCase()} clip onto "${targetTrack.name}".`);
+      return;
+    }
+
+    const maxBeats =
+      computeTimelineTotalBars(state.tracks, state.bpm, state.markers) *
+      BEATS_PER_BAR;
+    const clampedStart = Math.max(0, Math.min(maxBeats, nextStartBeat));
+
+    let clonedId: string | null = null;
+    const nextTracks = state.tracks.map((t) => {
+      if (t.id !== targetTrackId) return t;
+      if (kind === "midi") {
+        const srcClip = (sourceTrack.midiClips ?? []).find(
+          (c) => c.id === clipId
+        );
+        if (!srcClip) return t;
+        const cloned = cloneMidiClipAt(srcClip, clampedStart, makeId);
+        clonedId = cloned.id;
+        return withUpdatedMidiClips(t, [...(t.midiClips ?? []), cloned]);
+      } else {
+        const srcClip = sourceTrack.audioClips.find((c) => c.id === clipId);
+        if (!srcClip) return t;
+        const cloned = cloneAudioClipAt(
+          srcClip,
+          clampedStart,
+          targetTrackId,
+          () => makeId("clip")
+        );
+        clonedId = cloned.id;
+        return { ...t, audioClips: [...t.audioClips, cloned] };
+      }
+    });
+
+    if (!clonedId) return;
+    syncSequencer(nextTracks);
+    const nextRef: SelectedClipRef = {
+      trackId: targetTrackId,
+      clipId: clonedId,
+      kind,
+    };
+    set({
+      past: pushPast(state),
+      future: [],
+      tracks: nextTracks,
+      selectedTrackId: targetTrackId,
+      selectedClips: [nextRef],
+      selectedClipId: clonedId,
+      isDirty: true,
+    });
+    get().showToast(`Cloned clip onto "${targetTrack.name}"`);
+  },
 
   addTrack: (preset: TrackPreset) => {
     const meta = TRACK_PRESETS[preset];
@@ -1088,6 +1921,9 @@ export const useDawStore = create<DawState>((set, get) => ({
           ? remaining[0]?.id ?? null
           : state.selectedTrackId;
       syncSequencer(remaining);
+      const nextSelectedClips = state.selectedClips.filter(
+        (c) => c.trackId !== trackId
+      );
       return {
         past: pushPast(state),
         future: [],
@@ -1095,6 +1931,8 @@ export const useDawStore = create<DawState>((set, get) => ({
         selectedTrackId: nextSelected,
         selectedNoteId: null,
         selectedNoteIds: [],
+        selectedClips: nextSelectedClips,
+        selectedClipId: nextSelectedClips[0]?.clipId ?? null,
         isDirty: true,
       };
     });
@@ -1458,7 +2296,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           sidechainDuck: effectiveTrackSidechainDuck(track) / 100,
           hallSend: (track.hallSend ?? 0) / 100,
           notes: midiActive
-            ? track.notes
+            ? getTrackPlayableNotes(track)
                 .filter(
                   (n) =>
                     !isDrumTrackForPitchFilter(track.preset, inst.isDrum) ||
@@ -1483,6 +2321,7 @@ export const useDawStore = create<DawState>((set, get) => ({
                   kind: ev.kind,
                 }))
               : [],
+          midiFadeRegions: buildTrackMidiFadeRegions(track),
           audioClips: audioActive
             ? track.audioClips.map((c) => ({
                 clipId: c.id,
@@ -1490,6 +2329,10 @@ export const useDawStore = create<DawState>((set, get) => ({
                 startBeat: c.startBeat,
                 trimStartSecs: c.trimStartSecs,
                 durationSecs: c.durationSecs,
+                loopTotalSecs: c.loopTotalSecs ?? null,
+                loopPhaseOffsetSecs: c.loopPhaseOffsetSecs ?? 0,
+                fadeInSecs: c.fadeInSecs ?? 0,
+                fadeOutSecs: c.fadeOutSecs ?? 0,
                 gain: 1.0,
                 trackBus: bus,
                 originalBpm: c.originalBpm ?? null,
@@ -1535,6 +2378,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       loopStartBeat: get().loopStartBeat,
       loopEndBeat: get().loopEndBeat,
       defaultSelectedTrackId: get().selectedTrackId,
+      markers: cloneMarkers(get().markers),
       tracks: cloneTracks(get().tracks),
     };
 
@@ -1984,15 +2828,17 @@ export const useDawStore = create<DawState>((set, get) => ({
         if (!firstAddedId) firstAddedId = midiTrack.id;
       }
 
-      syncSequencer(nextTracks);
+      const hydratedNextTracks = nextTracks.map(ensureTrackMidiClips);
+      syncSequencer(hydratedNextTracks);
 
       return {
         past: pushPast(state),
         future: [],
-        tracks: nextTracks,
+        tracks: hydratedNextTracks,
         selectedTrackId: firstAddedId ?? state.selectedTrackId,
         selectedNoteId: null,
         selectedClipId: null,
+        selectedClips: [],
         bpm: nextBpm,
         musicalKey: nextKey,
         projectName:
@@ -2175,7 +3021,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           firstCreatedName = insertedTracks[0].name;
         }
         const insertAt = sourceIdx >= 0 ? sourceIdx + 1 : nextTracks.length;
-        nextTracks.splice(insertAt, 0, ...insertedTracks);
+        nextTracks.splice(insertAt, 0, ...insertedTracks.map(ensureTrackMidiClips));
         syncSequencer(nextTracks);
 
         return {
@@ -2185,6 +3031,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           selectedTrackId: insertedTracks[0]?.id ?? state.selectedTrackId,
           selectedNoteId: null,
           selectedClipId: null,
+          selectedClips: [],
           isDirty: true,
         };
       });
@@ -2279,7 +3126,7 @@ export const useDawStore = create<DawState>((set, get) => ({
             sidechainDuck: 0,
             fx: { ...DEFAULT_FX, slots: [] },
           };
-          return {
+          return ensureTrackMidiClips({
             ...t,
             hybridSourceMode: "midi" as const,
             hybridInactiveSnapshot: prevAudioSnap,
@@ -2288,7 +3135,7 @@ export const useDawStore = create<DawState>((set, get) => ({
             hallSend: midiSnap.hallSend,
             sidechainDuck: midiSnap.sidechainDuck ?? 0,
             fx: midiSnap.fx,
-          };
+          });
         });
         syncSequencer(nextTracks);
         return {
@@ -2296,6 +3143,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           future: [],
           tracks: nextTracks,
           selectedClipId: null,
+          selectedClips: [],
           isDirty: true,
         };
       });
@@ -2379,7 +3227,7 @@ export const useDawStore = create<DawState>((set, get) => ({
             sidechainDuck: t.sidechainDuck ?? 0,
             fx: t.fx,
           };
-          return {
+          return ensureTrackMidiClips({
             ...t,
             preset: resolvedPreset,
             instrumentId: inst.id,
@@ -2406,7 +3254,7 @@ export const useDawStore = create<DawState>((set, get) => ({
               beat: ev.beat + clipStartBeat,
             })),
             fx: midiFx,
-          };
+          });
         });
         syncSequencer(nextTracks);
         return {
@@ -2414,6 +3262,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           future: [],
           tracks: nextTracks,
           selectedClipId: null,
+          selectedClips: [],
           isDirty: true,
         };
       });
@@ -2519,15 +3368,17 @@ export const useDawStore = create<DawState>((set, get) => ({
         if (!firstAddedId) firstAddedId = track.id;
       }
 
-      syncSequencer(nextTracks);
+      const hydratedNextTracks = nextTracks.map(ensureTrackMidiClips);
+      syncSequencer(hydratedNextTracks);
 
       return {
         past: pushPast(state),
         future: [],
-        tracks: nextTracks,
+        tracks: hydratedNextTracks,
         selectedTrackId: firstAddedId ?? state.selectedTrackId,
         selectedNoteId: null,
         selectedClipId: null,
+        selectedClips: [],
         bpm: nextBpm,
         projectName:
           (state.tracks.length === 0 || replacingBlank) && parsed.name
@@ -2560,7 +3411,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           name: t.name,
           isDrum,
           program: inst.program,
-          notes: t.notes
+          notes: getTrackPlayableNotes(t)
             .filter((n) => !isDrum || isDrumPitchAudible(t, n.pitch))
             .map((n) => ({
               pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
@@ -2662,6 +3513,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         tracks: nextTracks,
         selectedTrackId: target.id,
         selectedClipId: newClip.id,
+        selectedClips: [{ trackId: target.id, clipId: newClip.id, kind: "audio" }],
         isDirty: true,
       };
     });
@@ -2755,7 +3607,9 @@ export const useDawStore = create<DawState>((set, get) => ({
       });
 
       const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, notes: [...t.notes, ...newNotes] } : t
+        t.id === trackId
+          ? withReconciledTrackNotes(t, [...t.notes, ...newNotes])
+          : t
       );
       syncSequencer(nextTracks);
       return {
@@ -2819,7 +3673,7 @@ export const useDawStore = create<DawState>((set, get) => ({
     get().pushHistoryCheckpoint();
     set((state) => ({
       tracks: state.tracks.map((t) =>
-        t.id === trackId ? { ...t, notes: humanized } : t
+        t.id === trackId ? withReconciledTrackNotes(t, humanized) : t
       ),
       isDirty: true,
     }));
@@ -2840,12 +3694,12 @@ export const useDawStore = create<DawState>((set, get) => ({
       const snapped = snapBeat(newStartBeat, state.snapEnabled, maxBeats);
       const nextTracks = state.tracks.map((t) => {
         if (t.id !== trackId) return t;
-        return {
-          ...t,
-          notes: t.notes.map((n) =>
+        return withReconciledTrackNotes(
+          t,
+          t.notes.map((n) =>
             n.id === noteId ? { ...n, startBeat: snapped } : n
-          ),
-        };
+          )
+        );
       });
       if (syncNow || commitHistory) {
         syncSequencer(nextTracks);
@@ -2914,11 +3768,25 @@ export const useDawStore = create<DawState>((set, get) => ({
             const clampedTrim = Math.max(0, Math.min(maxTrim, nextTrimStartSecs));
             const maxDur = Math.max(0.1, c.totalDurationSecs - clampedTrim);
             const clampedDur = Math.max(0.1, Math.min(maxDur, nextDurationSecs));
+            const isLooped =
+              typeof c.loopTotalSecs === "number" &&
+              Number.isFinite(c.loopTotalSecs) &&
+              c.loopTotalSecs > c.durationSecs + 1e-5;
+            const nextTotal = isLooped ? c.loopTotalSecs! : clampedDur;
+            const fades = clampFadePair(
+              c.fadeInSecs ?? 0,
+              c.fadeOutSecs ?? 0,
+              nextTotal,
+              "out"
+            );
             return {
               ...c,
               startBeat: Math.max(0, nextStartBeat),
               trimStartSecs: clampedTrim,
               durationSecs: clampedDur,
+              loopTotalSecs: isLooped ? nextTotal : null,
+              fadeInSecs: fades.fadeIn,
+              fadeOutSecs: fades.fadeOut,
             };
           }),
         };
@@ -2937,13 +3805,16 @@ export const useDawStore = create<DawState>((set, get) => ({
           ? { ...t, audioClips: t.audioClips.filter((c) => c.id !== clipId) }
           : t
       );
+      const nextSel = state.selectedClips.filter(
+        (c) => !(c.trackId === trackId && c.clipId === clipId && c.kind === "audio")
+      );
       syncSequencer(nextTracks);
       return {
         past: pushPast(state),
         future: [],
         tracks: nextTracks,
-        selectedClipId:
-          state.selectedClipId === clipId ? null : state.selectedClipId,
+        selectedClips: nextSel,
+        selectedClipId: nextSel[0]?.clipId ?? null,
         isDirty: true,
       };
     });
@@ -3008,7 +3879,10 @@ export const useDawStore = create<DawState>((set, get) => ({
       if (!target || !isTrackMidiActive(target)) return state;
       const nextTracks = state.tracks.map((t) =>
         t.id === trackId
-          ? { ...t, notes: t.notes.filter((n) => n.id !== noteId) }
+          ? withReconciledTrackNotes(
+              t,
+              t.notes.filter((n) => n.id !== noteId)
+            )
           : t
       );
       const nextSelectedIds = state.selectedNoteIds.filter((id) => id !== noteId);
@@ -3039,7 +3913,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       const filteredNotes = target.notes.filter((n) => !toDelete.has(n.id));
       if (filteredNotes.length === target.notes.length) return state;
       const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, notes: filteredNotes } : t
+        t.id === trackId ? withReconciledTrackNotes(t, filteredNotes) : t
       );
       syncSequencer(nextTracks);
       return {
@@ -3060,7 +3934,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       if (!target || !isTrackMidiActive(target)) return state;
       committed = true;
       const nextTracks = state.tracks.map((t) =>
-        t.id === trackId ? { ...t, notes: nextNotes } : t
+        t.id === trackId ? withReconciledTrackNotes(t, nextNotes) : t
       );
       syncSequencer(nextTracks);
       const selectionPatch = options?.selectedNoteIds
@@ -3099,7 +3973,7 @@ export const useDawStore = create<DawState>((set, get) => ({
     const target = tracks.find((t) => t.id === trackId);
     if (!target || !isTrackMidiActive(target)) return;
     const previewTracks = tracks.map((t) =>
-      t.id === trackId ? { ...t, notes: draftNotes } : t
+      t.id === trackId ? withReconciledTrackNotes(t, draftNotes) : t
     );
     audioApi.syncSequencerNotes(buildScheduledNotes(previewTracks));
   },
@@ -3117,6 +3991,7 @@ export const useDawStore = create<DawState>((set, get) => ({
         selectedNoteId: null,
         selectedNoteIds: [],
         selectedClipId: null,
+        selectedClips: [],
         isDirty: true,
       };
     });
@@ -3131,10 +4006,12 @@ export const useDawStore = create<DawState>((set, get) => ({
     syncSequencer(previous.tracks);
     set({
       tracks: previous.tracks,
+      markers: previous.markers,
       selectedTrackId: previous.selectedTrackId,
       selectedNoteId: null,
       selectedNoteIds: [],
       selectedClipId: null,
+      selectedClips: [],
       bpm: previous.bpm,
       past: remainingPast,
       future: [currentSnap, ...state.future].slice(0, MAX_HISTORY),
@@ -3156,10 +4033,12 @@ export const useDawStore = create<DawState>((set, get) => ({
     syncSequencer(next.tracks);
     set({
       tracks: next.tracks,
+      markers: next.markers,
       selectedTrackId: next.selectedTrackId,
       selectedNoteId: null,
       selectedNoteIds: [],
       selectedClipId: null,
+      selectedClips: [],
       bpm: next.bpm,
       past: [...state.past, currentSnap].slice(-MAX_HISTORY),
       future: remainingFuture,

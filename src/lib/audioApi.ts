@@ -20,6 +20,7 @@ import type {
   MicLivePeaksEvent,
   MicMeterSnapshot,
   MicStatus,
+  MicStreamErrorEvent,
   MidiExportRequest,
   MidiExportResult,
   MixdownRequest,
@@ -264,6 +265,15 @@ export const audioApi = {
     return advanceBrowserClock();
   },
 
+  metronomeClick(beatIndex: number): void {
+    if (isTauriRuntime()) {
+      void invoke("audio_metronome_click", { beatIndex });
+    } else {
+      // Browser preview fallback click
+      browserNoteOn(9, beatIndex % 4 === 0 ? 76 : 77, 100, true);
+    }
+  },
+
   async setLoop(
     enabled: boolean,
     startBeat: number,
@@ -462,7 +472,7 @@ export const audioApi = {
 
   async listMicDevices(): Promise<AudioInputDevice[]> {
     if (isTauriRuntime()) {
-      return invoke<AudioInputDevice[]>("mic_list_devices");
+      return invoke<AudioInputDevice[]>("list_input_devices");
     }
     return [
       {
@@ -490,9 +500,17 @@ export const audioApi = {
     };
   },
 
-  setMicSettings(gain: number, monitorEnabled: boolean): void {
+  setMicSettings(
+    gain: number,
+    monitorEnabled: boolean,
+    monitorBus?: number | null
+  ): void {
     if (isTauriRuntime()) {
-      void invoke("mic_set_settings", { gain, monitorEnabled });
+      void invoke("mic_set_settings", {
+        gain,
+        monitorEnabled,
+        monitorBus: monitorBus ?? null,
+      });
     }
   },
 
@@ -515,20 +533,22 @@ export const audioApi = {
 
   async startMicRecording(
     trackId: string,
-    startBeat: number
+    startBeat: number,
+    projectDir?: string | null
   ): Promise<ActiveRecordingInfo> {
     if (isTauriRuntime()) {
       return invoke<ActiveRecordingInfo>("mic_start_recording", {
         trackId,
         startBeat,
+        projectDir: projectDir ?? null,
       });
     }
     return {
       clipId: `clip-preview-${Date.now()}`,
       trackId,
       startBeat,
-      filePath: "audio/preview-take.wav",
-      fileName: "preview-take.wav",
+      filePath: "audio/rec_preview.wav",
+      fileName: "rec_preview.wav",
       sampleRate: 48000,
     };
   },
@@ -557,6 +577,28 @@ export const audioApi = {
   ): Promise<UnlistenFn> {
     if (isTauriRuntime()) {
       return listen<MicLivePeaksEvent>("mic-live-peaks", (e) => {
+        handler(e.payload);
+      });
+    }
+    return () => {};
+  },
+
+  async onMicMeter(
+    handler: (snap: MicMeterSnapshot) => void
+  ): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<MicMeterSnapshot>("mic-meter", (e) => {
+        handler(e.payload);
+      });
+    }
+    return () => {};
+  },
+
+  async onMicStreamError(
+    handler: (ev: MicStreamErrorEvent) => void
+  ): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<MicStreamErrorEvent>("mic-stream-error", (e) => {
         handler(e.payload);
       });
     }

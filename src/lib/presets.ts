@@ -69,7 +69,7 @@ export const TRACK_PRESETS: Record<TrackPreset, PresetMeta> = {
   mic: {
     preset: "mic",
     label: "Mic",
-    subtitle: "Vocals & live recording",
+    subtitle: "Vocals, mic & direct guitar",
     color: "#FB7185",
     tint: "rgba(251, 113, 133, 0.16)",
     defaultInstrumentId: "gm-piano-grand",
@@ -117,9 +117,9 @@ export const DEFAULT_FX: FxParams = {
 };
 
 export const DEFAULT_MIC: MicSettings = {
-  armed: true,
+  armed: false,
   monitor: false,
-  countIn: false,
+  countIn: true,
   gain: 75,
   inputDevice: null,
   latencyOffsetMs: 0,

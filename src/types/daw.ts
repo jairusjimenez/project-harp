@@ -224,6 +224,17 @@ export interface MicLivePeaksEvent {
   durationSecs: number;
 }
 
+export interface MicStreamErrorEvent {
+  message: string;
+  wasRecording: boolean;
+}
+
+export interface CountInState {
+  active: boolean;
+  countdown: number; // 4, 3, 2, 1
+  trackName: string;
+}
+
 export interface ScheduledAudioClipInput {
   clipId?: string;
   filePath: string;

@@ -57,6 +57,14 @@ import { liveRecordingBuffer } from "../lib/liveRecordingBuffer";
 import { playbackClock } from "../lib/playbackClock";
 import { DEFAULT_FX, DEFAULT_MIC, TRACK_PRESETS } from "../lib/presets";
 import {
+  canTrackRecordAudio,
+  clampInputLatencyOffsetMs,
+  computeCountInBeatDurationMs,
+  computeEffectiveLatencyShiftMs,
+  DEFAULT_INPUT_LATENCY_OFFSET_MS,
+  findArmedAudioTrack,
+} from "../lib/recording";
+import {
   clearTrackActiveContent,
   effectiveTrackSidechainDuck,
   formatHybridDisplayScore,
@@ -82,6 +90,7 @@ import type {
   AutomationTarget,
   AutomationViewMode,
   ChordMode,
+  CountInState,
   FxEffectType,
   FxLibraryItem,
   FxParams,
@@ -230,6 +239,10 @@ interface DawState {
   soundfont: SoundFontStatus;
   soundfontPresets: SoundFontPresetInfo[];
   micDevices: AudioInputDevice[];
+  activeInputDevice: string | null;
+  countInEnabled: boolean;
+  inputLatencyOffsetMs: number;
+  countInState: CountInState | null;
   liveRecording: LiveRecordingClip | null;
   toastMessage: string | null;
   activeDockTab: DockTab;
@@ -245,6 +258,11 @@ interface DawState {
   togglePlay: () => Promise<void>;
   stopTransport: () => Promise<void>;
   toggleRecord: () => void;
+  cancelCountIn: () => void;
+  setCountInEnabled: (enabled: boolean) => void;
+  setInputLatencyOffsetMs: (ms: number) => void;
+  selectGlobalInputDevice: (deviceName: string | null) => Promise<void>;
+  toggleArmTrack: (trackId: string) => void;
   toggleMetronome: () => Promise<void>;
   setLoopRegion: (
     enabled: boolean,
@@ -749,18 +767,71 @@ function syncSequencer(tracks: Track[]): void {
   syncAllTrackMix(tracks);
 }
 
-function findArmedMicTrack(
+function syncActiveMonitorRouting(
   tracks: Track[],
   selectedTrackId: string | null
-): Track | null {
-  const selected = tracks.find((t) => t.id === selectedTrackId);
-  if (selected && selected.preset === "mic" && selected.mic.armed) {
-    return selected;
+): void {
+  const armed = findArmedAudioTrack(tracks, selectedTrackId);
+  const monitored =
+    armed && armed.mic.monitor
+      ? armed
+      : tracks.find((t) => canTrackRecordAudio(t) && t.mic.monitor) ?? armed;
+  if (monitored) {
+    audioApi.setMicSettings(
+      monitored.mic.gain,
+      monitored.mic.monitor,
+      monitored.mic.monitor ? monitored.midiChannel : null
+    );
+  } else {
+    audioApi.setMicSettings(75, false, null);
   }
-  return tracks.find((t) => t.preset === "mic" && t.mic.armed) ?? null;
+}
+
+const COUNT_IN_STORAGE_KEY = "harp:countInEnabled";
+const INPUT_LATENCY_STORAGE_KEY = "harp:inputLatencyOffsetMs";
+
+function loadCountInEnabled(): boolean {
+  try {
+    if (typeof window === "undefined") return true;
+    const raw = window.localStorage.getItem(COUNT_IN_STORAGE_KEY);
+    if (raw === null) return true;
+    return raw === "true";
+  } catch {
+    return true;
+  }
+}
+
+function loadInputLatencyOffsetMs(): number {
+  try {
+    if (typeof window === "undefined") return DEFAULT_INPUT_LATENCY_OFFSET_MS;
+    const raw = window.localStorage.getItem(INPUT_LATENCY_STORAGE_KEY);
+    if (raw === null) return DEFAULT_INPUT_LATENCY_OFFSET_MS;
+    return clampInputLatencyOffsetMs(Number(raw));
+  } catch {
+    return DEFAULT_INPUT_LATENCY_OFFSET_MS;
+  }
 }
 
 let livePeaksListenerReady = false;
+let countInGeneration = 0;
+let countInTimerId: number | null = null;
+
+function clearCountInTimer(): void {
+  if (countInTimerId !== null) {
+    window.clearTimeout(countInTimerId);
+    countInTimerId = null;
+  }
+}
+
+function waitCountInMs(ms: number, gen: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    clearCountInTimer();
+    countInTimerId = window.setTimeout(() => {
+      countInTimerId = null;
+      resolve(countInGeneration === gen);
+    }, Math.max(50, ms));
+  });
+}
 
 function pickNextChannel(tracks: Track[]): number {
   const used = new Set(tracks.map((t) => t.midiChannel));
@@ -868,6 +939,8 @@ async function applyHydratedProject(
       ? project.defaultSelectedTrackId
       : hydratedTracks[0]?.id ?? null;
 
+  syncActiveMonitorRouting(hydratedTracks, selectedTrackId);
+
   set({
     tracks: hydratedTracks,
     markers: hydratedMarkers,
@@ -937,6 +1010,10 @@ export const useDawStore = create<DawState>((set, get) => ({
   },
   soundfontPresets: [],
   micDevices: [],
+  activeInputDevice: null,
+  countInEnabled: loadCountInEnabled(),
+  inputLatencyOffsetMs: loadInputLatencyOffsetMs(),
+  countInState: null,
   liveRecording: null,
   toastMessage: null,
   missingSfzPackIds: [],
@@ -989,20 +1066,121 @@ export const useDawStore = create<DawState>((set, get) => ({
       void audioApi.onMicLivePeaks((ev) => {
         get().appendLiveRecordingPeaks(ev);
       });
+      void audioApi.onMicStreamError((ev) => {
+        liveRecordingBuffer.clear();
+        if (ev.wasRecording) {
+          countInGeneration += 1;
+          clearCountInTimer();
+          set({
+            liveRecording: null,
+            isRecording: false,
+            countInState: null,
+          });
+        }
+        get().showToast(ev.message);
+        void get().refreshMicDevices();
+      });
     }
   },
 
+  cancelCountIn: () => {
+    if (!get().countInState) return;
+    countInGeneration += 1;
+    clearCountInTimer();
+    set({ countInState: null, isRecording: false });
+  },
+
+  setCountInEnabled: (enabled: boolean) => {
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(COUNT_IN_STORAGE_KEY, String(enabled));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    set({ countInEnabled: enabled });
+  },
+
+  setInputLatencyOffsetMs: (ms: number) => {
+    const clamped = clampInputLatencyOffsetMs(ms);
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(INPUT_LATENCY_STORAGE_KEY, String(clamped));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    set({ inputLatencyOffsetMs: clamped });
+  },
+
+  selectGlobalInputDevice: async (deviceName: string | null) => {
+    set({ activeInputDevice: deviceName });
+    try {
+      const status = await audioApi.selectMicDevice(deviceName);
+      if (status.error) {
+        get().showToast(status.error);
+      } else if (status.activeDevice) {
+        set((state) => ({
+          activeInputDevice: deviceName,
+          tracks: state.tracks.map((t) =>
+            canTrackRecordAudio(t) && t.mic.armed
+              ? { ...t, mic: { ...t.mic, inputDevice: deviceName } }
+              : t
+          ),
+        }));
+        get().showToast(`Input switched to ${status.activeDevice}`);
+      }
+    } catch (err) {
+      get().showToast(`Failed to switch input: ${String(err)}`);
+    }
+  },
+
+  toggleArmTrack: (trackId: string) => {
+    const state = get();
+    const target = state.tracks.find((t) => t.id === trackId);
+    if (!target || !canTrackRecordAudio(target)) return;
+    const nextArmed = !target.mic.armed;
+    const nextTracks = state.tracks.map((t) => {
+      if (t.id === trackId) {
+        return {
+          ...t,
+          mic: {
+            ...t.mic,
+            armed: nextArmed,
+            monitor: nextArmed ? t.mic.monitor : false,
+          },
+        };
+      }
+      if (nextArmed && t.mic.armed) {
+        return {
+          ...t,
+          mic: { ...t.mic, armed: false, monitor: false },
+        };
+      }
+      return t;
+    });
+    set({ tracks: nextTracks, selectedTrackId: trackId });
+    syncActiveMonitorRouting(nextTracks, trackId);
+  },
+
   togglePlay: async () => {
+    if (get().countInState) {
+      get().cancelCountIn();
+      return;
+    }
     const currentlyPlaying = get().isPlaying;
     if (currentlyPlaying && get().liveRecording) {
       const live = get().liveRecording!;
       const track = get().tracks.find((t) => t.id === live.trackId);
-      const offsetMs = track?.mic.latencyOffsetMs ?? 0;
+      const effectiveShiftMs = computeEffectiveLatencyShiftMs(
+        get().inputLatencyOffsetMs,
+        track?.mic.latencyOffsetMs ?? 0
+      );
       const bpm = get().bpm;
       liveRecordingBuffer.clear();
       set({ liveRecording: null, isRecording: false });
       try {
-        const finalized = await audioApi.stopMicRecording(offsetMs, bpm);
+        const finalized = await audioApi.stopMicRecording(effectiveShiftMs, bpm);
         if (finalized) {
           set((state) => {
             const nextTracks = state.tracks.map((t) =>
@@ -1036,7 +1214,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           get().showToast(`Saved ${finalized.name}.wav to audio/`);
         }
       } catch (err) {
-        get().showToast(`Mic recording stop error: ${String(err)}`);
+        get().showToast(`Recording stop error: ${String(err)}`);
       }
     }
 
@@ -1052,15 +1230,21 @@ export const useDawStore = create<DawState>((set, get) => ({
   },
 
   stopTransport: async () => {
+    if (get().countInState) {
+      get().cancelCountIn();
+    }
     if (get().liveRecording) {
       const live = get().liveRecording!;
       const track = get().tracks.find((t) => t.id === live.trackId);
-      const offsetMs = track?.mic.latencyOffsetMs ?? 0;
+      const effectiveShiftMs = computeEffectiveLatencyShiftMs(
+        get().inputLatencyOffsetMs,
+        track?.mic.latencyOffsetMs ?? 0
+      );
       const bpm = get().bpm;
       liveRecordingBuffer.clear();
       set({ liveRecording: null });
       try {
-        const finalized = await audioApi.stopMicRecording(offsetMs, bpm);
+        const finalized = await audioApi.stopMicRecording(effectiveShiftMs, bpm);
         if (finalized) {
           set((state) => {
             const nextTracks = state.tracks.map((t) =>
@@ -1094,7 +1278,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           get().showToast(`Saved ${finalized.name}.wav to audio/`);
         }
       } catch (err) {
-        get().showToast(`Mic recording stop error: ${String(err)}`);
+        get().showToast(`Recording stop error: ${String(err)}`);
       }
     }
 
@@ -1103,27 +1287,75 @@ export const useDawStore = create<DawState>((set, get) => ({
     set({
       isPlaying: false,
       isRecording: false,
+      countInState: null,
       audioBackend: snap.audioBackend,
     });
   },
 
   toggleRecord: () => {
+    if (get().countInState) {
+      get().cancelCountIn();
+      return;
+    }
+
     const nextRecording = !get().isRecording;
     set({ isRecording: nextRecording });
 
     if (nextRecording) {
-      const armedMic = findArmedMicTrack(get().tracks, get().selectedTrackId);
+      const armedAudio = findArmedAudioTrack(
+        get().tracks,
+        get().selectedTrackId
+      );
       const startRecordFlow = async () => {
-        if (!get().isPlaying) {
-          await get().togglePlay();
+        if (armedAudio && get().countInEnabled && !get().isPlaying) {
+          countInGeneration += 1;
+          const myGen = countInGeneration;
+          for (let step = 0; step < 4; step++) {
+            if (countInGeneration !== myGen) return;
+            set({
+              countInState: {
+                active: true,
+                countdown: 4 - step,
+                trackName: armedAudio.name,
+              },
+            });
+            audioApi.metronomeClick(step);
+            const stillValid = await waitCountInMs(
+              computeCountInBeatDurationMs(get().bpm),
+              myGen
+            );
+            if (!stillValid) return;
+          }
+          if (countInGeneration !== myGen) return;
+          set({ countInState: null });
         }
-        if (armedMic && !get().liveRecording) {
-          audioApi.setMicSettings(armedMic.mic.gain, armedMic.mic.monitor);
+
+        if (!get().isPlaying) {
+          const snap = await audioApi.play();
+          playbackClock.applySnapshot(snap);
+          set({
+            isPlaying: snap.isPlaying,
+            audioBackend: snap.audioBackend,
+            soundfont: snap.soundfont,
+          });
+        }
+
+        const currentArmed = findArmedAudioTrack(
+          get().tracks,
+          get().selectedTrackId
+        );
+        if (currentArmed && get().isRecording && !get().liveRecording) {
+          audioApi.setMicSettings(
+            currentArmed.mic.gain,
+            currentArmed.mic.monitor,
+            currentArmed.mic.monitor ? currentArmed.midiChannel : null
+          );
           const startBeat = playbackClock.getBeat();
           try {
             const info = await audioApi.startMicRecording(
-              armedMic.id,
-              startBeat
+              currentArmed.id,
+              startBeat,
+              get().projectDir
             );
             liveRecordingBuffer.reset(info.clipId);
             set({
@@ -1137,6 +1369,7 @@ export const useDawStore = create<DawState>((set, get) => ({
               },
             });
           } catch (err) {
+            set({ isRecording: false });
             get().showToast(`Microphone error: ${String(err)}`);
           }
         }
@@ -1145,12 +1378,15 @@ export const useDawStore = create<DawState>((set, get) => ({
     } else if (get().liveRecording) {
       const live = get().liveRecording!;
       const track = get().tracks.find((t) => t.id === live.trackId);
-      const offsetMs = track?.mic.latencyOffsetMs ?? 0;
+      const effectiveShiftMs = computeEffectiveLatencyShiftMs(
+        get().inputLatencyOffsetMs,
+        track?.mic.latencyOffsetMs ?? 0
+      );
       const bpm = get().bpm;
       liveRecordingBuffer.clear();
       set({ liveRecording: null });
       void audioApi
-        .stopMicRecording(offsetMs, bpm)
+        .stopMicRecording(effectiveShiftMs, bpm)
         .then((finalized) => {
           if (!finalized) return;
           set((state) => {
@@ -1185,7 +1421,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           get().showToast(`Saved ${finalized.name}.wav to audio/`);
         })
         .catch((err) => {
-          get().showToast(`Mic recording stop error: ${String(err)}`);
+          get().showToast(`Recording stop error: ${String(err)}`);
         });
     }
   },
@@ -1997,10 +2233,25 @@ export const useDawStore = create<DawState>((set, get) => ({
         notes: [],
         audioClips: [],
         fx: { ...DEFAULT_FX },
-        mic: { ...DEFAULT_MIC },
+        mic: {
+          ...DEFAULT_MIC,
+          armed: preset === "mic",
+          inputDevice: state.activeInputDevice,
+        },
       };
-      const nextTracks = [...state.tracks, newTrack];
+      const existingTracks =
+        preset === "mic"
+          ? state.tracks.map((t) =>
+              t.mic.armed
+                ? { ...t, mic: { ...t.mic, armed: false, monitor: false } }
+                : t
+            )
+          : state.tracks;
+      const nextTracks = [...existingTracks, newTrack];
       syncSequencer(nextTracks);
+      if (preset === "mic") {
+        syncActiveMonitorRouting(nextTracks, newTrack.id);
+      }
       return {
         past: pushPast(state),
         future: [],
@@ -2021,6 +2272,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           ? remaining[0]?.id ?? null
           : state.selectedTrackId;
       syncSequencer(remaining);
+      syncActiveMonitorRouting(remaining, nextSelected);
       const nextSelectedClips = state.selectedClips.filter(
         (c) => c.trackId !== trackId
       );
@@ -3779,13 +4031,27 @@ export const useDawStore = create<DawState>((set, get) => ({
 
   updateTrackMic: (trackId: string, patch: Partial<MicSettings>) => {
     set((state) => ({
-      tracks: state.tracks.map((t) =>
-        t.id === trackId ? { ...t, mic: { ...t.mic, ...patch } } : t
-      ),
+      tracks: state.tracks.map((t) => {
+        if (t.id === trackId) {
+          return { ...t, mic: { ...t.mic, ...patch } };
+        }
+        // Single-arm & single-monitor safety when arming or enabling monitor on another track
+        if (patch.armed === true && t.mic.armed) {
+          return { ...t, mic: { ...t.mic, armed: false, monitor: false } };
+        }
+        if (patch.monitor === true && t.mic.monitor) {
+          return { ...t, mic: { ...t.mic, monitor: false } };
+        }
+        return t;
+      }),
     }));
-    const updated = get().tracks.find((t) => t.id === trackId);
-    if (updated && (patch.gain !== undefined || patch.monitor !== undefined)) {
-      audioApi.setMicSettings(updated.mic.gain, updated.mic.monitor);
+    const st = get();
+    if (
+      patch.gain !== undefined ||
+      patch.monitor !== undefined ||
+      patch.armed !== undefined
+    ) {
+      syncActiveMonitorRouting(st.tracks, st.selectedTrackId);
     }
   },
 

@@ -4,7 +4,7 @@
 
 **A beginner-friendly, zero-clutter desktop beat-making studio built with Tauri v2, 100% pure Rust audio, and React.**
 
-[![Version](https://img.shields.io/badge/version-1.8.0-38BDF8?style=for-the-badge)](https://github.com/jairusjimenez/project-harp)
+[![Version](https://img.shields.io/badge/version-1.9.0-38BDF8?style=for-the-badge)](https://github.com/jairusjimenez/project-harp)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-FFC131?style=for-the-badge&logo=tauri&logoColor=121418)](https://v2.tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-Audio%20DSP-F97316?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![React 19](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61DAFB?style=for-the-badge&logo=react&logoColor=121418)](https://react.dev/)
@@ -25,8 +25,8 @@
 **Project Harp** is a lightweight, low-latency Digital Audio Workstation (DAW) designed so anyone can start making beats in seconds using just a computer keyboard, mouse, or microphone.
 
 Everything lives in a clean **3-zone dark hardware-console layout**:
-1. **Top Transport Bar** — Play/Pause, Stop, Record, Metronome, BPM with `×2` / `÷2` quick-adjust, detected Musical Key, Master Volume & live level meter, Templates, Song Importer, Save/Open Project, and MP3 Export.
-2. **Center Multi-Track Timeline** — Color-coded tracks, **Song Section Markers**, 60 fps canvas grid with snap-to-grid & looping, **MIDI & Audio Clip Loop-Dragging**, one-key clip splitting (`S`), visual equal-power **Fade-In / Fade-Out Handles**, and per-track Volume, Pan, Mute, Solo, and Instrument pickers.
+1. **Top Transport Bar** — Play/Pause, Stop, Record, **4-Beat Count-In** toggle, **Audio Input Device** picker with live peak meter, Metronome, BPM with `×2` / `÷2` quick-adjust, detected Musical Key, Master Volume & live level meter, Templates, Song Importer, Save/Open Project, and MP3 Export.
+2. **Center Multi-Track Timeline** — Color-coded tracks, **Song Section Markers**, 60 fps canvas grid with snap-to-grid & looping, **Volume & Filter Automation Curve Overlays**, **MIDI & Audio Clip Loop-Dragging**, one-key clip splitting (`S`), visual equal-power **Fade-In / Fade-Out Handles**, and per-track Arm Record, Live Monitor, Automation, Volume, Pan, Mute, Solo, and Instrument pickers.
 3. **Bottom Context-Aware Dock** — Resizable dock that switches between a playable Melodic Keyboard, **16-Step Drum Sequencer**, 12-pad Drum Machine, **60fps Piano Roll MIDI Editor**, Mic Recording Strip, Modular FX Rack, Video/Audio Clip Extractor, FX Library, and SoundFont/SFZ Plugin Manager.
 
 ---
@@ -51,6 +51,14 @@ Everything lives in a clean **3-zone dark hardware-console layout**:
 
 ## 🚀 Key Features
 
+- **Simple Automation Curves (Volume & Filter Cutoff)** — Sculpt fade-ins, ducking, and dramatic low-pass beat drops directly on any timeline track with full Undo/Redo and backward-compatible `project.json` persistence:
+  - **Two Beginner-Friendly Targets:** Toggle each track header's **Automation** menu between `Off`, **Volume** (`0%–125%` gain with live dB tooltips), and **Filter Cutoff** (`120 Hz` muffled → `20 kHz` wide-open log-mapped LPF, bit-exact bypassed at `100%`).
+  - **Direct Timeline Drawing & Starter Curves:** Click the overlay line to add points, drag points with grid snapping (`Alt` to free-drag, non-destructive sweeping past neighbors), right-click or double-click to delete, or apply 3 one-click starter presets (*Fade In (2 Bars)*, *Fade Out (2 Bars)*, *Filter Sweep Drop*).
+  - **Lock-Free RT DSP & Export Parity:** Diff-synced lock-free automation lanes (`Arc<Vec<AutomationPoint>>` via `rtrb` with deferred heap drops) smoothly interpolate per-block in `cpal` playback with zero zipper noise and render identically during offline FFmpeg MP3 export.
+- **Live Mic & Direct Guitar Recording (WASAPI)** — Capture vocals, acoustic instruments, or direct electric guitar from built-in mics, USB mics, and audio interfaces (`F32`/`I16`/`I32`/`F64`) straight onto any Audio track (including Audio-mode Smart Hybrid tracks):
+  - **FX-Bus Live Input Monitoring:** Arm any audio track with the red **Mic** button and optionally enable **Live Monitor** (off by default with a headphones feedback reminder) to route your live input through that track's full Rust FX Rack (e.g., `GuitarAmp` + `Hall Reverb`) while playing.
+  - **4-Beat Count-In & Growing Live Clip:** Toggle **4-Beat Count-In** in the Top Transport Bar for a metronome countdown with a clear `4... 3... 2... 1...` visual overlay (`Esc` to cancel), followed by a growing red live waveform clip streamed via a lock-free ring buffer to `<project_dir>/audio/rec_<timestamp>.wav`.
+  - **Tight Grid Alignment & Unplug Recovery:** Automatically shifts finished takes by a configurable **Input Latency Offset** (`15 ms` default, `0–200 ms` in Settings), captures the post-reopen live transport beat, pushes clips to Undo/Redo, and recovers cleanly if a device is missing, denied, or unplugged mid-recording (removing corrupted partial `.wav` files with a clear toast).
 - **Timeline Arrangement & Clip Editing Tools** — Turn any 4-bar loop into a full song structure right on the Center Timeline with full Undo/Redo and backward-compatible `project.json` persistence:
   - **Song Section Markers:** Slim top marker lane with `+ Marker` / double-click ruler placement, 6 color-coded presets (*Intro*, *Verse*, *Pre-Chorus*, *Chorus*, *Bridge*, *Outro*) + custom names/colors, one-click playhead jump, bar-snapped drag repositioning, and right-click rename/recolor/delete.
   - **Effortless MIDI & Audio Clip Loop-Dragging:** Drag any clip's upper-right loop handle to repeat seamlessly across the timeline with vertical iteration notch lines and zero duplicated raw audio on disk (split/cloned BPM-synced audio clips share a single path-keyed `.cache/*.wav` stretch render); use lower-left/right handles for non-destructive trimming and `Alt` during move drags to bypass grid snap.
@@ -69,12 +77,11 @@ Everything lives in a clean **3-zone dark hardware-console layout**:
   - **Full MIDI Mode (100% Editable):** Stem-guided pure-MIDI conversion combining Demucs, YourMT3+, Basic Pitch (ONNX) guitar fusion, discrete electric & 808 sub-bass pitch tracking, sub-band reinforced drum transcription, transient-aware legato note merging, universal pitch-bend sanitization, distorted-guitar brass-bleed suppression, and reference-matched editable Auto-Mix FX chains.
 - **Expressive Realism & 1-Click Track Humanization** — Velocity-responsive SFZ filter and dynamics modeling, expressive strings/brass vibrato, subtle anti-machine-gun timing/pitch variation, kick sidechain ducking, and a per-track **Humanize** button directly on each Timeline track header.
 - **Playable QWERTY & Touch Instruments** — 12-pad drum machine and 1.5-octave melodic keyboard with **Strum**, **1-Key Chords**, **Octave Shift**, **Scale-Key Highlighting**, and fully customizable **Keybinds** (with smart conflict detection and JSON import/export).
-- **Microphone Recording (WASAPI)** — One-click mic selector, live green/yellow/red input meter, safe **Live Monitor** toggle (off by default), latency offset compensation, and real-time waveform rendering directly on the timeline.
 - **Modular Per-Track FX Rack, Shared Concert Hall & Studio Master Bus (Pure Rust DSP)** — Stackable, reorderable per-track effects (**3-Band EQ**, lush **FDN/Dattorro Hall Reverb**, **Delay**, **Ping-Pong Delay (BPM-synced)**, **Compressor ("Punch")**, multi-stage tube **Guitar Amp + 4×12 Cabinet Simulator**, **Lo-Fi / Bitcrusher**, **Tape Wobble**, **Chorus**, **Phaser / Flanger**, **Pitch Shifter**, **Stereo Widener**) + beginner FX presets, plus a **Shared Concert Hall Reverb Bus** and real-time & offline **Studio Master Bus** (bus glue compressor, analog warmth, sub-mono/stereo width, transparent soft limiter).
 - **Pitch-Preserving Time-Stretching & Lean Disk Storage** — BPM-synced audio clips stay locked to the grid when you change tempo (`timestretch`), backed by a 2-tier RAM + 16-bit `.cache/` disk cache (`blake3` + `hound` + `rayon`) with a **250 MiB LRU cap**, **Mono 16-bit FLAC** persistence for imported stems, and automatic orphan/temp cleanup on startup and project save.
 - **Real-Time Audio Safety & Clean Subprocess Lifecycle** — Lock-free, allocation-free `cpal` audio and mic callbacks with `NaN`/denormal protection, bounded SFZ/ZIP decompression safeguards, hardened Tauri v2 CSP/capabilities, and timeout + process-tree teardown for FFmpeg, `yt-dlp`, and AI workers so cancelling or closing the app leaves zero zombie processes.
 - **Video/Audio Clip Extractor & FX Library** — Extract audio from `.mp4`/`.mov`/`.mkv`/`.mp3`/`.wav` via FFmpeg, trim with interactive handles, preview, and drop straight onto the timeline.
-- **Offline MP3 Export & Folder Projects** — Render full multi-track mixdowns (respecting mixer levels, panning, mute/solo, time-stretch, FX chains, and Master Bus) to high-quality MP3, and save/load self-contained project folders (`project.json` + `audio/`).
+- **Offline MP3 Export & Folder Projects** — Render full multi-track mixdowns (respecting mixer levels, panning, mute/solo, automation curves, time-stretch, FX chains, and Master Bus) to high-quality MP3, and save/load self-contained project folders (`project.json` + `audio/`).
 
 ---
 

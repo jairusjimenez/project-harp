@@ -4058,6 +4058,7 @@ export const useDawStore = create<DawState>((set, get) => ({
 
   selectMicDevice: async (trackId: string, deviceName: string | null) => {
     set((state) => ({
+      activeInputDevice: deviceName,
       tracks: state.tracks.map((t) =>
         t.id === trackId
           ? { ...t, mic: { ...t.mic, inputDevice: deviceName } }

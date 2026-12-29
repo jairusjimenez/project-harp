@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import {
   AUTOMATION_PRESETS,
+  getTrackAutomationIndicatorColor,
   hasTrackAutomation,
 } from "../../lib/automation";
 import { normalizeFxParams } from "../../lib/fxCatalog";
@@ -224,7 +225,7 @@ export const TrackHeader = memo(function TrackHeader({
     track.hybridSourceMode === "audio" || track.hybridSourceMode === "midi";
   const isInstrumentTrack = isTrackMidiActive(track);
   const canArmAudio = canTrackRecordAudio(track);
-  const trackHasAnyAutomation = hasTrackAutomation(track);
+  const trackAutomationDotColor = getTrackAutomationIndicatorColor(track);
   const trackHasVolAutomation = hasTrackAutomation(track, "volume");
   const trackHasFilterAutomation = hasTrackAutomation(track, "filterCutoff");
   const normalizedFx = normalizeFxParams(track.fx);
@@ -452,8 +453,11 @@ export const TrackHeader = memo(function TrackHeader({
             }`}
           >
             <Activity className="w-3.5 h-3.5" />
-            {trackHasAnyAutomation && automationView === "off" && (
-              <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-[#34D399]" />
+            {trackAutomationDotColor && automationView === "off" && (
+              <span
+                className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full"
+                style={{ backgroundColor: trackAutomationDotColor }}
+              />
             )}
           </button>
 

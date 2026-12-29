@@ -359,13 +359,16 @@ impl MicEngine {
         }
     }
 
-    pub fn start_recording(
+    pub fn start_recording<F>(
         &self,
         track_id: String,
-        start_beat: f64,
         audio_dir: PathBuf,
         app: AppHandle,
-    ) -> Result<ActiveRecordingInfo, String> {
+        resolve_start_beat: F,
+    ) -> Result<ActiveRecordingInfo, String>
+    where
+        F: FnOnce() -> f64,
+    {
         // Ensure a mic stream is open (try system default if not already open).
         let is_open = self.status.lock().map(|s| s.is_open).unwrap_or(false);
         if !is_open {
@@ -422,6 +425,14 @@ impl MicEngine {
                 )
             })
             .map_err(|e| format!("Failed to spawn WAV writer thread: {e}"))?;
+
+        // Capture the live transport beat right as the recorder attaches (after any device reopen).
+        let raw_start_beat = resolve_start_beat();
+        let start_beat = if raw_start_beat.is_finite() {
+            raw_start_beat.max(0.0)
+        } else {
+            0.0
+        };
 
         self.shared.is_recording.store(true, Ordering::Release);
         if let Ok(tx) = self.host_tx.lock() {

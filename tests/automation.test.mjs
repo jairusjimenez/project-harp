@@ -113,3 +113,41 @@ test("moveAutomationPointFromBaseline sweeps past neighbor at exact snapped beat
   assert.equal(pastNeighbor.points[0].value, 0.8);
   assert.equal(pastNeighbor.points[1].value, 0.6);
 });
+
+test("buildAutomationPreset fade_out_2_bars clamps short clips (< 8 beats) to 0..clipEndBeat", () => {
+  const short4 = auto.buildAutomationPreset("fade_out_2_bars", 4, 4);
+  assert.equal(short4.target, "volume");
+  assert.deepEqual(short4.points, [
+    { beat: 0, value: 1.0 },
+    { beat: 2, value: 0.45 },
+    { beat: 4, value: 0 },
+  ]);
+
+  const short6 = auto.buildAutomationPreset("fade_out_2_bars", 8, 6);
+  assert.deepEqual(short6.points, [
+    { beat: 0, value: 1.0 },
+    { beat: 3, value: 0.45 },
+    { beat: 6, value: 0 },
+  ]);
+});
+
+test("getTrackAutomationIndicatorColor tints filter-only tracks sky-blue and volume tracks emerald", () => {
+  assert.equal(
+    auto.getTrackAutomationIndicatorColor({ automationLanes: [] }),
+    null
+  );
+  assert.equal(
+    auto.getTrackAutomationIndicatorColor({
+      automationLanes: [
+        { target: "filterCutoff", points: [{ beat: 0, value: 0.5 }] },
+      ],
+    }),
+    "#38BDF8"
+  );
+  assert.equal(
+    auto.getTrackAutomationIndicatorColor({
+      automationLanes: [{ target: "volume", points: [{ beat: 0, value: 0.8 }] }],
+    }),
+    "#34D399"
+  );
+});

@@ -299,17 +299,27 @@ export function buildAutomationPreset(
   }
 
   if (presetId === "fade_out_2_bars") {
-    const end =
-      clipEndBeat !== undefined && Number.isFinite(clipEndBeat) && clipEndBeat >= 8
-        ? Math.ceil(clipEndBeat / 4) * 4
-        : safeAnchor + 8;
-    const start = Math.max(0, end - 8);
+    let start: number;
+    let end: number;
+    if (clipEndBeat !== undefined && Number.isFinite(clipEndBeat) && clipEndBeat > 0) {
+      if (clipEndBeat >= 8) {
+        end = Math.ceil(clipEndBeat / 4) * 4;
+        start = Math.max(0, end - 8);
+      } else {
+        start = 0;
+        end = clipEndBeat;
+      }
+    } else {
+      start = safeAnchor;
+      end = safeAnchor + 8;
+    }
+    const mid = start + (end - start) / 2;
     return {
       target: "volume",
       points: [
         { beat: start, value: 1.0 },
-        { beat: start + 4, value: 0.45 },
-        { beat: start + 8, value: 0 },
+        { beat: mid, value: 0.45 },
+        { beat: end, value: 0 },
       ],
     };
   }
@@ -357,4 +367,17 @@ export function hasTrackAutomation(
     return lanes.some((l) => l.target === target && l.points.length > 0);
   }
   return lanes.some((l) => l.points.length > 0);
+}
+
+/**
+ * Returns the badge indicator dot color for a track with automation:
+ * emerald (`#34D399`) when Volume automation is present, sky-blue (`#38BDF8`)
+ * when only Filter Cutoff automation is present, or `null` when empty.
+ */
+export function getTrackAutomationIndicatorColor(
+  track: Pick<Track, "automationLanes">
+): string | null {
+  if (hasTrackAutomation(track, "volume")) return "#34D399";
+  if (hasTrackAutomation(track, "filterCutoff")) return "#38BDF8";
+  return null;
 }

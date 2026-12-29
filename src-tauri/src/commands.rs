@@ -286,6 +286,18 @@ pub fn mic_select_device(
     mic.select_device(device_name)
 }
 
+pub(crate) fn resolve_monitor_routing(
+    monitor_enabled: bool,
+    monitor_bus: Option<u8>,
+) -> (bool, Option<u8>) {
+    if monitor_enabled {
+        if let Some(bus) = monitor_bus {
+            return (true, Some(bus));
+        }
+    }
+    (false, None)
+}
+
 #[tauri::command]
 pub fn mic_set_settings(
     gain: f32,
@@ -294,8 +306,10 @@ pub fn mic_set_settings(
     mic: State<'_, MicEngine>,
     engine: State<'_, AudioEngine>,
 ) {
-    mic.set_settings(gain, monitor_enabled);
-    engine.set_monitor_bus(if monitor_enabled { monitor_bus } else { None });
+    let (effective_monitor, effective_bus) =
+        resolve_monitor_routing(monitor_enabled, monitor_bus);
+    mic.set_settings(gain, effective_monitor);
+    engine.set_monitor_bus(effective_bus);
 }
 
 #[tauri::command]
@@ -310,6 +324,7 @@ pub fn mic_start_recording(
     project_dir: Option<String>,
     app: AppHandle,
     mic: State<'_, MicEngine>,
+    engine: State<'_, AudioEngine>,
 ) -> Result<ActiveRecordingInfo, String> {
     let audio_dir = match project_dir {
         Some(ref dir) if !dir.trim().is_empty() => {
@@ -322,7 +337,9 @@ pub fn mic_start_recording(
         }
         _ => project_audio_dir(&app)?,
     };
-    mic.start_recording(track_id, start_beat, audio_dir, app)
+    mic.start_recording(track_id, audio_dir, app, || {
+        engine.resolve_recording_start_beat(start_beat)
+    })
 }
 
 #[tauri::command]
@@ -809,4 +826,16 @@ pub fn humanize_track_notes(
     style: HumanizeStyle,
 ) -> Result<Vec<TranscribedNote>, String> {
     Ok(humanize_notes_for_track(&notes, bpm, amount, style))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_monitor_routing_disables_mic_push_when_bus_is_none() {
+        assert_eq!(resolve_monitor_routing(true, None), (false, None));
+        assert_eq!(resolve_monitor_routing(false, Some(3)), (false, None));
+        assert_eq!(resolve_monitor_routing(true, Some(3)), (true, Some(3)));
+    }
 }

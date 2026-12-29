@@ -209,6 +209,19 @@ impl SharedTransport {
         f64::from_bits(self.beat_pos_bits.load(Ordering::Relaxed))
     }
 
+    pub fn resolve_recording_start_beat(&self, fallback_beat: f64) -> f64 {
+        let safe_fallback = if fallback_beat.is_finite() {
+            fallback_beat.max(0.0)
+        } else {
+            0.0
+        };
+        if self.is_playing() {
+            self.beat_position().max(0.0)
+        } else {
+            safe_fallback
+        }
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate.load(Ordering::Relaxed)
     }
@@ -782,6 +795,11 @@ impl AudioEngine {
     /// Real-time lock-free per-bus mixer update (Volume, Pan, Mute, Solo).
     pub fn set_track_mix(&self, bus: u8, volume: f32, pan: f32, muted: bool, solo: bool) {
         self.mixer.set_bus(bus, volume, pan, muted, solo);
+    }
+
+    /// Returns the live transport playhead beat when playing, or the caller's fallback beat when paused.
+    pub fn resolve_recording_start_beat(&self, fallback_beat: f64) -> f64 {
+        self.shared.resolve_recording_start_beat(fallback_beat)
     }
 
     pub fn set_track_sidechain_duck(&self, bus: u8, amount: f32) {
@@ -2320,5 +2338,16 @@ mod tests {
         let clear_updates = diff_bus_automation_updates(&mut last_sent, vec![]);
         assert_eq!(clear_updates.len(), 1);
         assert!(clear_updates[0].points.is_empty());
+    }
+
+    #[test]
+    fn resolve_recording_start_beat_uses_live_playhead_when_playing() {
+        let transport = SharedTransport::new(48_000);
+        transport.seek(2.5);
+        assert!((transport.resolve_recording_start_beat(1.0) - 1.0).abs() < 1e-6);
+
+        transport.play();
+        transport.seek(3.75);
+        assert!((transport.resolve_recording_start_beat(1.0) - 3.75).abs() < 1e-6);
     }
 }

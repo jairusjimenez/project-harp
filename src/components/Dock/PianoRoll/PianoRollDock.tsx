@@ -2,6 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Music2, Sparkles } from "lucide-react";
 import { audioApi } from "../../../lib/audioApi";
 import {
+  buildChordProgressionNotes,
+  resolveChordInsertStartBeat,
+  type ChordRhythmStyle,
+  type ResolvedProgression,
+} from "../../../lib/chordProgressions";
+import {
   getInstrumentById,
   midiToNoteName,
   parseMusicalKey,
@@ -43,6 +49,7 @@ import {
   useDawStore,
 } from "../../../store/useDawStore";
 import type { TrackNote } from "../../../types/daw";
+import { ChordPaletteDrawer } from "./ChordPaletteDrawer";
 import { PianoKeyboardSidebar } from "./PianoKeyboardSidebar";
 import {
   drawPianoRollCanvas,
@@ -154,6 +161,10 @@ export function PianoRollDock({
   const [ghostNotesEnabled, setGhostNotesEnabled] = useState(true);
   const [quantizeStrength, setQuantizeStrength] = useState<QuantizeStrength>(1.0);
   const [velocityLaneOpen, setVelocityLaneOpen] = useState(true);
+  const [chordPaletteOpen, setChordPaletteOpen] = useState(false);
+  const [chordRhythmStyle, setChordRhythmStyle] =
+    useState<ChordRhythmStyle>("sustained");
+  const [stopChordPreviewSignal, setStopChordPreviewSignal] = useState(0);
   const [zoomX, setZoomX] = useState(96);
   const [melodicRowHeight, setMelodicRowHeight] = useState(18);
   const [drumRowHeight, setDrumRowHeight] = useState(24);
@@ -269,6 +280,7 @@ export function PianoRollDock({
   const lastAutoScrolledTrackIdRef = useRef<string | null>(null);
   const lastHandledFocusSeqRef = useRef<number | null>(null);
   const rulerScrubRef = useRef(false);
+  const chordPreviewActiveRef = useRef(false);
 
   // Live snapshot ref so rAF draw & event handlers always read fresh state without re-binding listeners
   const latestRef = useRef({
@@ -340,6 +352,9 @@ export function PianoRollDock({
     (pitch: number, velocity = 104, autoReleaseMs?: number) => {
       const { selectedTrack: track, instrument: inst } = latestRef.current;
       if (!track || !inst) return;
+      if (chordPreviewActiveRef.current) {
+        setStopChordPreviewSignal((n) => n + 1);
+      }
       releasePreviewNote();
       const clampedPitch = Math.max(0, Math.min(127, Math.round(pitch)));
       const clampedVel = Math.max(1, Math.min(127, Math.round(velocity)));
@@ -575,6 +590,7 @@ export function PianoRollDock({
     loopStartBeat,
     loopEndBeat,
     velocityLaneOpen,
+    chordPaletteOpen,
     expanded,
   ]);
 
@@ -740,6 +756,11 @@ export function PianoRollDock({
           return;
         }
         if (e.key === "Escape") {
+          if (chordPreviewActiveRef.current) {
+            e.preventDefault();
+            setStopChordPreviewSignal((n) => n + 1);
+            return;
+          }
           if (state.selectedIdsSet.size > 0) {
             e.preventDefault();
             selectNotes([]);
@@ -1546,6 +1567,68 @@ export function PianoRollDock({
     });
   };
 
+  const handleInsertProgression = useCallback(
+    (progression: ResolvedProgression, rhythmStyle: ChordRhythmStyle) => {
+      const state = latestRef.current;
+      const track = state.selectedTrack;
+      if (!track || !state.isMidiTrack || state.isDrum) return;
+
+      const startBeat = resolveChordInsertStartBeat(
+        track.notes.length,
+        playbackClock.getBeat()
+      );
+      const insertedNotes = buildChordProgressionNotes({
+        progression,
+        rhythmStyle,
+        startBeat,
+        bpm,
+        createId: makePianoRollNoteId,
+      });
+      if (insertedNotes.length === 0) return;
+
+      const insertedIds = insertedNotes.map((n) => n.id);
+      const startBar = Math.floor(startBeat / BEATS_PER_BAR) + 1;
+      const foldHint =
+        state.foldToScale && progression.hasBorrowedChords
+          ? " — disable Fold to view borrowed chords"
+          : "";
+
+      commitTrackNotes(track.id, [...track.notes, ...insertedNotes], {
+        selectedNoteIds: insertedIds,
+        toast: `Inserted ${progression.name} (${progression.keyLabel}) at Bar ${startBar}${foldHint}`,
+      });
+
+      // Scroll viewport to frame the newly inserted progression cleanly
+      window.requestAnimationFrame(() => {
+        const scroller = scrollerRef.current;
+        const fresh = latestRef.current;
+        if (!scroller || !fresh.selectedTrack) return;
+        const targetRowIdx = computeDefaultScrollRowIndex(
+          insertedNotes,
+          fresh.rows,
+          fresh.selectedTrack.octave
+        );
+        const desiredTop = Math.max(
+          0,
+          targetRowIdx * fresh.rowHeight -
+            Math.max(80, scroller.clientHeight) * 0.45
+        );
+        scroller.scrollTop = desiredTop;
+
+        const viewW = Math.max(120, scroller.clientWidth - fresh.sidebarWidth);
+        const startX = startBeat * fresh.zoomX;
+        if (
+          startX < scroller.scrollLeft ||
+          startX > scroller.scrollLeft + viewW * 0.7
+        ) {
+          scroller.scrollLeft = Math.max(0, startX - viewW * 0.12);
+        }
+        scheduleRender();
+      });
+    },
+    [bpm, commitTrackNotes, scheduleRender]
+  );
+
   // Non-MIDI / Smart Hybrid Audio-Active empty state (Review Focus #5)
   if (!selectedTrack || !isMidiTrack) {
     const isHybridAudio = selectedTrack?.hybridSourceMode === "audio";
@@ -1609,6 +1692,8 @@ export function PianoRollDock({
         foldToScale={foldToScale}
         onToggleFoldToScale={handleToggleFoldToScale}
         hiddenOutOfScaleCount={hiddenOutOfScaleCount}
+        chordPaletteOpen={!isDrum && chordPaletteOpen}
+        onToggleChordPalette={() => setChordPaletteOpen((v) => !v)}
         ghostNotesEnabled={ghostNotesEnabled}
         onToggleGhostNotes={() => setGhostNotesEnabled((v) => !v)}
         quantizeStrength={quantizeStrength}
@@ -1622,108 +1707,132 @@ export function PianoRollDock({
         onToggleExpand={onToggleExpand}
       />
 
-      {/* Top Beat/Bar Ruler */}
-      <div className="h-6 shrink-0 flex bg-[#171A21] border-b border-[#2E3442]">
-        <div
-          style={{ width: sidebarWidth }}
-          className="shrink-0 border-r border-[#2E3442] px-2 flex items-center justify-between text-[9px] font-mono uppercase tracking-wider text-[#7E8799]"
-        >
-          <span>{isDrum ? "KIT" : "KEY"}</span>
-          <span>BAR</span>
-        </div>
-        <div
-          ref={rulerWrapRef}
-          onPointerDown={handleRulerPointerDown}
-          onPointerMove={handleRulerPointerMove}
-          onPointerUp={handleRulerPointerUp}
-          onPointerCancel={handleRulerPointerUp}
-          onLostPointerCapture={handleRulerPointerUp}
-          title="Click or drag ruler to scrub playhead"
-          className="flex-1 relative overflow-hidden cursor-ew-resize touch-none"
-        >
-          <canvas ref={rulerCanvasRef} className="block" />
-        </div>
-      </div>
+      {/* Body: Left Piano Roll Column + Collapsible Right Chord Palette Drawer */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+          {/* Top Beat/Bar Ruler */}
+          <div className="h-6 shrink-0 flex bg-[#171A21] border-b border-[#2E3442]">
+            <div
+              style={{ width: sidebarWidth }}
+              className="shrink-0 border-r border-[#2E3442] px-2 flex items-center justify-between text-[9px] font-mono uppercase tracking-wider text-[#7E8799]"
+            >
+              <span>{isDrum ? "KIT" : "KEY"}</span>
+              <span>BAR</span>
+            </div>
+            <div
+              ref={rulerWrapRef}
+              onPointerDown={handleRulerPointerDown}
+              onPointerMove={handleRulerPointerMove}
+              onPointerUp={handleRulerPointerUp}
+              onPointerCancel={handleRulerPointerUp}
+              onLostPointerCapture={handleRulerPointerUp}
+              title="Click or drag ruler to scrub playhead"
+              className="flex-1 relative overflow-hidden cursor-ew-resize touch-none"
+            >
+              <canvas ref={rulerCanvasRef} className="block" />
+            </div>
+          </div>
 
-      {/* Main Scrollable Piano Keyboard + Virtualized Note Grid */}
-      <div
-        ref={scrollerRef}
-        className="flex-1 overflow-auto relative bg-[#121418]"
-      >
-        <div
-          className="flex relative"
-          style={{
-            width: sidebarWidth + totalGridWidth,
-            height: totalRowsHeight,
-          }}
-        >
-          <PianoKeyboardSidebar
-            rows={rows}
-            rowHeight={rowHeight}
-            width={sidebarWidth}
-            scaleHighlightActive={scaleHighlightActive}
-            trackColor={selectedTrack.color}
-            activePreviewPitch={activePreviewPitch}
-            onKeyDownPitch={(pitch) => triggerPreviewNote(pitch, 108)}
-            onKeyUpPitch={releasePreviewNote}
-          />
-
+          {/* Main Scrollable Piano Keyboard + Virtualized Note Grid */}
           <div
-            ref={gridContainerRef}
-            style={{
-              width: totalGridWidth,
-              height: totalRowsHeight,
-              cursor: cursorStyle,
+            ref={scrollerRef}
+            className="flex-1 overflow-auto relative bg-[#121418]"
+          >
+            <div
+              className="flex relative"
+              style={{
+                width: sidebarWidth + totalGridWidth,
+                height: totalRowsHeight,
+              }}
+            >
+              <PianoKeyboardSidebar
+                rows={rows}
+                rowHeight={rowHeight}
+                width={sidebarWidth}
+                scaleHighlightActive={scaleHighlightActive}
+                trackColor={selectedTrack.color}
+                activePreviewPitch={activePreviewPitch}
+                onKeyDownPitch={(pitch) => triggerPreviewNote(pitch, 108)}
+                onKeyUpPitch={releasePreviewNote}
+              />
+
+              <div
+                ref={gridContainerRef}
+                style={{
+                  width: totalGridWidth,
+                  height: totalRowsHeight,
+                  cursor: cursorStyle,
+                }}
+                onPointerDown={handleGridPointerDown}
+                onPointerMove={handleGridPointerMove}
+                onPointerUp={finishGridPointer}
+                onPointerCancel={cancelGridPointer}
+                onLostPointerCapture={cancelGridPointer}
+                onPointerLeave={handleGridPointerLeave}
+                onContextMenu={(e) => e.preventDefault()}
+                className="relative shrink-0 overflow-hidden touch-none"
+              >
+                <canvas
+                  ref={mainCanvasRef}
+                  className="pointer-events-none absolute top-0 left-0 will-change-transform"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Collapsible Bottom Velocity Lane */}
+          {velocityLaneOpen && (
+            <div className="h-[86px] shrink-0 flex border-t border-[#2E3442] bg-[#14171E]">
+              <div
+                style={{ width: sidebarWidth }}
+                className="shrink-0 border-r border-[#2E3442] px-2 py-1.5 flex flex-col justify-between text-[9px] font-mono text-[#7E8799]"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[#9AA3B5]">VEL</span>
+                  <span>127</span>
+                </div>
+                <div className="flex justify-end">
+                  <span>64</span>
+                </div>
+                <div className="flex justify-end">
+                  <span>1</span>
+                </div>
+              </div>
+              <div ref={velocityWrapRef} className="flex-1 relative overflow-hidden">
+                <canvas
+                  ref={velocityCanvasRef}
+                  onPointerDown={handleVelocityPointerDown}
+                  onPointerMove={handleVelocityPointerMove}
+                  onPointerUp={finishVelocityPointer}
+                  onPointerCancel={cancelVelocityPointer}
+                  onLostPointerCapture={cancelVelocityPointer}
+                  title="Drag or sweep across bars to shape note loudness in real time"
+                  className="block cursor-ns-resize touch-none"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Collapsible Right-Hand Chord Progression Palette Drawer */}
+        {!isDrum && chordPaletteOpen && instrument && (
+          <ChordPaletteDrawer
+            musicalKey={musicalKey}
+            bpm={bpm}
+            midiChannel={selectedTrack.midiChannel}
+            instrument={instrument}
+            isPlaying={isPlaying}
+            rhythmStyle={chordRhythmStyle}
+            onChangeRhythmStyle={setChordRhythmStyle}
+            onInsertProgression={handleInsertProgression}
+            onClose={() => setChordPaletteOpen(false)}
+            stopPreviewSignal={stopChordPreviewSignal}
+            onPreviewActiveChange={(active) => {
+              chordPreviewActiveRef.current = active;
             }}
-            onPointerDown={handleGridPointerDown}
-            onPointerMove={handleGridPointerMove}
-            onPointerUp={finishGridPointer}
-            onPointerCancel={cancelGridPointer}
-            onLostPointerCapture={cancelGridPointer}
-            onPointerLeave={handleGridPointerLeave}
-            onContextMenu={(e) => e.preventDefault()}
-            className="relative shrink-0 overflow-hidden touch-none"
-          >
-            <canvas
-              ref={mainCanvasRef}
-              className="pointer-events-none absolute top-0 left-0 will-change-transform"
-            />
-          </div>
-        </div>
+          />
+        )}
       </div>
-
-      {/* Collapsible Bottom Velocity Lane */}
-      {velocityLaneOpen && (
-        <div className="h-[86px] shrink-0 flex border-t border-[#2E3442] bg-[#14171E]">
-          <div
-            style={{ width: sidebarWidth }}
-            className="shrink-0 border-r border-[#2E3442] px-2 py-1.5 flex flex-col justify-between text-[9px] font-mono text-[#7E8799]"
-          >
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-[#9AA3B5]">VEL</span>
-              <span>127</span>
-            </div>
-            <div className="flex justify-end">
-              <span>64</span>
-            </div>
-            <div className="flex justify-end">
-              <span>1</span>
-            </div>
-          </div>
-          <div ref={velocityWrapRef} className="flex-1 relative overflow-hidden">
-            <canvas
-              ref={velocityCanvasRef}
-              onPointerDown={handleVelocityPointerDown}
-              onPointerMove={handleVelocityPointerMove}
-              onPointerUp={finishVelocityPointer}
-              onPointerCancel={cancelVelocityPointer}
-              onLostPointerCapture={cancelVelocityPointer}
-              title="Drag or sweep across bars to shape note loudness in real time"
-              className="block cursor-ns-resize touch-none"
-            />
-          </div>
-        </div>
-      )}
     </div>
   );
 }

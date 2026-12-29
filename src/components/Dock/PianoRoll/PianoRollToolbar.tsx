@@ -39,8 +39,8 @@ interface PianoRollToolbarProps {
   foldToScale: boolean;
   onToggleFoldToScale: () => void;
   hiddenOutOfScaleCount: number;
-  chordPaletteOpen?: boolean;
-  onToggleChordPalette?: () => void;
+  chordPaletteOpen: boolean;
+  onToggleChordPalette: () => void;
   ghostNotesEnabled: boolean;
   onToggleGhostNotes: () => void;
   quantizeStrength: QuantizeStrength;
@@ -76,7 +76,7 @@ export function PianoRollToolbar({
   foldToScale,
   onToggleFoldToScale,
   hiddenOutOfScaleCount,
-  chordPaletteOpen = false,
+  chordPaletteOpen,
   onToggleChordPalette,
   ghostNotesEnabled,
   onToggleGhostNotes,
@@ -239,22 +239,20 @@ export function PianoRollToolbar({
               </span>
             )}
 
-            {onToggleChordPalette && (
-              <button
-                type="button"
-                onClick={onToggleChordPalette}
-                aria-pressed={chordPaletteOpen}
-                title="Chord Progression Palette: audition and drop key-matched 4-bar progressions in one click"
-                className={`px-2 py-0.5 rounded text-[11px] font-medium flex items-center gap-1 border transition-colors cursor-pointer ${
-                  chordPaletteOpen
-                    ? "bg-amber-500/20 text-amber-200 border-amber-400/50"
-                    : "bg-[#14171E] text-[#9AA3B5] border-[#2E3442] hover:text-[#F1F4F9]"
-                }`}
-              >
-                <ListMusic className="w-3 h-3" />
-                <span>Chords</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={onToggleChordPalette}
+              aria-pressed={chordPaletteOpen}
+              title="Chord Progression Palette: audition and drop key-matched 4-bar progressions in one click"
+              className={`px-2 py-0.5 rounded text-[11px] font-medium flex items-center gap-1 border transition-colors cursor-pointer ${
+                chordPaletteOpen
+                  ? "bg-amber-500/20 text-amber-200 border-amber-400/50"
+                  : "bg-[#14171E] text-[#9AA3B5] border-[#2E3442] hover:text-[#F1F4F9]"
+              }`}
+            >
+              <ListMusic className="w-3 h-3" />
+              <span>Chords</span>
+            </button>
           </>
         )}
 

@@ -139,6 +139,7 @@ export function PianoRollDock({
   onToggleExpand,
 }: PianoRollDockProps) {
   const tracks = useDawStore((s) => s.tracks);
+  const markers = useDawStore((s) => s.markers);
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
   const selectedNoteIds = useDawStore((s) => s.selectedNoteIds);
   const bpm = useDawStore((s) => s.bpm);
@@ -202,8 +203,8 @@ export function PianoRollDock({
   }, [selectedTrack, isMidiTrack, isDrum, parsedKey, foldToScale]);
 
   const totalBars = useMemo(
-    () => computeTimelineTotalBars(tracks, bpm),
-    [tracks, bpm]
+    () => computeTimelineTotalBars(tracks, bpm, markers),
+    [tracks, bpm, markers]
   );
   const totalBeats = totalBars * BEATS_PER_BAR;
   const totalGridWidth = Math.max(800, totalBeats * zoomX);

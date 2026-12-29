@@ -494,8 +494,8 @@ impl AudioEngine {
             if !needs_dsp {
                 return false;
             }
-            let key = StretchKey::from_params(
-                item.resolved_clip_id(),
+            let key = StretchKey::from_source_path(
+                Path::new(&item.file_path),
                 tempo_rate,
                 item.pitch_semitones,
             );
@@ -553,8 +553,8 @@ impl AudioEngine {
             let (_, _, needs_dsp) = resolve_stretch_params(raw_tempo, item.pitch_semitones);
 
             let (final_samples, sample_rate, applied_tempo) = if needs_dsp {
-                let cache_key = StretchKey::from_params(
-                    item.resolved_clip_id(),
+                let cache_key = StretchKey::from_source_path(
+                    Path::new(&item.file_path),
                     raw_tempo,
                     item.pitch_semitones,
                 );
@@ -945,6 +945,8 @@ struct RenderState {
     kick_right: [f32; RENDER_CHUNK_FRAMES],
     hall_left: [f32; RENDER_CHUNK_FRAMES],
     hall_right: [f32; RENDER_CHUNK_FRAMES],
+    live_held_mask: [u128; MAX_FX_BUSES],
+    live_tail_frames: [u32; MAX_FX_BUSES],
     overflow_garbage: [Option<AudioGarbage>; 16],
 }
 
@@ -977,6 +979,8 @@ impl RenderState {
             kick_right: [0.0; RENDER_CHUNK_FRAMES],
             hall_left: [0.0; RENDER_CHUNK_FRAMES],
             hall_right: [0.0; RENDER_CHUNK_FRAMES],
+            live_held_mask: [0; MAX_FX_BUSES],
+            live_tail_frames: [0; MAX_FX_BUSES],
             overflow_garbage: std::array::from_fn(|_| None),
         }
     }
@@ -1082,7 +1086,22 @@ impl RenderState {
             let _ = consumers.monitor_rx.pop();
         }
 
-        // 3. Drain live MIDI / QWERTY / pad commands lock-free.
+        // 3. Handle external seek/stop cursor jumps BEFORE draining new live MIDI commands
+        // so a `seek()` followed immediately by `note_on()` in the same audio buffer is heard.
+        let seek_ver = shared.seek_version.load(Ordering::Acquire);
+        if seek_ver != self.last_seek_version {
+            self.live_held_mask = [0; MAX_FX_BUSES];
+            self.live_tail_frames = [0; MAX_FX_BUSES];
+            self.sequencer.stop_all(&mut self.backend);
+            self.backend.all_notes_off();
+            self.local_beat = f64::from_bits(shared.pending_seek_bits.load(Ordering::Relaxed));
+            self.sequencer
+                .chase_controls_to(self.local_beat, &mut self.backend);
+            self.last_seek_version = seek_ver;
+            self.was_playing = false;
+        }
+
+        // 4. Drain live MIDI / QWERTY / pad commands lock-free.
         while let Ok(cmd) = consumers.cmd_rx.pop() {
             match cmd {
                 AudioCommand::NoteOn {
@@ -1093,17 +1112,30 @@ impl RenderState {
                     program,
                     is_drum,
                 } => {
+                    let bus = (channel as usize) % MAX_FX_BUSES;
+                    if !is_drum {
+                        self.live_held_mask[bus] |= 1u128 << (note & 127);
+                    }
+                    self.live_tail_frames[bus] = (sample_rate * 1.5).max(1.0) as u32;
                     self.backend
                         .note_on(channel, note, velocity, bank, program, is_drum, sample_rate);
                 }
                 AudioCommand::NoteOff { channel, note } => {
+                    let bus = (channel as usize) % MAX_FX_BUSES;
+                    self.live_held_mask[bus] &= !(1u128 << (note & 127));
+                    let release_frames = (sample_rate * 0.75).max(1.0) as u32;
+                    self.live_tail_frames[bus] = self.live_tail_frames[bus].max(release_frames);
                     self.backend.note_off(channel, note);
                 }
                 AudioCommand::AllNotesOff => {
+                    self.live_held_mask = [0; MAX_FX_BUSES];
+                    self.live_tail_frames = [0; MAX_FX_BUSES];
                     self.sequencer.stop_all(&mut self.backend);
                     self.backend.all_notes_off();
                 }
                 AudioCommand::ResetToFallback => {
+                    self.live_held_mask = [0; MAX_FX_BUSES];
+                    self.live_tail_frames = [0; MAX_FX_BUSES];
                     self.sequencer.stop_all(&mut self.backend);
                     if let Some(old_bank) = self.backend.reset_to_fallback() {
                         self.defer_drop(
@@ -1113,18 +1145,6 @@ impl RenderState {
                     }
                 }
             }
-        }
-
-        // 4. Handle external seek/stop cursor jumps.
-        let seek_ver = shared.seek_version.load(Ordering::Acquire);
-        if seek_ver != self.last_seek_version {
-            self.sequencer.stop_all(&mut self.backend);
-            self.backend.all_notes_off();
-            self.local_beat = f64::from_bits(shared.pending_seek_bits.load(Ordering::Relaxed));
-            self.sequencer
-                .chase_controls_to(self.local_beat, &mut self.backend);
-            self.last_seek_version = seek_ver;
-            self.was_playing = false;
         }
 
         let playing = shared.is_playing.load(Ordering::Acquire);
@@ -1234,11 +1254,24 @@ impl RenderState {
                         &mut self.bus_right[..chunk],
                         sample_rate,
                     );
+                    let live_monitoring =
+                        self.live_held_mask[bus] != 0 || self.live_tail_frames[bus] > 0;
+                    if self.live_held_mask[bus] == 0 && self.live_tail_frames[bus] > 0 {
+                        self.live_tail_frames[bus] =
+                            self.live_tail_frames[bus].saturating_sub(chunk as u32);
+                    }
                     if playing && synth_active {
-                        self.midi_fades.apply_bus_chunk(
+                        let loop_bounds = if loop_active {
+                            Some((loop_start, loop_end))
+                        } else {
+                            None
+                        };
+                        self.midi_fades.apply_bus_chunk_ex(
                             bus as u8,
                             chunk_start_beat,
                             step_beat,
+                            loop_bounds,
+                            live_monitoring,
                             &mut self.bus_left[..chunk],
                             &mut self.bus_right[..chunk],
                         );
@@ -1694,6 +1727,72 @@ mod tests {
         assert!(
             peak > 0.1,
             "expected beat-0 kick to retrigger after loop wrap, got peak={peak}"
+        );
+    }
+
+    #[test]
+    fn render_buffer_allows_live_note_monitoring_during_post_fade_gap() {
+        let sr = 48_000u32;
+        let shared = SharedTransport::new(sr);
+        shared.set_bpm(120.0);
+        shared.set_metronome(false);
+        shared.seek(5.0); // Inside post-fade-out gap after clip [0, 4]
+        shared.play();
+
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(16);
+        let (_seq_tx, seq_rx) = RingBuffer::<Vec<ScheduledNote>>::new(4);
+        let (_ctrl_tx, ctrl_rx) = RingBuffer::<Vec<ScheduledControlEvent>>::new(4);
+        let (mut mf_tx, midi_fade_rx) = RingBuffer::<Vec<ScheduledMidiFadeRegion>>::new(4);
+        let (_sf_tx, sf_rx) = RingBuffer::<Box<SoundFontBank>>::new(2);
+        let (_sfz_tx, sfz_rx) = RingBuffer::<SfzBusUpdate>::new(4);
+        let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
+        let (_mon_tx, monitor_rx) = RingBuffer::<f32>::new(64);
+        let (_fx_tx, fx_rx) = RingBuffer::<TrackFxUpdate>::new(16);
+        let (_prev_tx, preview_rx) = RingBuffer::<PreviewCommand>::new(4);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<AudioGarbage>::new(16);
+
+        mf_tx
+            .push(vec![ScheduledMidiFadeRegion {
+                bus: 0,
+                start_beat: 0.0,
+                end_beat: 4.0,
+                fade_in_beats: 0.0,
+                fade_out_beats: 1.0,
+            }])
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity: 110,
+                bank: 0,
+                program: 0,
+                is_drum: false,
+            })
+            .unwrap();
+
+        let mut consumers = AudioConsumers {
+            cmd_rx,
+            seq_rx,
+            ctrl_rx,
+            midi_fade_rx,
+            sf_rx,
+            sfz_rx,
+            clip_rx,
+            monitor_rx,
+            fx_rx,
+            preview_rx,
+            garbage_tx,
+        };
+        let mut state = RenderState::new();
+        let mixer = SharedMixer::new();
+        let mut buf = vec![0.0f32; 2048 * 2];
+        state.render_buffer(&mut buf, 2, sr as f32, &shared, &mixer, &mut consumers);
+
+        let peak = buf.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            peak > 0.05,
+            "live note played during post-fade-out gap must be audible, got peak={peak}"
         );
     }
 }

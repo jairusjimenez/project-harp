@@ -456,3 +456,108 @@ test("buildScheduledMidiFadeRegionsForTracks includes unfaded sibling tracks sha
   assert.equal(regions.length, 2, "both tracks on bus 0 must emit regions so sibling isn't silenced after beat 4");
   assert.ok(regions.some((r) => r.startBeat === 4 && r.endBeat === 12 && r.fadeOutBeats === 0));
 });
+
+test("reconcileGlobalNotesIntoClips preserves clip metadata when moving sole note outside bounds and auto-extends overhanging notes", () => {
+  // 1. Moving the sole note of an unlooped clip outside its bounds relocates the clip and preserves metadata
+  const clip = {
+    id: "mc-solo",
+    name: "Lead Motif",
+    startBeat: 0,
+    lengthBeats: 4,
+    loopLengthBeats: 4,
+    offsetBeats: 0,
+    fadeInBeats: 0.5,
+    fadeOutBeats: 0.75,
+    notes: [
+      { id: "n-solo", pitch: 64, startBeat: 0.5, durationBeats: 1.0, velocity: 100, label: "E4" },
+    ],
+  };
+
+  const relocated = arr.reconcileGlobalNotesIntoClips(
+    [clip],
+    [{ id: "n-solo", pitch: 64, startBeat: 9.0, durationBeats: 1.0, velocity: 100, label: "E4" }],
+    "Piano",
+    () => makeId("mc")
+  );
+  assert.equal(relocated.length, 1);
+  assert.equal(relocated[0].id, "mc-solo", "clip ID should be preserved");
+  assert.equal(relocated[0].name, "Lead Motif", "clip name should be preserved");
+  assert.equal(relocated[0].fadeInBeats, 0.5, "fadeInBeats should be preserved");
+  assert.equal(relocated[0].fadeOutBeats, 0.75, "fadeOutBeats should be preserved");
+  assert.equal(relocated[0].startBeat, 8, "relocated clip should snap to bar 3 (beat 8)");
+  assert.equal(relocated[0].notes[0].startBeat, 1.0);
+
+  // 2. Drawing an overhanging note past an unlooped clip's right edge auto-extends the clip length
+  const unlooped = {
+    id: "mc-ext",
+    name: "Chords",
+    startBeat: 0,
+    lengthBeats: 4,
+    loopLengthBeats: 4,
+    offsetBeats: 0,
+    fadeInBeats: 0,
+    fadeOutBeats: 0,
+    notes: [
+      { id: "n1", pitch: 60, startBeat: 0, durationBeats: 1, velocity: 100, label: "C4" },
+    ],
+  };
+  const extended = arr.reconcileGlobalNotesIntoClips(
+    [unlooped],
+    [
+      { id: "n1", pitch: 60, startBeat: 0, durationBeats: 1, velocity: 100, label: "C4" },
+      { id: "n-over", pitch: 67, startBeat: 3.5, durationBeats: 2.0, velocity: 100, label: "G4" },
+    ],
+    "Piano",
+    () => makeId("mc")
+  );
+  assert.equal(extended.length, 1);
+  assert.ok(extended[0].lengthBeats >= 5.5, `clip should extend to cover overhanging note, got ${extended[0].lengthBeats}`);
+  assert.equal(extended[0].loopLengthBeats, extended[0].lengthBeats);
+  const flatExtended = arr.flattenMidiClipsToNotes(extended);
+  const overNote = flatExtended.find((n) => n.id === "n-over");
+  assert.ok(overNote);
+  assert.equal(overNote.durationBeats, 2.0, "overhanging note must not be truncated");
+});
+
+test("reconcileGlobalNotesIntoClips expands loopLengthBeats instead of modulo-folding Bar 2 onto Bar 1", () => {
+  // Looped 1-bar clip repeated across 2 bars (0..8)
+  const loopedClip = {
+    id: "mc-loop1",
+    name: "Drums",
+    startBeat: 0,
+    lengthBeats: 8,
+    loopLengthBeats: 4,
+    offsetBeats: 0,
+    fadeInBeats: 0,
+    fadeOutBeats: 0,
+    notes: [
+      { id: "k1", pitch: 36, startBeat: 0, durationBeats: 0.25, velocity: 110, label: "Kick" },
+    ],
+  };
+
+  // User inserts a Bar 2 step/chord at beat 4.5 (e.g. Step Sequencer 2-bar view or Chord Palette)
+  const reconciled = arr.reconcileGlobalNotesIntoClips(
+    [loopedClip],
+    [
+      { id: "k1", pitch: 36, startBeat: 0, durationBeats: 0.25, velocity: 110, label: "Kick" },
+      { id: "s-bar2", pitch: 38, startBeat: 4.5, durationBeats: 0.25, velocity: 105, label: "Snare" },
+    ],
+    "Drums",
+    () => makeId("mc")
+  );
+
+  assert.equal(reconciled.length, 1);
+  assert.equal(reconciled[0].loopLengthBeats, 8, "loopLengthBeats should expand to 8 beats (2 bars)");
+  const snare = reconciled[0].notes.find((n) => n.id === "s-bar2");
+  assert.ok(snare);
+  assert.equal(snare.startBeat, 4.5, "Bar 2 note must stay at beat 4.5 and NOT fold to 0.5");
+});
+
+test("buildEqualPowerFadeSvgPaths proportionally normalizes fadeInPx + fadeOutPx > widthPx", () => {
+  const paths = arr.buildEqualPowerFadeSvgPaths(100, 50, 80, 120);
+  assert.ok(paths.fadeInFill && paths.fadeInStroke);
+  assert.ok(paths.fadeOutFill && paths.fadeOutStroke);
+  // 80 / (80 + 120) * 100 = 40.0px for fade-in, 60.0px for fade-out (startX = 40.0px)
+  assert.ok(paths.fadeInFill.includes("L 40.0,0"), `expected normalized fadeIn width 40.0, got ${paths.fadeInFill}`);
+  assert.ok(paths.fadeOutFill.startsWith("M 40.0,0"), `expected normalized fadeOut startX 40.0, got ${paths.fadeOutFill}`);
+});

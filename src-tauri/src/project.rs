@@ -279,26 +279,31 @@ fn safe_audio_filename(src: &Path, fallback_id: &str) -> (String, &'static str) 
     (format!("{base}.{ext}"), ext)
 }
 
-/// Collects `(StretchKey, tempo_rate, pitch_semitones)` for every audio clip in `project`
-/// that requires pitch-preserving time-stretching or pitch-shifting at `project.bpm`.
-fn collect_active_stretch_items(project: &ProjectFile) -> Vec<(StretchKey, f64, f32)> {
+/// Collects deduplicated `(StretchKey, tempo_rate, pitch_semitones)` for every audio clip in
+/// `project` that requires pitch-preserving time-stretching or pitch-shifting at `project.bpm`.
+/// Keyed by canonical source path so split/cloned clips share one `.cache/*.wav` render.
+fn collect_active_stretch_items(
+    project: &ProjectFile,
+    project_dir: &Path,
+) -> Vec<(StretchKey, f64, f32)> {
     let mut items = Vec::new();
+    let mut seen = HashSet::new();
     for track in &project.tracks {
         for clip in &track.audio_clips {
             let tempo_rate =
                 effective_tempo_rate(clip.original_bpm, clip.sync_to_bpm, project.bpm);
             let (_, _, needs_dsp) = resolve_stretch_params(tempo_rate, clip.pitch_semitones);
             if needs_dsp {
-                let clip_key_id = if clip.id.is_empty() {
-                    clip.file_path.as_str()
+                let raw_path = PathBuf::from(&clip.file_path);
+                let resolved = if raw_path.is_absolute() {
+                    raw_path
                 } else {
-                    clip.id.as_str()
+                    project_dir.join(&raw_path)
                 };
-                items.push((
-                    StretchKey::from_params(clip_key_id, tempo_rate, clip.pitch_semitones),
-                    tempo_rate,
-                    clip.pitch_semitones,
-                ));
+                let key = StretchKey::from_source_path(&resolved, tempo_rate, clip.pitch_semitones);
+                if seen.insert(key.clone()) {
+                    items.push((key, tempo_rate, clip.pitch_semitones));
+                }
             }
         }
     }
@@ -327,6 +332,7 @@ pub fn save_project_folder(
 
     // Track already-copied source files so multiple clips referencing the same audio share one file.
     let mut copied_map: HashMap<PathBuf, String> = HashMap::new();
+    let mut rel_to_src: HashMap<String, PathBuf> = HashMap::new();
     let mut used_names: HashMap<String, usize> = HashMap::new();
     let mut referenced_audio_names: HashSet<String> = HashSet::new();
     let mut copied_audio_files = 0usize;
@@ -376,7 +382,8 @@ pub fn save_project_folder(
 
             referenced_audio_names.insert(final_name.clone());
             let rel_path = format!("audio/{final_name}");
-            copied_map.insert(canon_src, rel_path.clone());
+            copied_map.insert(canon_src.clone(), rel_path.clone());
+            rel_to_src.insert(rel_path.clone(), canon_src);
             clip.file_path = rel_path;
         }
     }
@@ -414,11 +421,38 @@ pub fn save_project_folder(
 
     // Bind StretchCache to `<folder>/.cache/`, flush any active RAM-stretched stems to disk,
     // and prune orphaned `.wav` / `.tmp` files that no longer match active clips & BPM/pitch.
-    let active_items = collect_active_stretch_items(&project);
+    let active_items = collect_active_stretch_items(&project, folder_path);
+    let mut persist_pairs: Vec<(StretchKey, Option<StretchKey>)> = Vec::new();
+    for track in &project.tracks {
+        for clip in &track.audio_clips {
+            let tempo_rate =
+                effective_tempo_rate(clip.original_bpm, clip.sync_to_bpm, project.bpm);
+            let (_, _, needs_dsp) = resolve_stretch_params(tempo_rate, clip.pitch_semitones);
+            if !needs_dsp {
+                continue;
+            }
+            let raw_path = PathBuf::from(&clip.file_path);
+            let dest_path = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                folder_path.join(&raw_path)
+            };
+            let dest_key =
+                StretchKey::from_source_path(&dest_path, tempo_rate, clip.pitch_semitones);
+            let alias_key = rel_to_src
+                .get(&clip.file_path)
+                .map(|src_path| {
+                    StretchKey::from_source_path(src_path, tempo_rate, clip.pitch_semitones)
+                })
+                .filter(|k| k != &dest_key);
+            persist_pairs.push((dest_key, alias_key));
+        }
+    }
     let active_keys: Vec<StretchKey> = active_items.iter().map(|(k, _, _)| k.clone()).collect();
     if let Some(eng) = engine {
         eng.set_project_dir(Some(folder_path));
-        eng.stretch_cache().persist_ram_entries_for_keys(&active_keys);
+        eng.stretch_cache()
+            .persist_ram_entries_with_aliases(&persist_pairs);
     }
 
     let active_filenames: HashSet<String> = active_keys
@@ -525,7 +559,7 @@ pub fn load_project_folder(
     }
 
     // Prune stale `.tmp` and orphaned `.wav` cache entries on project load, then preload in parallel.
-    let stretch_items = collect_active_stretch_items(&project);
+    let stretch_items = collect_active_stretch_items(&project, &base_dir);
     let active_cache_names: HashSet<String> = stretch_items
         .iter()
         .map(|(k, _, _)| k.cache_filename())
@@ -749,8 +783,13 @@ mod tests {
         let src_wav = root.join("stem_drums.wav");
         write_wav_mono(&src_wav, &vec![0.3f32; 4800], 48_000).unwrap();
 
-        // Active clip: original 100 BPM -> project 125 BPM (tempo_rate = 1.25, pitch = 0)
-        let active_key = StretchKey::from_params("clip-stem-1", 1.25, 0.0);
+        // Pre-seed `<proj>/audio/stem_drums.wav` so its canonical path matches post-save.
+        let saved_audio_wav = proj_dir.join("audio").join("stem_drums.wav");
+        std::fs::create_dir_all(proj_dir.join("audio")).unwrap();
+        std::fs::copy(&src_wav, &saved_audio_wav).unwrap();
+
+        // Active split/cloned clips sharing one source file: original 100 BPM -> project 125 BPM (tempo_rate = 1.25, pitch = 0)
+        let active_key = StretchKey::from_source_path(&saved_audio_wav, 1.25, 0.0);
         let active_cache_file = active_key.cache_filename();
         write_cached_wav_f32_atomic(&cache_dir, &active_cache_file, &[0.2, -0.2, 0.4], 48_000)
             .unwrap();
@@ -795,27 +834,50 @@ mod tests {
                 notes: vec![],
                 midi_clips: vec![],
                 control_events: vec![],
-                audio_clips: vec![ProjectAudioClip {
-                    id: "clip-stem-1".to_string(),
-                    track_id: Some("track-1".to_string()),
-                    name: "Drums Stem".to_string(),
-                    file_path: src_wav.to_string_lossy().to_string(),
-                    sample_rate: 48_000,
-                    total_duration_secs: 0.1,
-                    start_beat: 0.0,
-                    trim_start_secs: 0.0,
-                    duration_secs: 0.1,
-                    loop_total_secs: None,
-                    loop_phase_offset_secs: 0.0,
-                    fade_in_secs: 0.0,
-                    fade_out_secs: 0.0,
-                    peaks: vec![],
-                    original_bpm: Some(100.0),
-                    sync_to_bpm: true,
-                    pitch_semitones: 0.0,
-                    stem_kind: Some("drums".to_string()),
-                    first_downbeat_sec: Some(0.05),
-                }],
+                audio_clips: vec![
+                    ProjectAudioClip {
+                        id: "clip-stem-1".to_string(),
+                        track_id: Some("track-1".to_string()),
+                        name: "Drums Stem".to_string(),
+                        file_path: src_wav.to_string_lossy().to_string(),
+                        sample_rate: 48_000,
+                        total_duration_secs: 0.1,
+                        start_beat: 0.0,
+                        trim_start_secs: 0.0,
+                        duration_secs: 0.05,
+                        loop_total_secs: None,
+                        loop_phase_offset_secs: 0.0,
+                        fade_in_secs: 0.0,
+                        fade_out_secs: 0.0,
+                        peaks: vec![],
+                        original_bpm: Some(100.0),
+                        sync_to_bpm: true,
+                        pitch_semitones: 0.0,
+                        stem_kind: Some("drums".to_string()),
+                        first_downbeat_sec: Some(0.05),
+                    },
+                    ProjectAudioClip {
+                        id: "clip-stem-2-split".to_string(),
+                        track_id: Some("track-1".to_string()),
+                        name: "Drums Stem (Split)".to_string(),
+                        file_path: src_wav.to_string_lossy().to_string(),
+                        sample_rate: 48_000,
+                        total_duration_secs: 0.1,
+                        start_beat: 4.0,
+                        trim_start_secs: 0.05,
+                        duration_secs: 0.05,
+                        loop_total_secs: None,
+                        loop_phase_offset_secs: 0.0,
+                        fade_in_secs: 0.0,
+                        fade_out_secs: 0.0,
+                        peaks: vec![],
+                        original_bpm: Some(100.0),
+                        sync_to_bpm: true,
+                        pitch_semitones: 0.0,
+                        stem_kind: Some("drums".to_string()),
+                        first_downbeat_sec: Some(0.05),
+                    },
+                ],
                 fx: FxParams::default(),
                 mic: ProjectMicSettings {
                     armed: false,
@@ -830,20 +892,21 @@ mod tests {
 
         // Plant an orphaned audio file in <project>/audio/ and verify save prunes it.
         let orphan_audio = proj_dir.join("audio").join("deleted_stem.flac");
-        std::fs::create_dir_all(proj_dir.join("audio")).unwrap();
         std::fs::write(&orphan_audio, b"unused").unwrap();
 
-        let saved = save_project_folder(&proj_dir, project.clone(), None).unwrap();
+        let saved = save_project_folder(&proj_dir, project, None).unwrap();
         assert_eq!(saved.pruned_cache_files, 2);
         assert!(cache_dir.join(&active_cache_file).is_file());
         assert!(!cache_dir.join("stale_orphan.wav").exists());
         assert!(!cache_dir.join("aborted.wav.99-0.tmp").exists());
         assert!(!orphan_audio.exists(), "unreferenced audio file in project/audio/ should be pruned");
 
-        // Verify rayon parallel preload warms StretchCache directly from <project>/.cache/
+        // Verify rayon parallel preload deduplicates both split clips into 1 cache hit from `<project>/.cache/`
+        let loaded = load_project_folder(&proj_dir, None).unwrap();
         let cache = StretchCache::new();
         cache.set_project_dir(Some(&proj_dir));
-        let items = collect_active_stretch_items(&project);
+        let items = collect_active_stretch_items(&loaded.project, &proj_dir);
+        assert_eq!(items.len(), 1, "two split clips sharing one file must deduplicate to 1 StretchKey");
         assert_eq!(cache.preload_from_disk_parallel(items), 1);
         let hit = cache.get_ram(&active_key).expect("expected RAM cache hit after preload");
         let expected = [0.2f32, -0.2, 0.4];

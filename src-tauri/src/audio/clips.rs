@@ -35,16 +35,6 @@ pub struct ScheduledAudioClipInput {
 }
 
 impl ScheduledAudioClipInput {
-    /// Returns `clip_id` when present, falling back to `file_path` for legacy callers.
-    #[inline]
-    pub fn resolved_clip_id(&self) -> &str {
-        if self.clip_id.is_empty() {
-            &self.file_path
-        } else {
-            &self.clip_id
-        }
-    }
-
     /// Returns total played source duration (including any loop iterations).
     #[inline]
     pub fn effective_total_secs(&self) -> f64 {

@@ -182,15 +182,15 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   );
 
   const handleMoveAudioClip = useCallback(
-    (tid: string, cid: string, nextBeat: number) => {
-      moveAudioClip(tid, cid, nextBeat, false, false);
+    (tid: string, cid: string, nextBeat: number, bypassSnap = false) => {
+      moveAudioClip(tid, cid, nextBeat, false, false, bypassSnap);
     },
     [moveAudioClip]
   );
 
   const handleMoveMidiClip = useCallback(
-    (tid: string, cid: string, nextBeat: number) => {
-      moveMidiClip(tid, cid, nextBeat, false, false);
+    (tid: string, cid: string, nextBeat: number, bypassSnap = false) => {
+      moveMidiClip(tid, cid, nextBeat, false, false, bypassSnap);
     },
     [moveMidiClip]
   );
@@ -235,9 +235,18 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
       return isDrumTrackForPitchFilter(t.preset, inst.isDrum);
     };
 
+    const cancelClone = () => {
+      altCloneRef.current = null;
+      setAltCloneGhost(null);
+    };
+
     const onPointerMove = (e: PointerEvent) => {
       const cur = altCloneRef.current;
       if (!cur) return;
+      if (!e.altKey) {
+        cancelClone();
+        return;
+      }
       const dx = e.clientX - cur.payload.startClientX;
       const dy = e.clientY - cur.payload.startClientY;
       const didMove = cur.didMove || Math.hypot(dx, dy) >= 4;
@@ -281,11 +290,10 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
       setAltCloneGhost(next);
     };
 
-    const onPointerUp = () => {
+    const onPointerUp = (e: PointerEvent) => {
       const cur = altCloneRef.current;
-      altCloneRef.current = null;
-      setAltCloneGhost(null);
-      if (cur && cur.didMove && cur.compatible) {
+      cancelClone();
+      if (cur && cur.didMove && cur.compatible && e.altKey) {
         cloneClipToTrack(
           cur.payload.sourceTrackId,
           cur.payload.clipId,
@@ -296,13 +304,30 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
       }
     };
 
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        cancelClone();
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === "Alt") {
+        cancelClone();
+      }
+    };
+
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
-    window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("pointercancel", cancelClone);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
     return () => {
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("pointercancel", cancelClone);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
     };
   }, [Boolean(altCloneGhost), zoom, snapEnabled, tracks, cloneClipToTrack]);
 

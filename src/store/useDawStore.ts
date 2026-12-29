@@ -128,17 +128,7 @@ export function getAudioClipDurationBeats(
   clip: Pick<AudioClip, "durationSecs" | "loopTotalSecs" | "originalBpm" | "syncToBpm">,
   projectBpm: number
 ): number {
-  const refBpm =
-    clip.syncToBpm && clip.originalBpm && clip.originalBpm > 1
-      ? clip.originalBpm
-      : Math.max(40, projectBpm || 120);
-  const secs =
-    typeof clip.loopTotalSecs === "number" &&
-    Number.isFinite(clip.loopTotalSecs) &&
-    clip.loopTotalSecs > 0
-      ? clip.loopTotalSecs
-      : clip.durationSecs || 0;
-  return Math.max(0.05, secs) * (refBpm / 60);
+  return getAudioClipEffectiveDurationBeats(clip, projectBpm);
 }
 
 /** Computes dynamic bar count so full 3–5 min imported songs never clip at Bar 32. */
@@ -285,7 +275,8 @@ interface DawState {
     clipId: string,
     nextStartBeat: number,
     commitHistory?: boolean,
-    syncNow?: boolean
+    syncNow?: boolean,
+    bypassSnap?: boolean
   ) => void;
   trimMidiClip: (
     trackId: string,
@@ -424,7 +415,8 @@ interface DawState {
     clipId: string,
     newStartBeat: number,
     commitHistory?: boolean,
-    syncNow?: boolean
+    syncNow?: boolean,
+    bypassSnap?: boolean
   ) => void;
   trimAudioClip: (
     trackId: string,
@@ -1420,13 +1412,18 @@ export const useDawStore = create<DawState>((set, get) => ({
     clipId,
     nextStartBeat,
     commitHistory = false,
-    syncNow = false
+    syncNow = false,
+    bypassSnap = false
   ) => {
     set((state) => {
       const maxBeats =
         computeTimelineTotalBars(state.tracks, state.bpm, state.markers) *
         BEATS_PER_BAR;
-      const snapped = snapBeat(nextStartBeat, state.snapEnabled, maxBeats);
+      const snapped = snapBeat(
+        nextStartBeat,
+        state.snapEnabled && !bypassSnap,
+        maxBeats
+      );
       const nextTracks = state.tracks.map((t) => {
         if (t.id !== trackId || !isTrackMidiActive(t)) return t;
         const clips = (t.midiClips ?? []).map((mc) =>
@@ -3521,7 +3518,8 @@ export const useDawStore = create<DawState>((set, get) => ({
       }
 
       const maxBeats =
-        computeTimelineTotalBars(tracks, state.bpm) * BEATS_PER_BAR;
+        computeTimelineTotalBars(tracks, state.bpm, state.markers) *
+        BEATS_PER_BAR;
       const startBeat = snapBeat(
         playbackClock.getBeat(),
         state.snapEnabled,
@@ -3625,7 +3623,8 @@ export const useDawStore = create<DawState>((set, get) => ({
       const inst = getInstrumentById(track.instrumentId);
 
       const maxBeats =
-        computeTimelineTotalBars(state.tracks, state.bpm) * BEATS_PER_BAR;
+        computeTimelineTotalBars(state.tracks, state.bpm, state.markers) *
+        BEATS_PER_BAR;
       const newNotes: TrackNote[] = entries.map((e) => {
         const snappedStart = snapBeat(e.startBeat, state.snapEnabled, maxBeats);
         const dur = inst.isDrum
@@ -3733,7 +3732,8 @@ export const useDawStore = create<DawState>((set, get) => ({
   ) => {
     set((state) => {
       const maxBeats =
-        computeTimelineTotalBars(state.tracks, state.bpm) * BEATS_PER_BAR;
+        computeTimelineTotalBars(state.tracks, state.bpm, state.markers) *
+        BEATS_PER_BAR;
       const snapped = snapBeat(newStartBeat, state.snapEnabled, maxBeats);
       const nextTracks = state.tracks.map((t) => {
         if (t.id !== trackId) return t;
@@ -3763,12 +3763,18 @@ export const useDawStore = create<DawState>((set, get) => ({
     clipId,
     newStartBeat,
     commitHistory = false,
-    syncNow = false
+    syncNow = false,
+    bypassSnap = false
   ) => {
     set((state) => {
       const maxBeats =
-        computeTimelineTotalBars(state.tracks, state.bpm) * BEATS_PER_BAR;
-      const snapped = snapBeat(newStartBeat, state.snapEnabled, maxBeats);
+        computeTimelineTotalBars(state.tracks, state.bpm, state.markers) *
+        BEATS_PER_BAR;
+      const snapped = snapBeat(
+        newStartBeat,
+        state.snapEnabled && !bypassSnap,
+        maxBeats
+      );
       const nextTracks = state.tracks.map((t) => {
         if (t.id !== trackId) return t;
         return {

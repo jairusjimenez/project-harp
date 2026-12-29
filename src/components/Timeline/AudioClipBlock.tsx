@@ -235,7 +235,12 @@ interface AudioClipBlockProps {
   scrollContainerRef: RefObject<HTMLDivElement | null>;
   onSelect: (trackId: string, clipId: string, additive?: boolean) => void;
   onPushHistory: () => void;
-  onMove: (trackId: string, clipId: string, nextStartBeat: number) => void;
+  onMove: (
+    trackId: string,
+    clipId: string,
+    nextStartBeat: number,
+    bypassSnap?: boolean
+  ) => void;
   onTrim: (
     trackId: string,
     clipId: string,
@@ -475,7 +480,7 @@ export const AudioClipBlock = memo(function AudioClipBlock({
     const deltaSecs = deltaBeats / beatsPerSec;
 
     if (drag.kind === "move") {
-      onMove(trackId, clip.id, drag.origStartBeat + deltaBeats);
+      onMove(trackId, clip.id, drag.origStartBeat + deltaBeats, e.altKey);
     } else if (drag.kind === "trim-left") {
       if (onTrimEdge && isAudioClipLoopOrPhaseActive(clip)) {
         const nextStartBeat = Math.max(0, drag.origStartBeat + deltaBeats);

@@ -153,7 +153,9 @@ export function trimAudioClipRight(
 }
 
 /** Returns total played source seconds for an audio clip (accounting for loop extension). */
-export function getAudioClipEffectiveDurationSecs(clip: AudioClip): number {
+export function getAudioClipEffectiveDurationSecs(
+  clip: Pick<AudioClip, "durationSecs" | "loopTotalSecs">
+): number {
   const base =
     Number.isFinite(clip.durationSecs) && clip.durationSecs > 0
       ? clip.durationSecs
@@ -169,7 +171,10 @@ export function getAudioClipEffectiveDurationSecs(clip: AudioClip): number {
 }
 
 /** Returns the reference BPM used to convert an audio clip's source seconds to timeline beats. */
-export function getAudioClipRefBpm(clip: AudioClip, projectBpm: number): number {
+export function getAudioClipRefBpm(
+  clip: Pick<AudioClip, "originalBpm" | "syncToBpm">,
+  projectBpm: number
+): number {
   if (
     clip.syncToBpm &&
     typeof clip.originalBpm === "number" &&
@@ -183,12 +188,70 @@ export function getAudioClipRefBpm(clip: AudioClip, projectBpm: number): number 
 
 /** Returns an audio clip's total visual/musical duration in timeline beats. */
 export function getAudioClipEffectiveDurationBeats(
-  clip: AudioClip,
+  clip: Pick<AudioClip, "durationSecs" | "loopTotalSecs" | "originalBpm" | "syncToBpm">,
   projectBpm: number
 ): number {
   const secs = getAudioClipEffectiveDurationSecs(clip);
   const refBpm = getAudioClipRefBpm(clip, projectBpm);
   return secs * (refBpm / 60);
+}
+
+/** Builds SVG path data for an equal-power (quarter-sine) fade-in or fade-out curve.
+ * Proportionally normalizes `fadeInPx + fadeOutPx > widthPx` to mirror Rust's `equal_power_fade_gain`. */
+export function buildEqualPowerFadeSvgPaths(
+  widthPx: number,
+  heightPx: number,
+  fadeInPx: number,
+  fadeOutPx: number
+): {
+  fadeInFill: string | null;
+  fadeInStroke: string | null;
+  fadeOutFill: string | null;
+  fadeOutStroke: string | null;
+} {
+  const safeW = Number.isFinite(widthPx) && widthPx > 0 ? widthPx : 0;
+  const safeH = Number.isFinite(heightPx) && heightPx > 0 ? heightPx : 0;
+  let safeIn = Number.isFinite(fadeInPx) ? Math.max(0, fadeInPx) : 0;
+  let safeOut = Number.isFinite(fadeOutPx) ? Math.max(0, fadeOutPx) : 0;
+  if (safeW > 0 && safeIn + safeOut > safeW) {
+    const scale = safeW / (safeIn + safeOut);
+    safeIn *= scale;
+    safeOut *= scale;
+  }
+
+  const steps = 12;
+  let fadeInFill: string | null = null;
+  let fadeInStroke: string | null = null;
+  if (safeIn > 1.5 && safeW > 0 && safeH > 0) {
+    const fw = Math.min(safeW, safeIn);
+    const pts: string[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const x = t * fw;
+      const y = (1 - Math.sin(t * Math.PI * 0.5)) * safeH;
+      pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    }
+    fadeInStroke = `M ${pts.join(" L ")}`;
+    fadeInFill = `M 0,0 L ${fw.toFixed(1)},0 L ${[...pts].reverse().join(" L ")} Z`;
+  }
+
+  let fadeOutFill: string | null = null;
+  let fadeOutStroke: string | null = null;
+  if (safeOut > 1.5 && safeW > 0 && safeH > 0) {
+    const fw = Math.min(safeW, safeOut);
+    const startX = safeW - fw;
+    const pts: string[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const x = startX + t * fw;
+      const y = (1 - Math.sin((1 - t) * Math.PI * 0.5)) * safeH;
+      pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    }
+    fadeOutStroke = `M ${pts.join(" L ")}`;
+    fadeOutFill = `M ${startX.toFixed(1)},0 L ${safeW.toFixed(1)},0 L ${safeW.toFixed(1)},${safeH.toFixed(1)} L ${[...pts].reverse().join(" L ")} Z`;
+  }
+
+  return { fadeInFill, fadeInStroke, fadeOutFill, fadeOutStroke };
 }
 
 /** Clamps a (fadeIn, fadeOut) pair so both stay finite, >= 0, and fadeIn + fadeOut <= totalLength. */
@@ -435,10 +498,12 @@ export function reconcileGlobalNotesIntoClips(
   }
 
   const nextClips: MidiClip[] = [];
+  const consumedOrphanIds = new Set<string>();
 
   for (let i = 0; i < normalized.length; i++) {
     const clip = normalized[i];
     const offset = clip.offsetBeats ?? 0;
+    const isLoopedClip = clip.lengthBeats > clip.loopLengthBeats + 1e-4;
     const editableSpan = Math.min(clip.lengthBeats, clip.loopLengthBeats);
     const winEnd = offset + editableSpan;
 
@@ -448,35 +513,140 @@ export function reconcileGlobalNotesIntoClips(
       return nEnd <= offset + 1e-6 || n.startBeat >= winEnd - 1e-6;
     });
 
-    const localEdited: TrackNote[] = assigned[i].map((g) => {
-      let localStart = g.startBeat - clip.startBeat + offset;
-      if (clip.lengthBeats > clip.loopLengthBeats + 1e-4 && localStart >= offset + clip.loopLengthBeats) {
-        localStart =
-          offset +
-          (((localStart - offset) % clip.loopLengthBeats) + clip.loopLengthBeats) %
-            clip.loopLengthBeats;
+    // If all visible notes of an unlooped clip were moved outside its bounds (and none stayed
+    // inside), relocate the clip itself so its ID, name, and fades are preserved.
+    if (
+      !isLoopedClip &&
+      assigned[i].length === 0 &&
+      preservedHidden.length === 0
+    ) {
+      const movedOut = orphans.filter(
+        (o) => !consumedOrphanIds.has(o.id) && idToClipIdx.get(o.id) === i
+      );
+      if (movedOut.length > 0) {
+        let minStart = Infinity;
+        let maxEnd = 0;
+        for (const n of movedOut) {
+          consumedOrphanIds.add(n.id);
+          if (n.startBeat < minStart) minStart = n.startBeat;
+          const end = n.startBeat + n.durationBeats;
+          if (end > maxEnd) maxEnd = end;
+        }
+        const newStartBar = Math.max(0, Math.floor(minStart / 4) * 4);
+        const minSpan = Math.max(clip.lengthBeats, maxEnd - newStartBar);
+        const newLengthBeats = Math.max(
+          MIN_CLIP_BEATS,
+          Math.ceil(minSpan / 4) * 4
+        );
+        const fades = clampFadePair(
+          clip.fadeInBeats ?? 0,
+          clip.fadeOutBeats ?? 0,
+          newLengthBeats,
+          "in"
+        );
+        nextClips.push({
+          ...clip,
+          startBeat: newStartBar,
+          lengthBeats: newLengthBeats,
+          loopLengthBeats: newLengthBeats,
+          offsetBeats: 0,
+          fadeInBeats: fades.fadeIn,
+          fadeOutBeats: fades.fadeOut,
+          notes: movedOut
+            .map((n) => ({
+              ...n,
+              startBeat: Math.max(0, n.startBeat - newStartBar),
+            }))
+            .sort((a, b) => a.startBeat - b.startBeat || a.pitch - b.pitch),
+        });
+        continue;
       }
-      return {
-        ...g,
-        startBeat: Math.max(0, localStart),
-      };
-    });
+    }
+
+    const localEdited: TrackNote[] = assigned[i].map((g) => ({
+      ...g,
+      startBeat: Math.max(0, g.startBeat - clip.startBeat + offset),
+    }));
+
+    let nextLengthBeats = clip.lengthBeats;
+    let nextLoopLengthBeats = clip.loopLengthBeats;
+
+    if (localEdited.length > 0) {
+      let maxLocalEnd = 0;
+      let hasNotePastLoopUnit = false;
+      for (const n of localEdited) {
+        const end = n.startBeat + n.durationBeats;
+        if (end > maxLocalEnd) maxLocalEnd = end;
+        if (isLoopedClip && n.startBeat >= offset + clip.loopLengthBeats - 1e-4) {
+          hasNotePastLoopUnit = true;
+        }
+      }
+
+      const requiredVisibleSpan = Math.max(MIN_CLIP_BEATS, maxLocalEnd - offset);
+      // Find the earliest subsequent clip to avoid needlessly overlapping it when bar-rounding.
+      let nextNeighborStart = Infinity;
+      for (let j = 0; j < normalized.length; j++) {
+        if (j === i) continue;
+        if (normalized[j].startBeat > clip.startBeat + 1e-4) {
+          nextNeighborStart = Math.min(nextNeighborStart, normalized[j].startBeat);
+        }
+      }
+
+      if (isLoopedClip) {
+        // Expand loopLengthBeats instead of modulo-folding Bar 2+ notes onto Bar 1.
+        if (hasNotePastLoopUnit || requiredVisibleSpan > clip.loopLengthBeats + 1e-4) {
+          const expandedLoop = Math.max(
+            clip.loopLengthBeats,
+            Math.ceil(requiredVisibleSpan / 4) * 4
+          );
+          nextLoopLengthBeats = expandedLoop;
+          if (expandedLoop > nextLengthBeats) {
+            nextLengthBeats = expandedLoop;
+          }
+        }
+      } else if (requiredVisibleSpan > clip.lengthBeats + 1e-4) {
+        // Auto-extend unlooped clip length when drawing/resizing overhanging notes.
+        let extended = Math.ceil(requiredVisibleSpan / 4) * 4;
+        if (
+          Number.isFinite(nextNeighborStart) &&
+          clip.startBeat + extended > nextNeighborStart &&
+          nextNeighborStart >= clip.startBeat + requiredVisibleSpan
+        ) {
+          extended = nextNeighborStart - clip.startBeat;
+        }
+        nextLengthBeats = Math.max(requiredVisibleSpan, extended);
+        nextLoopLengthBeats = nextLengthBeats;
+      }
+    }
 
     const combined = [...preservedHidden, ...localEdited].sort(
       (a, b) => a.startBeat - b.startBeat || a.pitch - b.pitch
     );
 
     if (combined.length > 0) {
+      const fades = clampFadePair(
+        clip.fadeInBeats ?? 0,
+        clip.fadeOutBeats ?? 0,
+        nextLengthBeats,
+        "in"
+      );
       nextClips.push({
         ...clip,
+        lengthBeats: nextLengthBeats,
+        loopLengthBeats: nextLoopLengthBeats,
+        fadeInBeats: fades.fadeIn,
+        fadeOutBeats: fades.fadeOut,
         notes: combined,
       });
     }
   }
 
-  // Group orphan notes (drawn in empty timeline regions) into contiguous bar-aligned clips.
-  if (orphans.length > 0) {
-    const sortedOrphans = [...orphans].sort((a, b) => a.startBeat - b.startBeat);
+  // Group remaining orphan notes (drawn in empty timeline regions) into contiguous bar-aligned clips.
+  const remainingOrphans = orphans.filter((o) => !consumedOrphanIds.has(o.id));
+  if (remainingOrphans.length > 0) {
+    const sortedOrphans = [...remainingOrphans].sort(
+      (a, b) => a.startBeat - b.startBeat
+    );
     let groupStartBar = Math.floor(sortedOrphans[0].startBeat / 4) * 4;
     let groupEndBar = Math.max(
       groupStartBar + 4,

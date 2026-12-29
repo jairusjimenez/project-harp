@@ -227,6 +227,16 @@ export const SectionMarkerLane = memo(function SectionMarkerLane({
     }
   };
 
+  const handleMarkerPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    dragRef.current = null;
+  };
+
   const openEditMenu = (
     e: React.MouseEvent<HTMLDivElement>,
     marker: SectionMarker
@@ -283,7 +293,7 @@ export const SectionMarkerLane = memo(function SectionMarkerLane({
             onPointerDown={(e) => handleMarkerPointerDown(e, marker)}
             onPointerMove={handleMarkerPointerMove}
             onPointerUp={(e) => handleMarkerPointerUp(e, marker)}
-            onPointerCancel={(e) => handleMarkerPointerUp(e, marker)}
+            onPointerCancel={handleMarkerPointerCancel}
             onContextMenu={(e) => openEditMenu(e, marker)}
             onDoubleClick={(e) => openEditMenu(e, marker)}
             style={{
@@ -291,7 +301,7 @@ export const SectionMarkerLane = memo(function SectionMarkerLane({
               borderColor: marker.color,
               backgroundColor: `${marker.color}26`,
             }}
-            className="absolute top-[2px] bottom-[2px] z-[6] max-w-[140px] rounded-r-md border-l-[3px] border border-l-current px-1.5 flex items-center gap-1 cursor-grab active:cursor-grabbing hover:brightness-115 transition-all"
+            className="absolute top-[2px] bottom-[2px] z-[6] max-w-[140px] rounded-r-md border-l-[3px] border px-1.5 flex items-center gap-1 cursor-grab active:cursor-grabbing hover:brightness-115 transition-all"
           >
             <span
               style={{ backgroundColor: marker.color }}

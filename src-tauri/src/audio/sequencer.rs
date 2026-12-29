@@ -135,6 +135,25 @@ impl MidiFadePlayer {
         left: &mut [f32],
         right: &mut [f32],
     ) {
+        self.apply_bus_chunk_ex(bus, start_beat, step_beat, None, false, left, right);
+    }
+
+    /// Extended chunk fade processor supporting mid-chunk transport loop wrapping
+    /// (`loop_bounds = Some((loop_start, loop_end))`) and live-monitoring passthrough
+    /// (`allow_gap_monitoring = true` keeps post-fade-out gaps at unity so live notes
+    /// played during transport playback remain audible).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_bus_chunk_ex(
+        &self,
+        bus: u8,
+        start_beat: f64,
+        step_beat: f64,
+        loop_bounds: Option<(f64, f64)>,
+        allow_gap_monitoring: bool,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
         let bus_idx = (bus as usize) % MAX_FX_BUSES;
         if !self.bus_has_regions[bus_idx] || self.regions.is_empty() {
             return;
@@ -143,7 +162,16 @@ impl MidiFadePlayer {
         let target_bus = bus_idx as u8;
 
         for i in 0..frames {
-            let beat = start_beat + step_beat * (i as f64);
+            let raw_beat = start_beat + step_beat * (i as f64);
+            let beat = if let Some((ls, le)) = loop_bounds {
+                if le > ls && raw_beat >= le {
+                    ls + (raw_beat - ls).rem_euclid(le - ls)
+                } else {
+                    raw_beat
+                }
+            } else {
+                raw_beat
+            };
             let mut in_region = false;
             let mut active_gain = 0.0f32;
             let mut latest_end_beat = f64::NEG_INFINITY;
@@ -180,7 +208,7 @@ impl MidiFadePlayer {
 
             let gain = if in_region {
                 active_gain
-            } else if prev_had_fade_out {
+            } else if prev_had_fade_out && !allow_gap_monitoring {
                 0.0
             } else {
                 1.0
@@ -847,6 +875,61 @@ mod tests {
             (l[0] - 1.0).abs() < 1e-5,
             "expected unity after [0, 16] with nested [2, 4] fade-out, got {}",
             l[0]
+        );
+    }
+
+    #[test]
+    fn midi_fade_player_wraps_loop_boundaries_mid_chunk() {
+        let mut fades = MidiFadePlayer::new();
+        // Clip spans [0.0, 4.0] with fade-out only (no fade-in), so at beat 0.0 gain is 1.0,
+        // while at beat 3.99 gain is near 0.0 and past 4.0 without wrapping would stay 0.0.
+        fades.replace_regions(vec![ScheduledMidiFadeRegion {
+            bus: 0,
+            start_beat: 0.0,
+            end_beat: 4.0,
+            fade_in_beats: 0.0,
+            fade_out_beats: 1.0,
+        }]);
+
+        let (mut l, mut r) = ([1.0f32; 4], [1.0f32; 4]);
+        // Beats: 3.98, 3.99, 4.00 (wraps -> 0.00), 4.01 (wraps -> 0.01)
+        fades.apply_bus_chunk_ex(0, 3.98, 0.01, Some((0.0, 4.0)), false, &mut l, &mut r);
+        assert!(l[0] < 0.05, "pre-wrap beat 3.98 should be near 0.0, got {}", l[0]);
+        assert!(
+            (l[2] - 1.0).abs() < 1e-4,
+            "wrapped frame at beat 4.00->0.00 should be unity, got {}",
+            l[2]
+        );
+        assert!(
+            (l[3] - 1.0).abs() < 1e-4,
+            "wrapped frame at beat 4.01->0.01 should be unity, got {}",
+            l[3]
+        );
+    }
+
+    #[test]
+    fn midi_fade_player_allows_live_monitoring_in_post_fade_gap() {
+        let mut fades = MidiFadePlayer::new();
+        fades.replace_regions(vec![ScheduledMidiFadeRegion {
+            bus: 0,
+            start_beat: 0.0,
+            end_beat: 4.0,
+            fade_in_beats: 0.0,
+            fade_out_beats: 1.0,
+        }]);
+
+        // Without live monitoring, post-fade-out gap holds 0.0
+        let (mut l_seq, mut r_seq) = ([1.0f32; 4], [1.0f32; 4]);
+        fades.apply_bus_chunk_ex(0, 5.0, 0.01, None, false, &mut l_seq, &mut r_seq);
+        assert!(l_seq[0].abs() < 1e-5);
+
+        // With live monitoring active, post-fade-out gap passes audio at unity (1.0)
+        let (mut l_live, mut r_live) = ([1.0f32; 4], [1.0f32; 4]);
+        fades.apply_bus_chunk_ex(0, 5.0, 0.01, None, true, &mut l_live, &mut r_live);
+        assert!(
+            (l_live[0] - 1.0).abs() < 1e-5,
+            "expected unity during live monitoring in post-fade gap, got {}",
+            l_live[0]
         );
     }
 }

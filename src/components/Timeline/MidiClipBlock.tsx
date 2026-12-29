@@ -6,9 +6,14 @@ import {
   type RefObject,
 } from "react";
 import { Repeat, X } from "lucide-react";
-import { clampFadePair } from "../../lib/arrangement";
+import {
+  buildEqualPowerFadeSvgPaths,
+  clampFadePair,
+} from "../../lib/arrangement";
 import { SNAP_SUBDIVISION_BEATS } from "../../store/useDawStore";
 import type { MidiClip } from "../../types/daw";
+
+export { buildEqualPowerFadeSvgPaths };
 
 const MAX_MIDI_CANVAS_CSS_WIDTH = 4096;
 
@@ -181,53 +186,6 @@ const MidiPreviewCanvas = memo(function MidiPreviewCanvas({
   );
 });
 
-/** Builds SVG path data for an equal-power (quarter-sine) fade-in or fade-out curve. */
-export function buildEqualPowerFadeSvgPaths(
-  widthPx: number,
-  heightPx: number,
-  fadeInPx: number,
-  fadeOutPx: number
-): {
-  fadeInFill: string | null;
-  fadeInStroke: string | null;
-  fadeOutFill: string | null;
-  fadeOutStroke: string | null;
-} {
-  const steps = 12;
-  let fadeInFill: string | null = null;
-  let fadeInStroke: string | null = null;
-  if (fadeInPx > 1.5) {
-    const fw = Math.min(widthPx, fadeInPx);
-    const pts: string[] = [];
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      const x = t * fw;
-      const y = (1 - Math.sin(t * Math.PI * 0.5)) * heightPx;
-      pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
-    }
-    fadeInStroke = `M ${pts.join(" L ")}`;
-    fadeInFill = `M 0,0 L ${fw.toFixed(1)},0 L ${[...pts].reverse().join(" L ")} Z`;
-  }
-
-  let fadeOutFill: string | null = null;
-  let fadeOutStroke: string | null = null;
-  if (fadeOutPx > 1.5) {
-    const fw = Math.min(widthPx, fadeOutPx);
-    const startX = widthPx - fw;
-    const pts: string[] = [];
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      const x = startX + t * fw;
-      const y = (1 - Math.sin((1 - t) * Math.PI * 0.5)) * heightPx;
-      pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
-    }
-    fadeOutStroke = `M ${pts.join(" L ")}`;
-    fadeOutFill = `M ${startX.toFixed(1)},0 L ${widthPx.toFixed(1)},0 L ${widthPx.toFixed(1)},${heightPx.toFixed(1)} L ${[...pts].reverse().join(" L ")} Z`;
-  }
-
-  return { fadeInFill, fadeInStroke, fadeOutFill, fadeOutStroke };
-}
-
 export interface AltCloneDragStartPayload {
   sourceTrackId: string;
   clipId: string;
@@ -254,7 +212,12 @@ interface MidiClipBlockProps {
   onSelect: (trackId: string, clipId: string, additive: boolean) => void;
   onOpenPianoRoll: (trackId: string, beat: number) => void;
   onPushHistory: () => void;
-  onMove: (trackId: string, clipId: string, nextStartBeat: number) => void;
+  onMove: (
+    trackId: string,
+    clipId: string,
+    nextStartBeat: number,
+    bypassSnap?: boolean
+  ) => void;
   onTrim: (
     trackId: string,
     clipId: string,
@@ -396,7 +359,12 @@ export const MidiClipBlock = memo(function MidiClipBlock({
         : Math.round(v / SNAP_SUBDIVISION_BEATS) * SNAP_SUBDIVISION_BEATS;
 
     if (drag.kind === "move") {
-      onMove(trackId, clip.id, Math.max(0, drag.origStartBeat + deltaBeats));
+      onMove(
+        trackId,
+        clip.id,
+        Math.max(0, drag.origStartBeat + deltaBeats),
+        e.altKey
+      );
     } else if (drag.kind === "trim-left") {
       const nextStart = Math.max(0, snapVal(drag.origStartBeat + deltaBeats));
       onTrim(trackId, clip.id, "left", nextStart);

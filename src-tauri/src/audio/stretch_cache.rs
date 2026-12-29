@@ -29,7 +29,22 @@ pub struct StretchKey {
 }
 
 impl StretchKey {
-    /// Builds a `StretchKey` from clip identity, tempo rate (`project_bpm / original_bpm`),
+    /// Resolves a source audio path to a canonical key string so split/cloned clips
+    /// sharing the same file on disk share one RAM entry and one `.cache/*.wav` render.
+    pub fn canonical_source_key(path: &Path) -> String {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .to_string()
+    }
+
+    /// Builds a `StretchKey` keyed by canonical source file path, tempo rate
+    /// (`project_bpm / original_bpm`), and pitch shift in semitones.
+    pub fn from_source_path(path: &Path, tempo_rate: f64, pitch_semitones: f32) -> Self {
+        Self::from_params(Self::canonical_source_key(path), tempo_rate, pitch_semitones)
+    }
+
+    /// Builds a `StretchKey` from source identity, tempo rate (`project_bpm / original_bpm`),
     /// and pitch shift in semitones.
     pub fn from_params(
         clip_id: impl Into<String>,
@@ -301,23 +316,44 @@ impl StretchCache {
         result
     }
 
-    /// Persists any currently-in-RAM entries matching `keys` to `<project_dir>/.cache/`
-    /// if they are not already on disk (helpful on the very first "Save Project").
-    pub fn persist_ram_entries_for_keys(&self, keys: &[StretchKey]) -> usize {
+    /// Persists any currently-in-RAM entries matching `pairs` (`(dest_key, optional_src_alias)`)
+    /// to `<project_dir>/.cache/` under `dest_key.cache_filename()`. If found only under
+    /// `src_alias` (e.g., first save copying an audio stem into `<project>/audio/`), promotes
+    /// the entry under `dest_key` in RAM as well.
+    pub fn persist_ram_entries_with_aliases(
+        &self,
+        pairs: &[(StretchKey, Option<StretchKey>)],
+    ) -> usize {
         let Some(dir) = self.cache_dir() else {
             return 0;
         };
-        let to_write: Vec<(String, StretchedEntry)> = {
+        let mut to_write: Vec<(String, StretchedEntry)> = Vec::new();
+        let mut to_promote: Vec<(StretchKey, StretchedEntry)> = Vec::new();
+        let mut seen = HashSet::new();
+
+        {
             let Ok(ram) = self.ram.lock() else {
                 return 0;
             };
-            keys.iter()
-                .filter_map(|k| {
-                    ram.get(k)
-                        .map(|rec| (k.cache_filename(), rec.entry.clone()))
-                })
-                .collect()
-        };
+            for (dest_key, alias_key) in pairs {
+                let filename = dest_key.cache_filename();
+                if !seen.insert(filename.clone()) {
+                    continue;
+                }
+                if let Some(rec) = ram.get(dest_key) {
+                    to_write.push((filename, rec.entry.clone()));
+                } else if let Some(alias) = alias_key {
+                    if let Some(rec) = ram.get(alias) {
+                        to_promote.push((dest_key.clone(), rec.entry.clone()));
+                        to_write.push((filename, rec.entry.clone()));
+                    }
+                }
+            }
+        }
+
+        for (dest_key, entry) in to_promote {
+            self.insert_ram(dest_key, entry);
+        }
 
         let mut written = 0usize;
         for (filename, entry) in to_write {
@@ -892,6 +928,27 @@ mod tests {
         assert!(!cache_dir.join("oldest.wav").exists());
         assert!(!cache_dir.join("middle.wav").exists());
         assert!(cache_dir.join("newest.wav").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stretch_key_from_source_path_deduplicates_equivalent_paths_and_aliases() {
+        let root = std::env::temp_dir().join(format!(
+            "project_harp_test_stretch_source_key_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let audio_dir = root.join("audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        let file_a = audio_dir.join("stem.wav");
+        std::fs::write(&file_a, b"stub").unwrap();
+        let unnormalized = audio_dir.join(".").join("stem.wav");
+
+        let k_a = StretchKey::from_source_path(&file_a, 1.25, 2.0);
+        let k_b = StretchKey::from_source_path(&unnormalized, 1.25, 2.0);
+        assert_eq!(k_a, k_b);
+        assert_eq!(k_a.cache_filename(), k_b.cache_filename());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -678,6 +678,7 @@ fn main() {
                     hall_send: tr.default_hall_send as f32 / 100.0,
                     notes,
                     control_events,
+                    midi_fade_regions: Vec::new(),
                     audio_clips: Vec::new(),
                 });
             } else {
@@ -693,12 +694,17 @@ fn main() {
                     hall_send: 0.0,
                     notes: Vec::new(),
                     control_events: Vec::new(),
+                    midi_fade_regions: Vec::new(),
                     audio_clips: vec![ScheduledAudioClipInput {
                         clip_id: format!("clip-{kind}"),
                         file_path: wav_path.to_string_lossy().to_string(),
                         start_beat: 0.0,
                         trim_start_secs,
                         duration_secs,
+                        loop_total_secs: None,
+                        loop_phase_offset_secs: 0.0,
+                        fade_in_secs: 0.0,
+                        fade_out_secs: 0.0,
                         gain: 1.0,
                         track_bus: bus,
                         original_bpm: Some(bpm),
@@ -901,6 +907,7 @@ fn main() {
             hall_send: tr.default_hall_send as f32 / 100.0,
             notes,
             control_events,
+            midi_fade_regions: Vec::new(),
             audio_clips: Vec::new(),
         });
     }

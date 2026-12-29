@@ -35,7 +35,10 @@ use mixer::{
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use rustysynth::SoundFont;
-use sequencer::{ScheduledControlEvent, ScheduledNote, TimelineSequencer};
+use sequencer::{
+    MidiFadePlayer, ScheduledControlEvent, ScheduledMidiFadeRegion, ScheduledNote,
+    TimelineSequencer,
+};
 use serde::Serialize;
 use sfz::{SfzBusUpdate, SfzInstrument, SfzRegistry};
 use soundfont::{
@@ -224,6 +227,7 @@ enum AudioGarbage {
     Sfz(Arc<SfzInstrument>),
     Notes(Vec<ScheduledNote>),
     Controls(Vec<ScheduledControlEvent>),
+    MidiFades(Vec<ScheduledMidiFadeRegion>),
     Clips(Vec<ScheduledAudioClip>),
     Samples(Arc<Vec<f32>>),
 }
@@ -238,6 +242,7 @@ struct AudioConsumers {
     cmd_rx: Consumer<AudioCommand>,
     seq_rx: Consumer<Vec<ScheduledNote>>,
     ctrl_rx: Consumer<Vec<ScheduledControlEvent>>,
+    midi_fade_rx: Consumer<Vec<ScheduledMidiFadeRegion>>,
     sf_rx: Consumer<Box<SoundFontBank>>,
     sfz_rx: Consumer<SfzBusUpdate>,
     clip_rx: Consumer<Vec<ScheduledAudioClip>>,
@@ -257,6 +262,7 @@ pub struct AudioEngine {
     cmd_tx: Mutex<Producer<AudioCommand>>,
     seq_tx: Mutex<Producer<Vec<ScheduledNote>>>,
     ctrl_tx: Mutex<Producer<Vec<ScheduledControlEvent>>>,
+    midi_fade_tx: Mutex<Producer<Vec<ScheduledMidiFadeRegion>>>,
     sf_tx: Mutex<Producer<Box<SoundFontBank>>>,
     sfz_tx: Mutex<Producer<SfzBusUpdate>>,
     sfz_registry: Arc<SfzRegistry>,
@@ -279,6 +285,7 @@ impl AudioEngine {
         let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(512);
         let (seq_tx, seq_rx) = RingBuffer::<Vec<ScheduledNote>>::new(16);
         let (ctrl_tx, ctrl_rx) = RingBuffer::<Vec<ScheduledControlEvent>>::new(16);
+        let (midi_fade_tx, midi_fade_rx) = RingBuffer::<Vec<ScheduledMidiFadeRegion>>::new(16);
         let (sf_tx, sf_rx) = RingBuffer::<Box<SoundFontBank>>::new(4);
         let (sfz_tx, sfz_rx) = RingBuffer::<SfzBusUpdate>::new(64);
         let (clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(16);
@@ -297,6 +304,7 @@ impl AudioEngine {
             cmd_rx,
             seq_rx,
             ctrl_rx,
+            midi_fade_rx,
             sf_rx,
             sfz_rx,
             clip_rx,
@@ -405,6 +413,7 @@ impl AudioEngine {
             cmd_tx: Mutex::new(cmd_tx),
             seq_tx: Mutex::new(seq_tx),
             ctrl_tx: Mutex::new(ctrl_tx),
+            midi_fade_tx: Mutex::new(midi_fade_tx),
             sf_tx: Mutex::new(sf_tx),
             sfz_tx: Mutex::new(sfz_tx),
             sfz_registry,
@@ -612,7 +621,11 @@ impl AudioEngine {
                 sample_rate,
                 start_beat: item.start_beat,
                 trim_start_secs: item.trim_start_secs / applied_tempo,
-                duration_secs: item.duration_secs / applied_tempo,
+                duration_secs: item.effective_total_secs() / applied_tempo,
+                loop_unit_secs: item.duration_secs / applied_tempo,
+                loop_phase_offset_secs: item.loop_phase_offset_secs / applied_tempo,
+                fade_in_secs: item.fade_in_secs / applied_tempo,
+                fade_out_secs: item.fade_out_secs / applied_tempo,
                 gain: item.gain,
                 track_bus: item.track_bus % (MAX_FX_BUSES as u8),
             });
@@ -819,6 +832,13 @@ impl AudioEngine {
         }
     }
 
+    pub fn sync_midi_fade_regions(&self, mut regions: Vec<ScheduledMidiFadeRegion>) {
+        sequencer::sort_midi_fade_regions(&mut regions);
+        if let Ok(mut tx) = self.midi_fade_tx.lock() {
+            let _ = tx.push(regions);
+        }
+    }
+
     /// Updates a single track bus's FX chain lock-free (converts to stack-only Copy config on UI thread).
     pub fn set_track_fx(&self, bus: u8, params: FxParams) {
         let config = params.to_rt_config();
@@ -909,6 +929,7 @@ struct RenderState {
     metronome: MetronomeVoice,
     backend: SynthBackend,
     sequencer: TimelineSequencer,
+    midi_fades: MidiFadePlayer,
     clip_player: AudioClipPlayer,
     fx_chains: Vec<TrackFxChain>,
     bus_smoothers: [BusGainSmoother; MAX_FX_BUSES],
@@ -940,6 +961,7 @@ impl RenderState {
             metronome: MetronomeVoice::new(),
             backend: SynthBackend::fallback(),
             sequencer: TimelineSequencer::new(),
+            midi_fades: MidiFadePlayer::new(),
             clip_player: AudioClipPlayer::new(),
             fx_chains,
             bus_smoothers: std::array::from_fn(|_| BusGainSmoother::new()),
@@ -1029,6 +1051,12 @@ impl RenderState {
             if self.was_playing {
                 self.sequencer
                     .chase_controls_to(self.local_beat, &mut self.backend);
+            }
+        }
+        while let Ok(new_fades) = consumers.midi_fade_rx.pop() {
+            let old = self.midi_fades.replace_regions(new_fades);
+            if old.capacity() > 0 {
+                self.defer_drop(AudioGarbage::MidiFades(old), &mut consumers.garbage_tx);
             }
         }
         while let Ok(new_clips) = consumers.clip_rx.pop() {
@@ -1206,6 +1234,15 @@ impl RenderState {
                         &mut self.bus_right[..chunk],
                         sample_rate,
                     );
+                    if playing && synth_active {
+                        self.midi_fades.apply_bus_chunk(
+                            bus as u8,
+                            chunk_start_beat,
+                            step_beat,
+                            &mut self.bus_left[..chunk],
+                            &mut self.bus_right[..chunk],
+                        );
+                    }
 
                     let clip_active = if playing {
                         self.clip_player.render_bus_chunk(
@@ -1485,6 +1522,7 @@ mod tests {
         let (_cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(16);
         let (_seq_tx, seq_rx) = RingBuffer::<Vec<ScheduledNote>>::new(4);
         let (_ctrl_tx, ctrl_rx) = RingBuffer::<Vec<ScheduledControlEvent>>::new(4);
+        let (_mf_tx, midi_fade_rx) = RingBuffer::<Vec<ScheduledMidiFadeRegion>>::new(4);
         let (_sf_tx, sf_rx) = RingBuffer::<Box<SoundFontBank>>::new(2);
         let (_sfz_tx, sfz_rx) = RingBuffer::<SfzBusUpdate>::new(4);
         let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
@@ -1496,6 +1534,7 @@ mod tests {
             cmd_rx,
             seq_rx,
             ctrl_rx,
+            midi_fade_rx,
             sf_rx,
             sfz_rx,
             clip_rx,
@@ -1542,6 +1581,7 @@ mod tests {
         let (_cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(16);
         let (mut seq_tx, seq_rx) = RingBuffer::<Vec<ScheduledNote>>::new(4);
         let (_ctrl_tx, ctrl_rx) = RingBuffer::<Vec<ScheduledControlEvent>>::new(4);
+        let (_mf_tx, midi_fade_rx) = RingBuffer::<Vec<ScheduledMidiFadeRegion>>::new(4);
         let (_sf_tx, sf_rx) = RingBuffer::<Box<SoundFontBank>>::new(2);
         let (_sfz_tx, sfz_rx) = RingBuffer::<SfzBusUpdate>::new(4);
         let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
@@ -1567,6 +1607,7 @@ mod tests {
             cmd_rx,
             seq_rx,
             ctrl_rx,
+            midi_fade_rx,
             sf_rx,
             sfz_rx,
             clip_rx,
@@ -1600,6 +1641,7 @@ mod tests {
         let (_cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(16);
         let (mut seq_tx, seq_rx) = RingBuffer::<Vec<ScheduledNote>>::new(4);
         let (_ctrl_tx, ctrl_rx) = RingBuffer::<Vec<ScheduledControlEvent>>::new(4);
+        let (_mf_tx, midi_fade_rx) = RingBuffer::<Vec<ScheduledMidiFadeRegion>>::new(4);
         let (_sf_tx, sf_rx) = RingBuffer::<Box<SoundFontBank>>::new(2);
         let (_sfz_tx, sfz_rx) = RingBuffer::<SfzBusUpdate>::new(4);
         let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
@@ -1626,6 +1668,7 @@ mod tests {
             cmd_rx,
             seq_rx,
             ctrl_rx,
+            midi_fade_rx,
             sf_rx,
             sfz_rx,
             clip_rx,

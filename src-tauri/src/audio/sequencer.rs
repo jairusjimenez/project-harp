@@ -1,6 +1,7 @@
 //! Lock-free, sample-accurate timeline note sequencer.
 //! Plays back recorded drum hits and melodic notes directly inside the real-time audio callback.
 
+use crate::audio::clips::equal_power_fade_gain;
 use crate::audio::fx::MAX_FX_BUSES;
 use crate::audio::soundfont::SynthBackend;
 use serde::{Deserialize, Serialize};
@@ -69,6 +70,126 @@ pub fn sort_scheduled_controls(controls: &mut [ScheduledControlEvent]) {
 fn ensure_controls_sorted(controls: &mut [ScheduledControlEvent]) {
     if !controls.windows(2).all(|w| w[0].beat <= w[1].beat) {
         sort_scheduled_controls(controls);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledMidiFadeRegion {
+    pub bus: u8,
+    pub start_beat: f64,
+    pub end_beat: f64,
+    #[serde(default)]
+    pub fade_in_beats: f64,
+    #[serde(default)]
+    pub fade_out_beats: f64,
+}
+
+/// Sorts MIDI fade regions by `(bus, start_beat)` off the RT thread.
+pub fn sort_midi_fade_regions(regions: &mut [ScheduledMidiFadeRegion]) {
+    regions.sort_unstable_by(|a, b| {
+        a.bus
+            .cmp(&b.bus)
+            .then_with(|| a.start_beat.total_cmp(&b.start_beat))
+            .then_with(|| a.end_beat.total_cmp(&b.end_beat))
+    });
+}
+
+/// Zero-allocation per-bus equal-power fade envelope player for MIDI clips.
+/// Applied to synth bus output during timeline playback and offline mixdown.
+pub struct MidiFadePlayer {
+    regions: Vec<ScheduledMidiFadeRegion>,
+    bus_has_regions: [bool; MAX_FX_BUSES],
+}
+
+impl MidiFadePlayer {
+    pub fn new() -> Self {
+        Self {
+            regions: Vec::new(),
+            bus_has_regions: [false; MAX_FX_BUSES],
+        }
+    }
+
+    pub fn replace_regions(
+        &mut self,
+        mut regions: Vec<ScheduledMidiFadeRegion>,
+    ) -> Vec<ScheduledMidiFadeRegion> {
+        sort_midi_fade_regions(&mut regions);
+        self.bus_has_regions = [false; MAX_FX_BUSES];
+        for r in &regions {
+            let bus = (r.bus as usize) % MAX_FX_BUSES;
+            self.bus_has_regions[bus] = true;
+        }
+        std::mem::replace(&mut self.regions, regions)
+    }
+
+    /// Multiplies `left`/`right` in-place by the active clip fade gain for `bus`.
+    /// When a preceding clip on `bus` faded out (`fade_out_beats > 1e-4`), the gap
+    /// after it stays at `0.0` so synth release tails do not pop back up to unity.
+    #[inline]
+    pub fn apply_bus_chunk(
+        &self,
+        bus: u8,
+        start_beat: f64,
+        step_beat: f64,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        let bus_idx = (bus as usize) % MAX_FX_BUSES;
+        if !self.bus_has_regions[bus_idx] || self.regions.is_empty() {
+            return;
+        }
+        let frames = left.len().min(right.len());
+        let target_bus = bus_idx as u8;
+
+        for i in 0..frames {
+            let beat = start_beat + step_beat * (i as f64);
+            let mut in_region = false;
+            let mut active_gain = 0.0f32;
+            let mut prev_had_fade_out = false;
+
+            for r in &self.regions {
+                let r_bus = (r.bus as usize % MAX_FX_BUSES) as u8;
+                if r_bus != target_bus {
+                    continue;
+                }
+                if beat >= r.start_beat && beat <= r.end_beat {
+                    let g = equal_power_fade_gain(
+                        beat - r.start_beat,
+                        r.end_beat - r.start_beat,
+                        r.fade_in_beats,
+                        r.fade_out_beats,
+                    );
+                    if !in_region || g > active_gain {
+                        active_gain = g;
+                    }
+                    in_region = true;
+                } else if r.end_beat < beat {
+                    prev_had_fade_out = r.fade_out_beats > 1e-4;
+                } else if r.start_beat > beat {
+                    break;
+                }
+            }
+
+            let gain = if in_region {
+                active_gain
+            } else if prev_had_fade_out {
+                0.0
+            } else {
+                1.0
+            };
+
+            if (gain - 1.0).abs() > 1e-6 {
+                left[i] *= gain;
+                right[i] *= gain;
+            }
+        }
+    }
+}
+
+impl Default for MidiFadePlayer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -637,6 +758,57 @@ mod tests {
         assert!(
             seq.active.iter().any(|s| s.active && s.channel == 0 && s.note == 60),
             "extended active note should remain active past beat 2.0 until beat 4.0"
+        );
+    }
+
+    #[test]
+    fn midi_fade_player_applies_equal_power_ramps_and_holds_zero_after_fade_out() {
+        let mut fades = MidiFadePlayer::new();
+        fades.replace_regions(vec![
+            ScheduledMidiFadeRegion {
+                bus: 0,
+                start_beat: 0.0,
+                end_beat: 4.0,
+                fade_in_beats: 1.0,
+                fade_out_beats: 1.0,
+            },
+            ScheduledMidiFadeRegion {
+                bus: 0,
+                start_beat: 6.0,
+                end_beat: 8.0,
+                fade_in_beats: 0.0,
+                fade_out_beats: 0.0,
+            },
+        ]);
+
+        // 1. Fade-in at beat 0.0 -> near zero
+        let (mut l, mut r) = ([1.0f32; 4], [1.0f32; 4]);
+        fades.apply_bus_chunk(0, 0.0, 0.01, &mut l, &mut r);
+        assert!(l[0].abs() < 1e-4, "expected 0.0 at start of fade-in, got {}", l[0]);
+
+        // 2. Mid-clip at beat 2.0 -> unity
+        let (mut l_mid, mut r_mid) = ([1.0f32; 4], [1.0f32; 4]);
+        fades.apply_bus_chunk(0, 2.0, 0.01, &mut l_mid, &mut r_mid);
+        assert!((l_mid[0] - 1.0).abs() < 1e-5);
+
+        // 3. Fade-out at beat 3.5 -> ~sin(PI/4)
+        let (mut l_fo, mut r_fo) = ([1.0f32; 4], [1.0f32; 4]);
+        fades.apply_bus_chunk(0, 3.5, 0.01, &mut l_fo, &mut r_fo);
+        let expected = std::f32::consts::FRAC_PI_4.sin();
+        assert!((l_fo[0] - expected).abs() < 1e-3, "got {}", l_fo[0]);
+
+        // 4. Post-fade-out gap (beat 4.5) must stay at 0.0 so release tail does not pop back up
+        let (mut l_gap, mut r_gap) = ([1.0f32; 4], [1.0f32; 4]);
+        fades.apply_bus_chunk(0, 4.5, 0.01, &mut l_gap, &mut r_gap);
+        assert!(l_gap[0].abs() < 1e-5, "expected 0.0 in post-fade gap, got {}", l_gap[0]);
+
+        // 5. Second clip has fade_out_beats == 0.0 -> gap after beat 8.0 stays unity (1.0)
+        let (mut l_after, mut r_after) = ([1.0f32; 4], [1.0f32; 4]);
+        fades.apply_bus_chunk(0, 8.5, 0.01, &mut l_after, &mut r_after);
+        assert!(
+            (l_after[0] - 1.0).abs() < 1e-5,
+            "expected unity after non-faded clip, got {}",
+            l_after[0]
         );
     }
 }

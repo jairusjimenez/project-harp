@@ -84,6 +84,7 @@ pub fn run() {
             commands::audio_note_off,
             commands::sequencer_sync_notes,
             commands::sequencer_sync_controls,
+            commands::sequencer_sync_midi_fades,
             commands::audio_list_soundfont_presets,
             commands::soundpack_list,
             commands::soundpack_install,

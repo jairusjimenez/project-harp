@@ -11,7 +11,7 @@ use crate::audio::{
         MicMeterSnapshot, MicStatus, RecordedAudioClip,
     },
     mixer::MasterMeterSnapshot,
-    sequencer::{ScheduledControlEvent, ScheduledNote},
+    sequencer::{ScheduledControlEvent, ScheduledMidiFadeRegion, ScheduledNote},
     soundfont::{SoundFontPresetInfo, SoundFontStatus},
     stretch_cache::{AudioCacheStats, ClearAudioCacheResult},
     AudioEngine, TransportSnapshot,
@@ -142,6 +142,14 @@ pub fn sequencer_sync_controls(
     engine: State<'_, AudioEngine>,
 ) {
     engine.sync_sequencer_controls(controls);
+}
+
+#[tauri::command]
+pub fn sequencer_sync_midi_fades(
+    regions: Vec<ScheduledMidiFadeRegion>,
+    engine: State<'_, AudioEngine>,
+) {
+    engine.sync_midi_fade_regions(regions);
 }
 
 #[tauri::command]

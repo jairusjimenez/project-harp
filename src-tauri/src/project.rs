@@ -39,6 +39,33 @@ pub struct ProjectTrackNote {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProjectSectionMarker {
+    pub id: String,
+    pub name: String,
+    pub beat: f64,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMidiClip {
+    pub id: String,
+    pub name: String,
+    pub start_beat: f64,
+    pub length_beats: f64,
+    pub loop_length_beats: f64,
+    #[serde(default)]
+    pub offset_beats: f64,
+    #[serde(default)]
+    pub fade_in_beats: f64,
+    #[serde(default)]
+    pub fade_out_beats: f64,
+    #[serde(default)]
+    pub notes: Vec<ProjectTrackNote>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectAudioClip {
     pub id: String,
     #[serde(default)]
@@ -50,6 +77,14 @@ pub struct ProjectAudioClip {
     pub start_beat: f64,
     pub trim_start_secs: f64,
     pub duration_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_total_secs: Option<f64>,
+    #[serde(default)]
+    pub loop_phase_offset_secs: f64,
+    #[serde(default)]
+    pub fade_in_secs: f64,
+    #[serde(default)]
+    pub fade_out_secs: f64,
     #[serde(default)]
     pub peaks: Vec<f32>,
     #[serde(default)]
@@ -152,6 +187,8 @@ pub struct ProjectTrack {
     pub chord_mode: String,
     #[serde(default)]
     pub notes: Vec<ProjectTrackNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_clips: Vec<ProjectMidiClip>,
     #[serde(default)]
     pub control_events: Vec<ProjectControlEvent>,
     #[serde(default)]
@@ -184,6 +221,8 @@ pub struct ProjectFile {
     pub loop_end_beat: f64,
     #[serde(default)]
     pub default_selected_track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<ProjectSectionMarker>,
     pub tracks: Vec<ProjectTrack>,
 }
 
@@ -536,6 +575,7 @@ mod tests {
             loop_start_beat: 0.0,
             loop_end_beat: 16.0,
             default_selected_track_id: None,
+            markers: vec![],
             tracks: vec![ProjectTrack {
                 id: "track-mic-1".to_string(),
                 name: "Vocals".to_string(),
@@ -560,6 +600,7 @@ mod tests {
                 one_key_chords: false,
                 chord_mode: "auto".to_string(),
                 notes: vec![],
+                midi_clips: vec![],
                 control_events: vec![],
                 audio_clips: vec![ProjectAudioClip {
                     id: "clip-1".to_string(),
@@ -571,6 +612,10 @@ mod tests {
                     start_beat: 2.0,
                     trim_start_secs: 0.0,
                     duration_secs: 0.1,
+                    loop_total_secs: None,
+                    loop_phase_offset_secs: 0.0,
+                    fade_in_secs: 0.0,
+                    fade_out_secs: 0.0,
                     peaks: vec![],
                     original_bpm: Some(110.0),
                     sync_to_bpm: true,
@@ -723,6 +768,7 @@ mod tests {
             loop_start_beat: 0.0,
             loop_end_beat: 16.0,
             default_selected_track_id: None,
+            markers: vec![],
             tracks: vec![ProjectTrack {
                 id: "track-1".to_string(),
                 name: "Drums".to_string(),
@@ -747,6 +793,7 @@ mod tests {
                 one_key_chords: false,
                 chord_mode: "auto".to_string(),
                 notes: vec![],
+                midi_clips: vec![],
                 control_events: vec![],
                 audio_clips: vec![ProjectAudioClip {
                     id: "clip-stem-1".to_string(),
@@ -758,6 +805,10 @@ mod tests {
                     start_beat: 0.0,
                     trim_start_secs: 0.0,
                     duration_secs: 0.1,
+                    loop_total_secs: None,
+                    loop_phase_offset_secs: 0.0,
+                    fade_in_secs: 0.0,
+                    fade_out_secs: 0.0,
                     peaks: vec![],
                     original_bpm: Some(100.0),
                     sync_to_bpm: true,
@@ -827,6 +878,7 @@ mod tests {
             loop_end_beat: 16.0,
             musical_key: None,
             default_selected_track_id: None,
+            markers: vec![],
             tracks: vec![ProjectTrack {
                 id: "track-1".to_string(),
                 name: "Vocals".to_string(),
@@ -851,6 +903,7 @@ mod tests {
                 one_key_chords: false,
                 chord_mode: "auto".to_string(),
                 notes: vec![],
+                midi_clips: vec![],
                 control_events: vec![],
                 audio_clips: vec![
                     ProjectAudioClip {
@@ -863,6 +916,10 @@ mod tests {
                         start_beat: 0.0,
                         trim_start_secs: 0.0,
                         duration_secs: 0.1,
+                        loop_total_secs: None,
+                        loop_phase_offset_secs: 0.0,
+                        fade_in_secs: 0.0,
+                        fade_out_secs: 0.0,
                         peaks: vec![],
                         original_bpm: None,
                         sync_to_bpm: false,
@@ -880,6 +937,10 @@ mod tests {
                         start_beat: 1.0,
                         trim_start_secs: 0.0,
                         duration_secs: 0.1,
+                        loop_total_secs: None,
+                        loop_phase_offset_secs: 0.0,
+                        fade_in_secs: 0.0,
+                        fade_out_secs: 0.0,
                         peaks: vec![],
                         original_bpm: None,
                         sync_to_bpm: false,
@@ -1036,5 +1097,166 @@ mod tests {
         let rt: ProjectTrack = serde_json::from_str(&json).expect("deserialize drum mute/solo");
         assert_eq!(rt.muted_drum_pitches, vec![42, 46]);
         assert_eq!(rt.solo_drum_pitches, vec![36]);
+    }
+
+    #[test]
+    fn project_round_trips_markers_midi_clips_and_loads_legacy_json() {
+        let root = std::env::temp_dir().join(format!("harp_arrangement_io_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_dir = root.join("ArrangedSong");
+        let src_wav = root.join("stem.wav");
+        std::fs::create_dir_all(&root).unwrap();
+        write_wav_mono(&src_wav, &vec![0.25f32; 4800], 48_000).unwrap();
+
+        let project = ProjectFile {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            name: "ArrangedSong".to_string(),
+            bpm: 120.0,
+            musical_key: Some("C Major".to_string()),
+            master_volume: 88.0,
+            loop_enabled: false,
+            loop_start_beat: 0.0,
+            loop_end_beat: 16.0,
+            default_selected_track_id: None,
+            markers: vec![
+                ProjectSectionMarker {
+                    id: "m-1".into(),
+                    name: "Intro".into(),
+                    beat: 0.0,
+                    color: "#38BDF8".into(),
+                },
+                ProjectSectionMarker {
+                    id: "m-2".into(),
+                    name: "Chorus".into(),
+                    beat: 16.0,
+                    color: "#F97316".into(),
+                },
+            ],
+            tracks: vec![ProjectTrack {
+                id: "t-1".into(),
+                name: "Synth".into(),
+                preset: "piano".into(),
+                instrument_id: "gm-piano-grand".into(),
+                sfz_instrument_id: None,
+                sidechain_duck: 0.0,
+                hall_send: 0.0,
+                hybrid_source_mode: None,
+                hybrid_match_score: None,
+                hybrid_inactive_snapshot: None,
+                midi_channel: 0,
+                color: "#38BDF8".into(),
+                muted: false,
+                solo: false,
+                muted_drum_pitches: vec![],
+                solo_drum_pitches: vec![],
+                volume: 85.0,
+                pan: 0.0,
+                octave: 4,
+                strum_enabled: false,
+                one_key_chords: false,
+                chord_mode: "auto".into(),
+                notes: vec![],
+                midi_clips: vec![ProjectMidiClip {
+                    id: "mc-1".into(),
+                    name: "Chorus Chords".into(),
+                    start_beat: 16.0,
+                    length_beats: 16.0,
+                    loop_length_beats: 4.0,
+                    offset_beats: 0.5,
+                    fade_in_beats: 1.0,
+                    fade_out_beats: 2.0,
+                    notes: vec![ProjectTrackNote {
+                        id: "n-1".into(),
+                        pitch: 60,
+                        start_beat: 0.0,
+                        duration_beats: 2.0,
+                        velocity: 100,
+                        label: "C4".into(),
+                    }],
+                }],
+                control_events: vec![],
+                audio_clips: vec![ProjectAudioClip {
+                    id: "ac-1".into(),
+                    track_id: Some("t-1".into()),
+                    name: "Loop".into(),
+                    file_path: src_wav.to_string_lossy().to_string(),
+                    sample_rate: 48_000,
+                    total_duration_secs: 0.1,
+                    start_beat: 0.0,
+                    trim_start_secs: 0.0,
+                    duration_secs: 0.1,
+                    loop_total_secs: Some(0.4),
+                    loop_phase_offset_secs: 0.02,
+                    fade_in_secs: 0.05,
+                    fade_out_secs: 0.08,
+                    peaks: vec![],
+                    original_bpm: None,
+                    sync_to_bpm: false,
+                    pitch_semitones: 0.0,
+                    stem_kind: None,
+                    first_downbeat_sec: None,
+                }],
+                fx: FxParams::default(),
+                mic: ProjectMicSettings {
+                    armed: false,
+                    monitor: false,
+                    count_in: true,
+                    gain: 100.0,
+                    input_device: None,
+                    latency_offset_ms: 0.0,
+                },
+            }],
+        };
+
+        save_project_folder(&proj_dir, project, None).unwrap();
+        let loaded = load_project_folder(&proj_dir, None).unwrap();
+        assert_eq!(loaded.project.markers.len(), 2);
+        assert_eq!(loaded.project.markers[1].name, "Chorus");
+        assert_eq!(loaded.project.tracks[0].midi_clips.len(), 1);
+        let mc = &loaded.project.tracks[0].midi_clips[0];
+        assert!((mc.loop_length_beats - 4.0).abs() < 1e-6);
+        assert!((mc.fade_in_beats - 1.0).abs() < 1e-6);
+        assert!((mc.fade_out_beats - 2.0).abs() < 1e-6);
+        let ac = &loaded.project.tracks[0].audio_clips[0];
+        assert_eq!(ac.loop_total_secs, Some(0.4));
+        assert!((ac.loop_phase_offset_secs - 0.02).abs() < 1e-6);
+        assert!((ac.fade_in_secs - 0.05).abs() < 1e-6);
+        assert!((ac.fade_out_secs - 0.08).abs() < 1e-6);
+
+        // Legacy JSON without markers, midiClips, or audio loop/fade fields still loads cleanly
+        let legacy_json = r##"{
+            "schemaVersion": 1,
+            "name": "Legacy",
+            "bpm": 120.0,
+            "tracks": [{
+                "id": "t1",
+                "name": "Piano",
+                "preset": "piano",
+                "instrumentId": "gm-piano-grand",
+                "midiChannel": 0,
+                "color": "#38BDF8",
+                "volume": 85.0,
+                "octave": 4,
+                "notes": [],
+                "audioClips": [{
+                    "id": "c1",
+                    "name": "Take",
+                    "filePath": "audio/take.wav",
+                    "sampleRate": 48000,
+                    "totalDurationSecs": 2.0,
+                    "startBeat": 0.0,
+                    "trimStartSecs": 0.0,
+                    "durationSecs": 2.0
+                }],
+                "mic": {}
+            }]
+        }"##;
+        let parsed: ProjectFile = serde_json::from_str(legacy_json).expect("legacy loads");
+        assert!(parsed.markers.is_empty());
+        assert!(parsed.tracks[0].midi_clips.is_empty());
+        assert_eq!(parsed.tracks[0].audio_clips[0].loop_total_secs, None);
+        assert_eq!(parsed.tracks[0].audio_clips[0].fade_in_secs, 0.0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

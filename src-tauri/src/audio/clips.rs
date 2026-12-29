@@ -15,6 +15,14 @@ pub struct ScheduledAudioClipInput {
     pub start_beat: f64,
     pub trim_start_secs: f64,
     pub duration_secs: f64,
+    #[serde(default)]
+    pub loop_total_secs: Option<f64>,
+    #[serde(default)]
+    pub loop_phase_offset_secs: f64,
+    #[serde(default)]
+    pub fade_in_secs: f64,
+    #[serde(default)]
+    pub fade_out_secs: f64,
     pub gain: f32,
     #[serde(default)]
     pub track_bus: u8,
@@ -35,6 +43,68 @@ impl ScheduledAudioClipInput {
         } else {
             &self.clip_id
         }
+    }
+
+    /// Returns total played source duration (including any loop iterations).
+    #[inline]
+    pub fn effective_total_secs(&self) -> f64 {
+        match self.loop_total_secs {
+            Some(total) if total.is_finite() && total > 0.0 => total,
+            _ => {
+                if self.duration_secs.is_finite() {
+                    self.duration_secs.max(0.0)
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+/// Computes an equal-power (quarter-sine) fade gain in `[0.0, 1.0]` at position `pos`
+/// within a clip of `total_len`. If `fade_in + fade_out > total_len`, both fade durations
+/// are proportionally normalized so the curve stays smooth and finite.
+#[inline]
+pub fn equal_power_fade_gain(pos: f64, total_len: f64, fade_in: f64, fade_out: f64) -> f32 {
+    if !pos.is_finite() || !total_len.is_finite() || total_len <= 1e-9 {
+        return 1.0;
+    }
+    let mut fi = if fade_in.is_finite() {
+        fade_in.max(0.0)
+    } else {
+        0.0
+    };
+    let mut fo = if fade_out.is_finite() {
+        fade_out.max(0.0)
+    } else {
+        0.0
+    };
+    if fi <= 1e-9 && fo <= 1e-9 {
+        return 1.0;
+    }
+    let sum = fi + fo;
+    if sum > total_len {
+        let scale = total_len / sum;
+        fi *= scale;
+        fo *= scale;
+    }
+    let clamped_pos = pos.clamp(0.0, total_len);
+    let mut gain = 1.0f64;
+    if fi > 1e-9 && clamped_pos < fi {
+        let t = (clamped_pos / fi).clamp(0.0, 1.0);
+        gain *= (t * std::f64::consts::FRAC_PI_2).sin();
+    }
+    if fo > 1e-9 {
+        let rem = total_len - clamped_pos;
+        if rem < fo {
+            let t = (rem / fo).clamp(0.0, 1.0);
+            gain *= (t * std::f64::consts::FRAC_PI_2).sin();
+        }
+    }
+    if gain.is_finite() {
+        gain.clamp(0.0, 1.0) as f32
+    } else {
+        1.0
     }
 }
 
@@ -215,7 +285,14 @@ pub struct ScheduledAudioClip {
     pub sample_rate: u32,
     pub start_beat: f64,
     pub trim_start_secs: f64,
+    /// Total played duration in stretched playback seconds (including all loop iterations).
     pub duration_secs: f64,
+    /// Single-iteration source length in stretched playback seconds.
+    pub loop_unit_secs: f64,
+    /// Initial phase offset into the loop unit (used when splitting a looped clip mid-iteration).
+    pub loop_phase_offset_secs: f64,
+    pub fade_in_secs: f64,
+    pub fade_out_secs: f64,
     pub gain: f32,
     pub track_bus: u8,
 }
@@ -278,6 +355,9 @@ impl AudioClipPlayer {
 
             let src_sr = clip.sample_rate.max(1) as f64;
             let sample_len = clip.samples.len();
+            let is_looping = clip.loop_unit_secs > 1e-6
+                && (clip.duration_secs > clip.loop_unit_secs + 1e-6
+                    || clip.loop_phase_offset_secs.abs() > 1e-6);
             rendered_any = true;
 
             for i in 0..frames {
@@ -287,7 +367,13 @@ impl AudioClipPlayer {
                     continue;
                 }
 
-                let src_secs = rel_secs + clip.trim_start_secs;
+                let iter_secs = if is_looping {
+                    (rel_secs + clip.loop_phase_offset_secs).rem_euclid(clip.loop_unit_secs)
+                } else {
+                    rel_secs
+                };
+
+                let src_secs = iter_secs + clip.trim_start_secs;
                 if src_secs < 0.0 {
                     continue;
                 }
@@ -307,14 +393,35 @@ impl AudioClipPlayer {
                 };
                 let mut sample = s0 + (s1 - s0) * frac;
 
-                // Subtle 2.5ms anti-click edge ramp on trimmed clip boundaries.
-                if rel_secs < EDGE_FADE_SECS {
-                    sample *= (rel_secs / EDGE_FADE_SECS) as f32;
-                } else {
-                    let remaining = clip.duration_secs - rel_secs;
-                    if remaining < EDGE_FADE_SECS {
-                        sample *= (remaining / EDGE_FADE_SECS).max(0.0) as f32;
+                // Subtle 2.5ms anti-click seam ramp on loop iteration boundaries when looping.
+                if is_looping {
+                    if iter_secs < EDGE_FADE_SECS {
+                        sample *= (iter_secs / EDGE_FADE_SECS).clamp(0.0, 1.0) as f32;
+                    } else {
+                        let iter_rem = clip.loop_unit_secs - iter_secs;
+                        if iter_rem < EDGE_FADE_SECS {
+                            sample *= (iter_rem / EDGE_FADE_SECS).clamp(0.0, 1.0) as f32;
+                        }
                     }
+                }
+
+                // Subtle 2.5ms anti-click edge ramp on outer clip boundaries when no user fade covers them.
+                if clip.fade_in_secs < EDGE_FADE_SECS && rel_secs < EDGE_FADE_SECS {
+                    sample *= (rel_secs / EDGE_FADE_SECS).clamp(0.0, 1.0) as f32;
+                }
+                let remaining = clip.duration_secs - rel_secs;
+                if clip.fade_out_secs < EDGE_FADE_SECS && remaining < EDGE_FADE_SECS {
+                    sample *= (remaining / EDGE_FADE_SECS).clamp(0.0, 1.0) as f32;
+                }
+
+                // User equal-power fade-in / fade-out envelope across the full clip span.
+                if clip.fade_in_secs > 1e-6 || clip.fade_out_secs > 1e-6 {
+                    sample *= equal_power_fade_gain(
+                        rel_secs,
+                        clip.duration_secs,
+                        clip.fade_in_secs,
+                        clip.fade_out_secs,
+                    );
                 }
 
                 let out = sample * clip.gain;
@@ -713,6 +820,10 @@ mod tests {
             start_beat: 2.0,
             trim_start_secs: 0.1,
             duration_secs: 0.5,
+            loop_unit_secs: 0.5,
+            loop_phase_offset_secs: 0.0,
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
             gain: 0.9,
             track_bus: 3,
         }]);
@@ -891,5 +1002,102 @@ mod tests {
         let (exact_applied, _, exact_needs_dsp) = resolve_stretch_params(1.0, 0.0);
         assert!(!exact_needs_dsp);
         assert!((exact_applied - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn equal_power_fade_gain_handles_endpoints_midpoints_and_overlap() {
+        let g0 = equal_power_fade_gain(0.0, 4.0, 1.0, 1.0);
+        assert!(g0.abs() < 1e-5, "expected 0.0 at fade-in start, got {g0}");
+
+        let g_half_in = equal_power_fade_gain(0.5, 4.0, 1.0, 1.0);
+        let expected_half = std::f32::consts::FRAC_PI_4.sin();
+        assert!(
+            (g_half_in - expected_half).abs() < 1e-4,
+            "expected sin(PI/4)={expected_half} at fade-in midpoint, got {g_half_in}"
+        );
+
+        let g_mid = equal_power_fade_gain(2.0, 4.0, 1.0, 1.0);
+        assert!((g_mid - 1.0).abs() < 1e-5, "expected 1.0 in clip body, got {g_mid}");
+
+        let g_end = equal_power_fade_gain(4.0, 4.0, 1.0, 1.0);
+        assert!(g_end.abs() < 1e-5, "expected 0.0 at fade-out end, got {g_end}");
+
+        // Overlapping fades (fade_in + fade_out > total_len) must normalize proportionally & stay finite
+        let g_ov_mid = equal_power_fade_gain(1.0, 2.0, 1.5, 1.5);
+        assert!(g_ov_mid.is_finite() && (g_ov_mid - 1.0).abs() < 1e-4);
+        let g_nan = equal_power_fade_gain(f64::NAN, 2.0, 0.5, 0.5);
+        assert!(g_nan.is_finite());
+    }
+
+    #[test]
+    fn audio_clip_player_loops_seamlessly_with_phase_offset_and_fades() {
+        let sr = 48_000u32;
+        // 0.5s sine wave (24,000 samples)
+        let samples: Vec<f32> = (0..(sr / 2))
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sr as f32)).sin())
+            .collect();
+
+        let mut player = AudioClipPlayer::new();
+        player.replace_clips(vec![ScheduledAudioClip {
+            samples: Arc::new(samples.clone()),
+            sample_rate: sr,
+            start_beat: 0.0,
+            trim_start_secs: 0.0,
+            duration_secs: 1.5, // 3x loop of 0.5s source
+            loop_unit_secs: 0.5,
+            loop_phase_offset_secs: 0.0,
+            fade_in_secs: 0.25,
+            fade_out_secs: 0.25,
+            gain: 1.0,
+            track_bus: 0,
+        }]);
+
+        // At beat 0.0 (rel=0.0s), fade-in starts near zero
+        let (mut l0, mut r0) = ([0.0f32; 64], [0.0f32; 64]);
+        player.render_bus_chunk(0, 0.0, 120.0, sr as f32, &mut l0, &mut r0);
+        let peak_start = l0.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
+        assert!(peak_start < 0.05, "expected near-zero fade-in start, got {peak_start}");
+
+        // At beat 1.5 (rel=0.75s = middle of iteration 2), full amplitude
+        let (mut l_mid, mut r_mid) = ([0.0f32; 256], [0.0f32; 256]);
+        player.render_bus_chunk(0, 1.5, 120.0, sr as f32, &mut l_mid, &mut r_mid);
+        let peak_mid = l_mid.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
+        assert!(peak_mid > 0.85, "expected full amplitude in loop iteration 2, got {peak_mid}");
+
+        // Near end (rel=1.495s -> beat 2.99), fade-out near zero
+        let (mut l_tail, mut r_tail) = ([0.0f32; 64], [0.0f32; 64]);
+        player.render_bus_chunk(0, 2.99, 120.0, sr as f32, &mut l_tail, &mut r_tail);
+        let peak_tail = l_tail.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
+        assert!(peak_tail < 0.1, "expected faded tail near end, got {peak_tail}");
+
+        // Past end (beat 3.1 -> rel=1.55s), silent
+        let (mut l_past, mut r_past) = ([0.0f32; 128], [0.0f32; 128]);
+        player.render_bus_chunk(0, 3.1, 120.0, sr as f32, &mut l_past, &mut r_past);
+        assert_eq!(l_past.iter().fold(0.0f32, |a, &s| a.max(s.abs())), 0.0);
+
+        // Verify phase offset shifts read head into the second half of the 0.5s buffer
+        let mut ramp_samples = vec![0.2f32; (sr / 4) as usize];
+        ramp_samples.extend(vec![0.8f32; (sr / 4) as usize]);
+        player.replace_clips(vec![ScheduledAudioClip {
+            samples: Arc::new(ramp_samples),
+            sample_rate: sr,
+            start_beat: 0.0,
+            trim_start_secs: 0.0,
+            duration_secs: 1.0,
+            loop_unit_secs: 0.5,
+            loop_phase_offset_secs: 0.25,
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
+            gain: 1.0,
+            track_bus: 0,
+        }]);
+        let (mut lp, mut rp) = ([0.0f32; 256], [0.0f32; 256]);
+        // At beat 0.1 (rel=0.05s + phase 0.25s = 0.30s -> 0.8 plateau)
+        player.render_bus_chunk(0, 0.1, 120.0, sr as f32, &mut lp, &mut rp);
+        assert!(
+            (lp[128] - 0.8).abs() < 0.05,
+            "expected phase-shifted sample ~0.8, got {}",
+            lp[128]
+        );
     }
 }

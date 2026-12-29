@@ -11,7 +11,10 @@ use crate::audio::{
     fx::{ConcertHallBus, FxParams, TrackFxChain, MAX_FX_BUSES},
     master::MasterBusChain,
     mixer::{pan_gains, sidechain_gain_from_env, SidechainEnvelopeFollower},
-    sequencer::{ScheduledControlEvent, ScheduledNote, TimelineSequencer},
+    sequencer::{
+        MidiFadePlayer, ScheduledControlEvent, ScheduledMidiFadeRegion, ScheduledNote,
+        TimelineSequencer,
+    },
     sfz::SfzRegistry,
     soundfont::{SoundFontBank, SynthBackend},
     stretch_cache::{StretchCache, StretchKey},
@@ -46,6 +49,8 @@ pub struct MixdownTrack {
     pub notes: Vec<ScheduledNote>,
     #[serde(default)]
     pub control_events: Vec<ScheduledControlEvent>,
+    #[serde(default)]
+    pub midi_fade_regions: Vec<ScheduledMidiFadeRegion>,
     pub audio_clips: Vec<ScheduledAudioClipInput>,
 }
 
@@ -110,8 +115,12 @@ fn compute_song_end_beat(tracks: &[MixdownTrack], bpm: f32, any_solo: bool) -> f
             }
         }
         for c in &t.audio_clips {
-            let dur_beats =
-                clip_duration_beats(c.duration_secs, c.original_bpm, c.sync_to_bpm, bpm);
+            let dur_beats = clip_duration_beats(
+                c.effective_total_secs(),
+                c.original_bpm,
+                c.sync_to_bpm,
+                bpm,
+            );
             let end = c.start_beat + dur_beats;
             if end > max_beat {
                 max_beat = end;
@@ -201,6 +210,7 @@ pub fn render_mixdown_to_wav_with_sfz(
     let mut fx_chains: Vec<TrackFxChain> = (0..MAX_FX_BUSES).map(|_| TrackFxChain::new()).collect();
     let mut all_notes: Vec<ScheduledNote> = Vec::new();
     let mut all_controls: Vec<ScheduledControlEvent> = Vec::new();
+    let mut all_midi_fades: Vec<ScheduledMidiFadeRegion> = Vec::new();
     let mut all_clips: Vec<ScheduledAudioClip> = Vec::new();
 
     for track in &request.tracks {
@@ -235,6 +245,9 @@ pub fn render_mixdown_to_wav_with_sfz(
             for ctrl in &track.control_events {
                 all_controls.push(*ctrl);
             }
+            for fade in &track.midi_fade_regions {
+                all_midi_fades.push(*fade);
+            }
             for clip_in in &track.audio_clips {
                 let raw_tempo =
                     effective_tempo_rate(clip_in.original_bpm, clip_in.sync_to_bpm, bpm);
@@ -255,7 +268,12 @@ pub fn render_mixdown_to_wav_with_sfz(
                                 sample_rate: hit.sample_rate,
                                 start_beat: clip_in.start_beat,
                                 trim_start_secs: clip_in.trim_start_secs / hit.applied_tempo,
-                                duration_secs: clip_in.duration_secs / hit.applied_tempo,
+                                duration_secs: clip_in.effective_total_secs() / hit.applied_tempo,
+                                loop_unit_secs: clip_in.duration_secs / hit.applied_tempo,
+                                loop_phase_offset_secs: clip_in.loop_phase_offset_secs
+                                    / hit.applied_tempo,
+                                fade_in_secs: clip_in.fade_in_secs / hit.applied_tempo,
+                                fade_out_secs: clip_in.fade_out_secs / hit.applied_tempo,
                                 gain: clip_in.gain,
                                 track_bus: bus as u8,
                             });
@@ -285,7 +303,12 @@ pub fn render_mixdown_to_wav_with_sfz(
                                 sample_rate: entry.sample_rate,
                                 start_beat: clip_in.start_beat,
                                 trim_start_secs: clip_in.trim_start_secs / entry.applied_tempo,
-                                duration_secs: clip_in.duration_secs / entry.applied_tempo,
+                                duration_secs: clip_in.effective_total_secs() / entry.applied_tempo,
+                                loop_unit_secs: clip_in.duration_secs / entry.applied_tempo,
+                                loop_phase_offset_secs: clip_in.loop_phase_offset_secs
+                                    / entry.applied_tempo,
+                                fade_in_secs: clip_in.fade_in_secs / entry.applied_tempo,
+                                fade_out_secs: clip_in.fade_out_secs / entry.applied_tempo,
                                 gain: clip_in.gain,
                                 track_bus: bus as u8,
                             });
@@ -304,12 +327,17 @@ pub fn render_mixdown_to_wav_with_sfz(
                     clip_in.pitch_semitones,
                     bpm,
                 );
+                let applied = stretched.tempo_rate.max(1e-6);
                 all_clips.push(ScheduledAudioClip {
                     samples: stretched.samples,
                     sample_rate: stretched.sample_rate,
                     start_beat: clip_in.start_beat,
                     trim_start_secs: stretched.playback_trim_start_secs,
-                    duration_secs: stretched.playback_duration_secs,
+                    duration_secs: clip_in.effective_total_secs() / applied,
+                    loop_unit_secs: stretched.playback_duration_secs,
+                    loop_phase_offset_secs: clip_in.loop_phase_offset_secs / applied,
+                    fade_in_secs: clip_in.fade_in_secs / applied,
+                    fade_out_secs: clip_in.fade_out_secs / applied,
                     gain: clip_in.gain,
                     track_bus: bus as u8,
                 });
@@ -341,6 +369,9 @@ pub fn render_mixdown_to_wav_with_sfz(
     sequencer.replace_notes(all_notes);
     crate::audio::sequencer::sort_scheduled_controls(&mut all_controls);
     sequencer.replace_controls(all_controls);
+
+    let mut midi_fades = MidiFadePlayer::new();
+    midi_fades.replace_regions(all_midi_fades);
 
     let mut clip_player = AudioClipPlayer::new();
     clip_player.replace_clips(all_clips);
@@ -417,6 +448,15 @@ pub fn render_mixdown_to_wav_with_sfz(
                     &mut bus_right[..chunk],
                     sr_f32,
                 );
+                if synth_active {
+                    midi_fades.apply_bus_chunk(
+                        bus as u8,
+                        chunk_start_beat,
+                        step_beat,
+                        &mut bus_left[..chunk],
+                        &mut bus_right[..chunk],
+                    );
+                }
                 let clip_active = clip_player.render_bus_chunk(
                     bus as u8,
                     chunk_start_beat,
@@ -704,6 +744,7 @@ mod tests {
                         duration_beats: 1.0,
                     }],
                     control_events: vec![],
+                    midi_fade_regions: vec![],
                     audio_clips: vec![],
                 },
                 // Muted track that must NOT bleed into right channel
@@ -728,6 +769,7 @@ mod tests {
                         duration_beats: 1.0,
                     }],
                     control_events: vec![],
+                    midi_fade_regions: vec![],
                     audio_clips: vec![],
                 },
             ],
@@ -795,12 +837,17 @@ mod tests {
                 hall_send: 0.0,
                 notes: vec![],
                 control_events: vec![],
+                midi_fade_regions: vec![],
                 audio_clips: vec![ScheduledAudioClipInput {
                     clip_id: "clip-loop-100bpm".to_string(),
                     file_path: src_wav.to_string_lossy().to_string(),
                     start_beat: 0.0,
                     trim_start_secs: 0.0,
                     duration_secs: 2.4,
+                    loop_total_secs: None,
+                    loop_phase_offset_secs: 0.0,
+                    fade_in_secs: 0.0,
+                    fade_out_secs: 0.0,
                     gain: 1.0,
                     track_bus: 0,
                     original_bpm: Some(100.0),
@@ -870,6 +917,7 @@ mod tests {
                         value: cc11,
                     },
                 }],
+                midi_fade_regions: vec![],
                 audio_clips: vec![],
             }],
         };
@@ -1036,6 +1084,7 @@ mod tests {
                             kind: c.kind,
                         })
                         .collect(),
+                    midi_fade_regions: vec![],
                     audio_clips: vec![],
                 }
             })
@@ -1133,6 +1182,7 @@ mod tests {
                         duration_beats: 1.0,
                     }],
                     control_events: vec![],
+                    midi_fade_regions: vec![],
                     audio_clips: vec![],
                 },
                 MixdownTrack {
@@ -1156,6 +1206,7 @@ mod tests {
                         duration_beats: 1.0,
                     }],
                     control_events: vec![],
+                    midi_fade_regions: vec![],
                     audio_clips: vec![],
                 },
             ],
@@ -1213,6 +1264,7 @@ mod tests {
                     duration_beats: 0.5, // 0.25s short note
                 }],
                 control_events: vec![],
+                midi_fade_regions: vec![],
                 audio_clips: vec![],
             }],
         };
@@ -1241,6 +1293,142 @@ mod tests {
             wet_tail > dry_tail + 0.002,
             "shared Concert Hall send (35%) must produce an audible 1.0-2.0s hall tail: dry={dry_tail:.5}, wet={wet_tail:.5}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_mixdown_renders_looped_audio_clip_and_midi_fades() {
+        use crate::audio::sequencer::ScheduledMidiFadeRegion;
+
+        let dir = std::env::temp_dir().join(format!("harp_loop_fade_export_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sr = 48_000u32;
+        let src_wav = dir.join("one_sec.wav");
+        let out_wav = dir.join("looped_faded.wav");
+
+        // 1.0s steady sine wave
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut w = hound::WavWriter::create(&src_wav, spec).unwrap();
+            for i in 0..sr {
+                let s = (2.0 * std::f32::consts::PI * 330.0 * (i as f32) / (sr as f32)).sin() * 0.5;
+                w.write_sample((s * i16::MAX as f32) as i16).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+
+        let req = MixdownRequest {
+            bpm: 120.0, // 2 beats/sec
+            master_volume: 100.0,
+            bitrate_kbps: None,
+            tracks: vec![
+                // Looped 1.0s audio clip played for 2.0s (4 beats) with 0.4s fade-in/out
+                MixdownTrack {
+                    bus: 0,
+                    volume: 90.0,
+                    pan: 0.0,
+                    muted: false,
+                    solo: false,
+                    fx: FxParams::default(),
+                    sfz_instrument_id: None,
+                    sidechain_duck: 0.0,
+                    hall_send: 0.0,
+                    notes: vec![],
+                    control_events: vec![],
+                    midi_fade_regions: vec![],
+                    audio_clips: vec![ScheduledAudioClipInput {
+                        clip_id: "looped-clip".to_string(),
+                        file_path: src_wav.to_string_lossy().to_string(),
+                        start_beat: 0.0,
+                        trim_start_secs: 0.0,
+                        duration_secs: 1.0,
+                        loop_total_secs: Some(2.0),
+                        loop_phase_offset_secs: 0.0,
+                        fade_in_secs: 0.4,
+                        fade_out_secs: 0.4,
+                        gain: 1.0,
+                        track_bus: 0,
+                        original_bpm: None,
+                        sync_to_bpm: false,
+                        pitch_semitones: 0.0,
+                    }],
+                },
+                // 4-beat MIDI note on bus 1 with 1.0-beat fade-in and 1.0-beat fade-out
+                MixdownTrack {
+                    bus: 1,
+                    volume: 85.0,
+                    pan: 0.0,
+                    muted: false,
+                    solo: false,
+                    fx: FxParams::default(),
+                    sfz_instrument_id: None,
+                    sidechain_duck: 0.0,
+                    hall_send: 0.0,
+                    notes: vec![ScheduledNote {
+                        channel: 1,
+                        bank: 0,
+                        program: 48,
+                        is_drum: false,
+                        note: 60,
+                        velocity: 100,
+                        start_beat: 0.0,
+                        duration_beats: 4.0,
+                    }],
+                    control_events: vec![],
+                    midi_fade_regions: vec![ScheduledMidiFadeRegion {
+                        bus: 1,
+                        start_beat: 0.0,
+                        end_beat: 4.0,
+                        fade_in_beats: 1.0,
+                        fade_out_beats: 1.0,
+                    }],
+                    audio_clips: vec![],
+                },
+            ],
+        };
+
+        let dur = render_mixdown_to_wav(&req, None, &out_wav, sr, |_| {}).unwrap();
+        assert!(
+            dur >= 2.0 + EXPORT_TAIL_SECS - 0.1,
+            "expected >= 5.2s mixdown for 2.0s looped clip + tail, got {dur}"
+        );
+
+        let mut reader = hound::WavReader::open(&out_wav).unwrap();
+        let pcm: Vec<f32> = reader
+            .samples::<i16>()
+            .map(|s| s.unwrap() as f32 / i16::MAX as f32)
+            .collect();
+
+        let rms_window = |t0: f64, t1: f64| -> f32 {
+            let a = ((t0 * sr as f64) as usize) * 2;
+            let b = (((t1 * sr as f64) as usize) * 2).min(pcm.len());
+            let slice = &pcm[a..b];
+            (slice.iter().map(|x| x * x).sum::<f32>() / slice.len().max(1) as f32).sqrt()
+        };
+
+        let start_rms = rms_window(0.0, 0.12);
+        let iter2_mid_rms = rms_window(1.1, 1.45); // clearly inside loop iteration 2!
+        let end_rms = rms_window(1.88, 2.0);
+        assert!(
+            iter2_mid_rms > 0.08,
+            "expected audible loop iteration 2, got {iter2_mid_rms}"
+        );
+        assert!(
+            start_rms < iter2_mid_rms * 0.5,
+            "expected fade-in start ({start_rms}) < 0.5x mid ({iter2_mid_rms})"
+        );
+        assert!(
+            end_rms < iter2_mid_rms * 0.5,
+            "expected fade-out end ({end_rms}) < 0.5x mid ({iter2_mid_rms})"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

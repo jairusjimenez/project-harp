@@ -4,13 +4,18 @@ import { playbackClock } from "../../lib/playbackClock";
 interface PlayheadOverlayProps {
   zoom: number;
   headerWidth: number;
+  rulerHeightPx?: number;
 }
 
 /**
  * Renders the moving playhead across the ruler and track lanes.
  * Updates DOM transform directly via requestAnimationFrame (zero React re-renders).
  */
-export function PlayheadOverlay({ zoom, headerWidth }: PlayheadOverlayProps) {
+export function PlayheadOverlay({
+  zoom,
+  headerWidth,
+  rulerHeightPx = 52,
+}: PlayheadOverlayProps) {
   const lineRef = useRef<HTMLDivElement | null>(null);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
@@ -39,10 +44,16 @@ export function PlayheadOverlay({ zoom, headerWidth }: PlayheadOverlayProps) {
       style={{ left: `${headerWidth}px`, willChange: "transform" }}
       className="pointer-events-none absolute top-0 bottom-0 z-[15] w-0"
     >
-      {/* Top cap pinned right below the sticky h-8 ruler */}
-      <div className="sticky top-8 -ml-[6px] w-3 h-3 bg-[#FF5A4E] rounded-b-sm shadow-[0_0_8px_rgba(255,90,78,0.65)]" />
+      {/* Top cap pinned right below the sticky ruler + section marker lane */}
+      <div
+        style={{ top: `${rulerHeightPx}px` }}
+        className="sticky -ml-[6px] w-3 h-3 bg-[#FF5A4E] rounded-b-sm shadow-[0_0_8px_rgba(255,90,78,0.65)]"
+      />
       {/* Vertical beam */}
-      <div className="absolute -left-[1px] top-8 bottom-0 w-[2px] bg-[#FF5A4E] shadow-[0_0_8px_rgba(255,90,78,0.45)]" />
+      <div
+        style={{ top: `${rulerHeightPx}px` }}
+        className="absolute -left-[1px] bottom-0 w-[2px] bg-[#FF5A4E] shadow-[0_0_8px_rgba(255,90,78,0.45)]"
+      />
     </div>
   );
 }

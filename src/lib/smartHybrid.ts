@@ -35,10 +35,10 @@ export function isExportableMidiTrack(track: Track, anySolo: boolean): boolean {
  */
 export function clearTrackActiveContent(track: Track): Track {
   if (track.hybridSourceMode === "midi") {
-    return { ...track, notes: [], controlEvents: [] };
+    return { ...track, notes: [], midiClips: [], controlEvents: [] };
   }
   if (track.hybridSourceMode === "audio") {
-    if (track.notes.length > 0) {
+    if (track.notes.length > 0 || (track.midiClips && track.midiClips.length > 0)) {
       const snap = track.hybridInactiveSnapshot;
       return {
         ...track,
@@ -59,7 +59,7 @@ export function clearTrackActiveContent(track: Track): Track {
       hybridInactiveSnapshot: null,
     };
   }
-  return { ...track, notes: [], controlEvents: [], audioClips: [] };
+  return { ...track, notes: [], midiClips: [], controlEvents: [], audioClips: [] };
 }
 
 /** Formats an integer match badge percentage without ever rounding a sub-threshold score up to `threshold`. */

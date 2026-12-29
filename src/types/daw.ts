@@ -52,6 +52,39 @@ export interface ScheduledControlEvent {
   kind: ControlEventKind;
 }
 
+export interface SectionMarker {
+  id: string;
+  name: string;
+  beat: number;
+  color: string;
+}
+
+export interface MidiClip {
+  id: string;
+  name: string;
+  startBeat: number;
+  lengthBeats: number;
+  loopLengthBeats: number;
+  offsetBeats?: number;
+  fadeInBeats?: number;
+  fadeOutBeats?: number;
+  notes: TrackNote[];
+}
+
+export interface SelectedClipRef {
+  trackId: string;
+  clipId: string;
+  kind: "audio" | "midi";
+}
+
+export interface ScheduledMidiFadeRegion {
+  bus: number;
+  startBeat: number;
+  endBeat: number;
+  fadeInBeats: number;
+  fadeOutBeats: number;
+}
+
 export interface ScheduledNote {
   channel: number;
   bank?: number;
@@ -163,6 +196,10 @@ export interface AudioClip {
   startBeat: number;
   trimStartSecs: number;
   durationSecs: number;
+  loopTotalSecs?: number | null;
+  loopPhaseOffsetSecs?: number;
+  fadeInSecs?: number;
+  fadeOutSecs?: number;
   peaks: number[];
   originalBpm?: number | null;
   syncToBpm?: boolean;
@@ -193,6 +230,10 @@ export interface ScheduledAudioClipInput {
   startBeat: number;
   trimStartSecs: number;
   durationSecs: number;
+  loopTotalSecs?: number | null;
+  loopPhaseOffsetSecs?: number;
+  fadeInSecs?: number;
+  fadeOutSecs?: number;
   gain: number;
   trackBus: number;
   originalBpm?: number | null;
@@ -252,6 +293,7 @@ export interface Track {
   oneKeyChords: boolean;
   chordMode: ChordMode;
   notes: TrackNote[];
+  midiClips?: MidiClip[];
   controlEvents?: TrackControlEvent[];
   audioClips: AudioClip[];
   fx: FxParams;
@@ -345,6 +387,7 @@ export interface MixdownTrack {
   hallSend?: number; // 0..1
   notes: ScheduledNote[];
   controlEvents?: ScheduledControlEvent[];
+  midiFadeRegions?: ScheduledMidiFadeRegion[];
   audioClips: ScheduledAudioClipInput[];
 }
 
@@ -378,6 +421,7 @@ export interface ProjectFile {
   loopStartBeat?: number;
   loopEndBeat?: number;
   defaultSelectedTrackId?: string | null;
+  markers?: SectionMarker[];
   tracks: Track[];
 }
 

@@ -1,0 +1,352 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import os from "node:os";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const outDir = path.join(os.tmpdir(), "harp-arrangement-tests");
+const arr = require(path.join(outDir, "lib", "arrangement.js"));
+
+let idCounter = 0;
+const makeId = (prefix = "id") => `${prefix}-${++idCounter}`;
+
+function makeTrack(overrides = {}) {
+  return {
+    id: "t-1",
+    name: "Piano",
+    preset: "piano",
+    instrumentId: "gm-piano-grand",
+    midiChannel: 0,
+    color: "#38BDF8",
+    muted: false,
+    solo: false,
+    volume: 85,
+    pan: 0,
+    octave: 4,
+    strumEnabled: false,
+    oneKeyChords: false,
+    chordMode: "auto",
+    notes: [],
+    midiClips: [],
+    audioClips: [],
+    fx: { bypassed: false },
+    mic: { armed: false, monitor: false, countIn: true, gain: 100, inputDevice: null, latencyOffsetMs: 0 },
+    ...overrides,
+  };
+}
+
+test("SECTION_MARKER_PRESETS lists all 6 standard song sections and snapMarkerBeat snaps to bars", () => {
+  assert.deepEqual(
+    arr.SECTION_MARKER_PRESETS.map((p) => p.name),
+    ["Intro", "Verse", "Pre-Chorus", "Chorus", "Bridge", "Outro"]
+  );
+  assert.equal(arr.snapMarkerBeat(-3), 0);
+  assert.equal(arr.snapMarkerBeat(1.9), 0);
+  assert.equal(arr.snapMarkerBeat(2.1), 4);
+  assert.equal(arr.snapMarkerBeat(15.2), 16);
+  assert.equal(arr.snapMarkerBeat(Number.NaN), 0);
+});
+
+test("hydrateTrackMidiClips wraps legacy note-only tracks into bar-aligned clips and preserves note IDs", () => {
+  const empty = makeTrack({ notes: [] });
+  assert.deepEqual(arr.hydrateTrackMidiClips(empty, () => makeId("mc")), []);
+
+  const legacy = makeTrack({
+    notes: [
+      { id: "n1", pitch: 60, startBeat: 1.5, durationBeats: 1.0, velocity: 100, label: "C4" },
+      { id: "n2", pitch: 64, startBeat: 4.0, durationBeats: 2.0, velocity: 96, label: "E4" },
+    ],
+  });
+  const clips = arr.hydrateTrackMidiClips(legacy, () => makeId("mc"));
+  assert.equal(clips.length, 1);
+  assert.equal(clips[0].startBeat, 0);
+  assert.equal(clips[0].lengthBeats, 8);
+  assert.equal(clips[0].loopLengthBeats, 8);
+  assert.deepEqual(
+    clips[0].notes.map((n) => ({ id: n.id, startBeat: n.startBeat })),
+    [
+      { id: "n1", startBeat: 1.5 },
+      { id: "n2", startBeat: 4.0 },
+    ]
+  );
+
+  // Offset legacy track starting in bar 3 (beat 8.5) snaps clip startBeat to beat 8
+  const offsetTrack = makeTrack({
+    notes: [{ id: "n3", pitch: 67, startBeat: 9.0, durationBeats: 2.0, velocity: 100, label: "G4" }],
+  });
+  const offsetClips = arr.hydrateTrackMidiClips(offsetTrack, () => makeId("mc"));
+  assert.equal(offsetClips[0].startBeat, 8);
+  assert.equal(offsetClips[0].lengthBeats, 4);
+  assert.equal(offsetClips[0].notes[0].startBeat, 1.0);
+});
+
+test("flattenMidiClipsToNotes expands looped clips accurately and respects offsetBeats and clip end", () => {
+  const clip = {
+    id: "mc-1",
+    name: "Hook",
+    startBeat: 4,
+    lengthBeats: 16,
+    loopLengthBeats: 4,
+    offsetBeats: 0,
+    fadeInBeats: 0,
+    fadeOutBeats: 0,
+    notes: [
+      { id: "n1", pitch: 60, startBeat: 0, durationBeats: 1, velocity: 100, label: "C4" },
+      { id: "n2", pitch: 64, startBeat: 2, durationBeats: 2.5, velocity: 90, label: "E4" },
+    ],
+  };
+
+  const flat = arr.flattenMidiClipsToNotes([clip]);
+  // 4 iterations x 2 notes = 8 notes
+  assert.equal(flat.length, 8);
+  const c4Starts = flat.filter((n) => n.pitch === 60).map((n) => n.startBeat);
+  assert.deepEqual(c4Starts, [4, 8, 12, 16]);
+  // Last E4 starts at beat 18 and clip ends at 20 -> trimmed to 2.0 beats (not 2.5)
+  const lastE4 = flat.filter((n) => n.pitch === 64).at(-1);
+  assert.equal(lastE4.startBeat, 18);
+  assert.equal(lastE4.durationBeats, 2);
+
+  // With offsetBeats = 1 on a 4-beat clip (trimmed left by 1 beat), beat 0 note is hidden
+  const trimmedClip = {
+    id: "mc-2",
+    name: "Trimmed",
+    startBeat: 1,
+    lengthBeats: 3,
+    loopLengthBeats: 4,
+    offsetBeats: 1,
+    notes: [
+      { id: "a", pitch: 60, startBeat: 0, durationBeats: 0.5, velocity: 100, label: "C4" },
+      { id: "b", pitch: 62, startBeat: 0.5, durationBeats: 1.5, velocity: 100, label: "D4" },
+      { id: "c", pitch: 64, startBeat: 2.0, durationBeats: 1.0, velocity: 100, label: "E4" },
+    ],
+  };
+  const flatTrim = arr.flattenMidiClipsToNotes([trimmedClip]);
+  assert.equal(flatTrim.length, 2);
+  // Note D4 spanned [0.5, 2.0] in source -> clipped at offset 1.0 -> starts at clip startBeat 1.0, dur 1.0
+  assert.equal(flatTrim[0].pitch, 62);
+  assert.equal(flatTrim[0].startBeat, 1.0);
+  assert.equal(flatTrim[0].durationBeats, 1.0);
+  assert.equal(flatTrim[1].pitch, 64);
+  assert.equal(flatTrim[1].startBeat, 2.0);
+});
+
+test("reconcileGlobalNotesIntoClips propagates edits to loops, preserves hidden pre-offset notes, and creates new bar clips", () => {
+  const clip = {
+    id: "mc-1",
+    name: "Piano",
+    startBeat: 0,
+    lengthBeats: 8, // 2 loops of 4 beats
+    loopLengthBeats: 4,
+    offsetBeats: 1,
+    notes: [
+      { id: "hidden", pitch: 55, startBeat: 0, durationBeats: 0.5, velocity: 80, label: "G3" },
+      { id: "n1", pitch: 60, startBeat: 1, durationBeats: 1, velocity: 100, label: "C4" },
+    ],
+  };
+
+  // Editable notes show n1 at beat 0 (because startBeat=0, offsetBeats=1 -> 1-1=0)
+  const editable = arr.projectClipsToEditableNotes([clip]);
+  assert.equal(editable.length, 1);
+  assert.equal(editable[0].id, "n1");
+  assert.equal(editable[0].startBeat, 0);
+
+  // User edits n1 pitch to 62 and adds a new note in empty Bar 5 (beat 16)
+  const editedGlobal = [
+    { ...editable[0], pitch: 62, label: "D4" },
+    { id: "new-bar5", pitch: 67, startBeat: 16, durationBeats: 2, velocity: 105, label: "G4" },
+  ];
+
+  const reconciled = arr.reconcileGlobalNotesIntoClips(
+    [clip],
+    editedGlobal,
+    "Piano",
+    () => makeId("mc")
+  );
+  assert.equal(reconciled.length, 2);
+  // Original clip kept hidden pre-offset note + updated n1 pitch
+  const firstClip = reconciled[0];
+  assert.ok(firstClip.notes.some((n) => n.id === "hidden" && n.pitch === 55));
+  assert.ok(firstClip.notes.some((n) => n.id === "n1" && n.pitch === 62));
+  // Flattening propagates the D4 edit to both loop iterations!
+  const flatFirst = arr.flattenMidiClipsToNotes([firstClip]);
+  assert.equal(flatFirst.filter((n) => n.pitch === 62).length, 2);
+  // New note in empty Bar 5 created a bar-aligned clip at beat 16
+  assert.equal(reconciled[1].startBeat, 16);
+  assert.equal(reconciled[1].lengthBeats, 4);
+  assert.equal(reconciled[1].notes[0].startBeat, 0);
+});
+
+test("splitMidiClipAtBeat trims crossing notes cleanly, handles looped clips, and clamps fades", () => {
+  const clip = {
+    id: "mc-split",
+    name: "Lead",
+    startBeat: 0,
+    lengthBeats: 8,
+    loopLengthBeats: 4,
+    offsetBeats: 0,
+    fadeInBeats: 2,
+    fadeOutBeats: 2,
+    notes: [
+      { id: "n1", pitch: 60, startBeat: 0, durationBeats: 3, velocity: 100, label: "C4" }, // crosses cut at beat 2
+      { id: "n2", pitch: 64, startBeat: 2.5, durationBeats: 1, velocity: 90, label: "E4" },
+    ],
+  };
+
+  // Out of bounds returns null
+  assert.equal(arr.splitMidiClipAtBeat(clip, 0, makeId), null);
+  assert.equal(arr.splitMidiClipAtBeat(clip, 8, makeId), null);
+
+  // Split at beat 5 (inside loop iteration 2)
+  const res = arr.splitMidiClipAtBeat(clip, 5, makeId);
+  assert.ok(res);
+  const [left, right] = res;
+  assert.equal(left.startBeat, 0);
+  assert.equal(left.lengthBeats, 5);
+  assert.equal(left.fadeInBeats, 2);
+  assert.equal(left.fadeOutBeats, 0);
+
+  assert.equal(right.startBeat, 5);
+  assert.equal(right.lengthBeats, 3);
+  assert.equal(right.fadeInBeats, 0);
+  assert.equal(right.fadeOutBeats, 2);
+
+  // Note at iter2 beat 4..7 crossed beat 5 -> left has [4, 5], right has [5, 7]
+  const leftNotes = arr.flattenMidiClipsToNotes([left]);
+  const rightNotes = arr.flattenMidiClipsToNotes([right]);
+  const leftCrossing = leftNotes.find((n) => n.startBeat === 4);
+  assert.ok(leftCrossing);
+  assert.equal(leftCrossing.durationBeats, 1);
+  const rightCrossing = rightNotes.find((n) => n.startBeat === 5);
+  assert.ok(rightCrossing);
+  assert.equal(rightCrossing.durationBeats, 2);
+});
+
+test("splitAudioClipAtBeat adjusts trimStartSecs for unlooped and loopPhaseOffsetSecs for looped BPM-synced clips", () => {
+  // Unlooped 4s clip at 120 BPM (8 beats), split at beat 2 (1.0s into clip)
+  const unlooped = {
+    id: "ac-1",
+    trackId: "t-1",
+    name: "Vocal",
+    filePath: "audio/vocal.flac",
+    sampleRate: 48000,
+    totalDurationSecs: 4.0,
+    startBeat: 0,
+    trimStartSecs: 0.5,
+    durationSecs: 4.0,
+    fadeInSecs: 0.4,
+    fadeOutSecs: 0.6,
+    peaks: [0.5, 0.5],
+    syncToBpm: false,
+  };
+  const split1 = arr.splitAudioClipAtBeat(unlooped, 2, 120, () => makeId("ac"));
+  assert.ok(split1);
+  const [l1, r1] = split1;
+  assert.equal(l1.filePath, unlooped.filePath);
+  assert.equal(r1.filePath, unlooped.filePath);
+  assert.ok(Math.abs(l1.durationSecs - 1.0) < 1e-6);
+  assert.ok(Math.abs(l1.trimStartSecs - 0.5) < 1e-6);
+  assert.ok(Math.abs(l1.fadeInSecs - 0.4) < 1e-6);
+  assert.equal(l1.fadeOutSecs, 0);
+
+  assert.equal(r1.startBeat, 2);
+  assert.ok(Math.abs(r1.trimStartSecs - 1.5) < 1e-6);
+  assert.ok(Math.abs(r1.durationSecs - 3.0) < 1e-6);
+  assert.equal(r1.fadeInSecs, 0);
+  assert.ok(Math.abs(r1.fadeOutSecs - 0.6) < 1e-6);
+
+  // Looped BPM-synced clip: originalBpm=100 (2.4s = 4 beats), looped to 7.2s (12 beats)
+  // Split at beat 6 (halfway through iteration 2 -> 3.6s source time -> phase offset = 1.2s)
+  const looped = {
+    id: "ac-2",
+    trackId: "t-1",
+    name: "DrumLoop",
+    filePath: "audio/drums.flac",
+    sampleRate: 48000,
+    totalDurationSecs: 2.4,
+    startBeat: 0,
+    trimStartSecs: 0.0,
+    durationSecs: 2.4,
+    loopTotalSecs: 7.2,
+    loopPhaseOffsetSecs: 0.0,
+    fadeInSecs: 0.2,
+    fadeOutSecs: 0.5,
+    peaks: [0.5, 0.5],
+    originalBpm: 100,
+    syncToBpm: true,
+  };
+  const split2 = arr.splitAudioClipAtBeat(looped, 6, 140, () => makeId("ac"));
+  assert.ok(split2);
+  const [l2, r2] = split2;
+  assert.ok(Math.abs(l2.loopTotalSecs - 3.6) < 1e-6);
+  assert.equal(l2.loopPhaseOffsetSecs, 0);
+  assert.equal(r2.startBeat, 6);
+  assert.ok(Math.abs(r2.loopTotalSecs - 3.6) < 1e-6);
+  assert.ok(Math.abs(r2.loopPhaseOffsetSecs - 1.2) < 1e-6);
+  assert.ok(Math.abs(r2.durationSecs - 2.4) < 1e-6);
+});
+
+test("clampFadePair prevents overlap and buildTrackMidiFadeRegions gates by Smart Hybrid mode", () => {
+  const clamped = arr.clampFadePair(3.5, 2.0, 4.0, "in");
+  assert.equal(clamped.fadeIn, 3.5);
+  assert.equal(clamped.fadeOut, 0.5);
+
+  const clampedNaN = arr.clampFadePair(Number.NaN, -1, 4.0, "in");
+  assert.deepEqual(clampedNaN, { fadeIn: 0, fadeOut: 0 });
+
+  const fadedTrack = makeTrack({
+    midiChannel: 2,
+    midiClips: [
+      { id: "c1", name: "A", startBeat: 0, lengthBeats: 4, loopLengthBeats: 4, fadeInBeats: 1, fadeOutBeats: 0, notes: [] },
+      { id: "c2", name: "B", startBeat: 4, lengthBeats: 4, loopLengthBeats: 4, fadeInBeats: 0, fadeOutBeats: 0, notes: [] },
+    ],
+  });
+  const regions = arr.buildTrackMidiFadeRegions(fadedTrack);
+  assert.equal(regions.length, 2);
+  assert.equal(regions[0].bus, 2);
+  assert.equal(regions[0].fadeInBeats, 1);
+
+  // Audio-active Smart Hybrid track emits zero MIDI fade regions
+  const audioHybrid = makeTrack({
+    hybridSourceMode: "audio",
+    midiClips: fadedTrack.midiClips,
+  });
+  assert.deepEqual(arr.buildTrackMidiFadeRegions(audioHybrid), []);
+});
+
+test("duplicateMidiClips, duplicateAudioClips, and areTracksCompatibleForClip behave accurately", () => {
+  const clips = [
+    { id: "c1", name: "A", startBeat: 0, lengthBeats: 4, loopLengthBeats: 4, notes: [{ id: "n1", pitch: 60, startBeat: 0, durationBeats: 1, velocity: 100, label: "C4" }] },
+    { id: "c2", name: "B", startBeat: 4, lengthBeats: 4, loopLengthBeats: 4, notes: [] },
+  ];
+  const dup = arr.duplicateMidiClips(clips, new Set(["c1", "c2"]), makeId);
+  assert.equal(dup.nextClips.length, 4);
+  assert.equal(dup.duplicatedIds.length, 2);
+  assert.equal(dup.nextClips[2].startBeat, 8);
+  assert.equal(dup.nextClips[3].startBeat, 12);
+  assert.notEqual(dup.nextClips[2].notes[0].id, "n1");
+
+  const audioClips = [
+    { id: "a1", trackId: "t-1", name: "Loop", filePath: "x.flac", sampleRate: 48000, totalDurationSecs: 2, startBeat: 0, trimStartSecs: 0, durationSecs: 2, loopTotalSecs: 4, peaks: [] },
+  ];
+  // 4s at 120 BPM = 8 beats -> duplicate starts at beat 8
+  const dupA = arr.duplicateAudioClips(audioClips, new Set(["a1"]), 120, () => makeId("a"));
+  assert.equal(dupA.nextClips.length, 2);
+  assert.equal(dupA.nextClips[1].startBeat, 8);
+
+  const isDrum = (t) => t.preset === "drums";
+  const piano = makeTrack({ id: "t-piano", preset: "piano" });
+  const synth = makeTrack({ id: "t-synth", preset: "synth" });
+  const drums = makeTrack({ id: "t-drums", preset: "drums" });
+  const mic = makeTrack({ id: "t-mic", preset: "mic" });
+  const hybridAudio = makeTrack({ id: "t-ha", preset: "guitar", hybridSourceMode: "audio" });
+  const hybridMidi = makeTrack({ id: "t-hm", preset: "guitar", hybridSourceMode: "midi" });
+
+  assert.equal(arr.areTracksCompatibleForClip(piano, synth, "midi", isDrum), true);
+  assert.equal(arr.areTracksCompatibleForClip(piano, drums, "midi", isDrum), false);
+  assert.equal(arr.areTracksCompatibleForClip(piano, mic, "midi", isDrum), false);
+  assert.equal(arr.areTracksCompatibleForClip(piano, hybridAudio, "midi", isDrum), false);
+  assert.equal(arr.areTracksCompatibleForClip(piano, hybridMidi, "midi", isDrum), true);
+  assert.equal(arr.areTracksCompatibleForClip(mic, hybridAudio, "audio", isDrum), true);
+  assert.equal(arr.areTracksCompatibleForClip(mic, hybridMidi, "audio", isDrum), false);
+});

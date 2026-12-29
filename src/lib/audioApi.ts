@@ -29,6 +29,7 @@ import type {
   ProjectSaveResult,
   ScheduledAudioClipInput,
   ScheduledControlEvent,
+  ScheduledMidiFadeRegion,
   ScheduledNote,
   SongImportProgressEvent,
   SongImportRequest,
@@ -327,6 +328,12 @@ export const audioApi = {
   syncSequencerControls(controls: ScheduledControlEvent[]): void {
     if (isTauriRuntime()) {
       void invoke("sequencer_sync_controls", { controls });
+    }
+  },
+
+  syncMidiFadeRegions(regions: ScheduledMidiFadeRegion[]): void {
+    if (isTauriRuntime()) {
+      void invoke("sequencer_sync_midi_fades", { regions });
     }
   },
 

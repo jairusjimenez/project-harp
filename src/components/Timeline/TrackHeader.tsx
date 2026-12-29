@@ -1,6 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  Activity,
   Eraser,
   Grid3X3,
   Loader2,
@@ -9,12 +10,23 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
+import {
+  AUTOMATION_PRESETS,
+  hasTrackAutomation,
+} from "../../lib/automation";
 import { normalizeFxParams } from "../../lib/fxCatalog";
 import { isTrackMidiActive } from "../../store/useDawStore";
 import { PresetIcon } from "./AddTrackMenu";
 import { InstrumentPicker } from "./InstrumentPicker";
 import { formatPan, PanKnob } from "./PanKnob";
-import type { AudioInputDevice, HumanizeStyle, Track } from "../../types/daw";
+import type {
+  AudioInputDevice,
+  AutomationPresetId,
+  AutomationTarget,
+  AutomationViewMode,
+  HumanizeStyle,
+  Track,
+} from "../../types/daw";
 
 const HUMANIZE_STYLE_OPTIONS: Array<{ value: HumanizeStyle; label: string }> = [
   { value: "trap_pocket", label: "Trap Pocket" },
@@ -52,6 +64,7 @@ interface TrackHeaderProps {
   selected: boolean;
   isRecordingActive: boolean;
   isExtractingMidi?: boolean;
+  automationView: AutomationViewMode;
   micDevices: AudioInputDevice[];
   onSelect: (id: string) => void;
   onRename: (id: string, name: string) => void;
@@ -63,6 +76,9 @@ interface TrackHeaderProps {
   onPanChange: (id: string, pan: number) => void;
   onOpenFx: (id: string) => void;
   onOpenPianoRoll?: (id: string) => void;
+  onSetAutomationView: (id: string, mode: AutomationViewMode) => void;
+  onApplyAutomationPreset: (id: string, presetId: AutomationPresetId) => void;
+  onClearAutomationLane: (id: string, target: AutomationTarget) => void;
   onHumanize: (id: string, amount: number, style: HumanizeStyle) => void;
   onExtractMidi?: (id: string) => void;
   onToggleHybridMode?: (id: string) => void;
@@ -76,6 +92,7 @@ export const TrackHeader = memo(function TrackHeader({
   selected,
   isRecordingActive,
   isExtractingMidi = false,
+  automationView,
   micDevices,
   onSelect,
   onRename,
@@ -87,6 +104,9 @@ export const TrackHeader = memo(function TrackHeader({
   onPanChange,
   onOpenFx,
   onOpenPianoRoll,
+  onSetAutomationView,
+  onApplyAutomationPreset,
+  onClearAutomationLane,
   onHumanize,
   onExtractMidi,
   onToggleHybridMode,
@@ -96,16 +116,64 @@ export const TrackHeader = memo(function TrackHeader({
   const [editing, setEditing] = useState(false);
   const [nameDraft, setNameDraft] = useState(track.name);
   const [humanizeOpen, setHumanizeOpen] = useState(false);
+  const [autoMenuOpen, setAutoMenuOpen] = useState(false);
   const [humanizeStyle, setHumanizeStyle] = useState<HumanizeStyle>(() =>
     defaultHumanizeStyleForTrack(track)
   );
   const [humanizeAmount, setHumanizeAmount] = useState(55);
   const humanizeBtnRef = useRef<HTMLButtonElement | null>(null);
   const humanizePopoverRef = useRef<HTMLDivElement | null>(null);
+  const autoBtnRef = useRef<HTMLButtonElement | null>(null);
+  const autoPopoverRef = useRef<HTMLDivElement | null>(null);
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number }>({
     top: 100,
     left: 280,
   });
+  const [autoPopoverPos, setAutoPopoverPos] = useState<{
+    top: number;
+    left: number;
+  }>({
+    top: 100,
+    left: 280,
+  });
+
+  useLayoutEffect(() => {
+    if (!autoMenuOpen || !autoBtnRef.current) return;
+    const updatePos = () => {
+      const rect = autoBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const popWidth = 256;
+      const left = Math.min(rect.right + 8, window.innerWidth - popWidth - 12);
+      const top = Math.min(Math.max(12, rect.top - 10), window.innerHeight - 280);
+      setAutoPopoverPos({ top, left });
+    };
+    updatePos();
+    window.addEventListener("resize", updatePos);
+    return () => window.removeEventListener("resize", updatePos);
+  }, [autoMenuOpen]);
+
+  useEffect(() => {
+    if (!autoMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (
+        autoPopoverRef.current?.contains(t) ||
+        autoBtnRef.current?.contains(t)
+      ) {
+        return;
+      }
+      setAutoMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAutoMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [autoMenuOpen]);
 
   useLayoutEffect(() => {
     if (!humanizeOpen || !humanizeBtnRef.current) return;
@@ -148,6 +216,9 @@ export const TrackHeader = memo(function TrackHeader({
   const isHybridTrack =
     track.hybridSourceMode === "audio" || track.hybridSourceMode === "midi";
   const isInstrumentTrack = isTrackMidiActive(track);
+  const trackHasAnyAutomation = hasTrackAutomation(track);
+  const trackHasVolAutomation = hasTrackAutomation(track, "volume");
+  const trackHasFilterAutomation = hasTrackAutomation(track, "filterCutoff");
   const normalizedFx = normalizeFxParams(track.fx);
   const activeFxCount = normalizedFx.bypassed
     ? 0
@@ -303,6 +374,38 @@ export const TrackHeader = memo(function TrackHeader({
             }`}
           >
             S
+          </button>
+
+          <button
+            ref={autoBtnRef}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setAutoMenuOpen((v) => !v);
+            }}
+            aria-expanded={autoMenuOpen}
+            aria-label={`Automation curves for ${track.name}`}
+            title={
+              automationView === "volume"
+                ? "Automation: Volume (click to switch or apply presets)"
+                : automationView === "filterCutoff"
+                  ? "Automation: Filter Cutoff (click to switch or apply presets)"
+                  : "Automation Curves (Volume & Filter sweeps)"
+            }
+            className={`relative h-7 w-7 pointer-coarse:h-10 pointer-coarse:w-10 rounded flex items-center justify-center transition-colors cursor-pointer border ${
+              automationView === "volume"
+                ? "bg-[#34D399]/20 border-[#34D399]/60 text-[#6EE7B7]"
+                : automationView === "filterCutoff"
+                  ? "bg-[#38BDF8]/20 border-[#38BDF8]/60 text-[#7DD3FC]"
+                  : autoMenuOpen
+                    ? "bg-[#232732] border-[#3D4557] text-white"
+                    : "bg-[#121418] border-[#2E3442] text-[#8F99AB] hover:text-white"
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            {trackHasAnyAutomation && automationView === "off" && (
+              <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-[#34D399]" />
+            )}
           </button>
 
           {isInstrumentTrack && onOpenPianoRoll && (
@@ -526,6 +629,122 @@ export const TrackHeader = memo(function TrackHeader({
           </span>
         </div>
       </div>
+
+      {autoMenuOpen &&
+        createPortal(
+          <div
+            ref={autoPopoverRef}
+            role="dialog"
+            aria-label={`Automation for ${track.name}`}
+            style={{
+              top: `${autoPopoverPos.top}px`,
+              left: `${autoPopoverPos.left}px`,
+            }}
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="fixed z-50 w-[256px] rounded-xl bg-[#1A1D24] border border-[#3D4557] shadow-2xl p-3 flex flex-col gap-2.5 text-[#F1F4F9]"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Activity className="w-3.5 h-3.5 text-[#34D399]" />
+                <span>Automation Lane</span>
+              </div>
+              <span className="text-[10px] text-[#8F99AB] truncate max-w-[100px]">
+                {track.name}
+              </span>
+            </div>
+
+            {/* Mode selector: Off | Volume | Filter */}
+            <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#121418] border border-[#2E3442]">
+              {(
+                [
+                  { id: "off", label: "Off" },
+                  { id: "volume", label: "Volume" },
+                  { id: "filterCutoff", label: "Filter" },
+                ] as const
+              ).map((opt) => {
+                const active = automationView === opt.id;
+                const hasPts =
+                  opt.id === "volume"
+                    ? trackHasVolAutomation
+                    : opt.id === "filterCutoff"
+                      ? trackHasFilterAutomation
+                      : false;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onSetAutomationView(track.id, opt.id)}
+                    className={`h-7 rounded-md text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                      active
+                        ? opt.id === "volume"
+                          ? "bg-[#34D399]/25 text-[#6EE7B7]"
+                          : opt.id === "filterCutoff"
+                            ? "bg-[#38BDF8]/25 text-[#7DD3FC]"
+                            : "bg-[#2C3240] text-white"
+                        : "text-[#8F99AB] hover:text-white"
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    {hasPts && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full"
+                        style={{
+                          backgroundColor:
+                            opt.id === "volume" ? "#34D399" : "#38BDF8",
+                        }}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* One-click starter presets */}
+            <div className="flex flex-col gap-1">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#7E899E]">
+                Quick Starter Curves
+              </span>
+              {AUTOMATION_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  title={preset.description}
+                  onClick={() => {
+                    onApplyAutomationPreset(track.id, preset.id);
+                    setAutoMenuOpen(false);
+                  }}
+                  className="h-7 px-2.5 rounded-lg bg-[#121418] hover:bg-[#232732] border border-[#2E3442] hover:border-[#3D4557] text-[11px] font-medium text-[#E2E8F0] flex items-center justify-between transition-colors cursor-pointer"
+                >
+                  <span>{preset.label}</span>
+                  <span
+                    className="text-[9px] font-bold uppercase"
+                    style={{
+                      color:
+                        preset.target === "volume" ? "#34D399" : "#38BDF8",
+                    }}
+                  >
+                    {preset.target === "volume" ? "Vol" : "LPF"}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            {automationView !== "off" &&
+              hasTrackAutomation(track, automationView) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearAutomationLane(track.id, automationView);
+                  }}
+                  className="h-7 rounded-lg bg-[#3A1E24] hover:bg-[#4D252D] border border-[#FB7185]/40 text-[11px] font-semibold text-[#FDA4AF] transition-colors cursor-pointer"
+                >
+                  Clear {automationView === "volume" ? "Volume" : "Filter"} Lane
+                </button>
+              )}
+          </div>,
+          document.body
+        )}
 
       {humanizeOpen &&
         createPortal(

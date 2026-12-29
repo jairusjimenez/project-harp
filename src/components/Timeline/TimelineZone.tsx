@@ -10,6 +10,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { areTracksCompatibleForClip } from "../../lib/arrangement";
+import { getTrackAutomationLane } from "../../lib/automation";
 import { getInstrumentById } from "../../lib/instruments";
 import { formatKeybind } from "../../lib/keybinds";
 import { isDrumTrackForPitchFilter } from "../../lib/stepSequencer";
@@ -25,6 +26,7 @@ import { useKeybindStore } from "../../store/useKeybindStore";
 import type { Track } from "../../types/daw";
 import { AddTrackMenu } from "./AddTrackMenu";
 import { AudioClipBlock, LiveRecordingClipBlock } from "./AudioClipBlock";
+import { AutomationLaneOverlay } from "./AutomationLaneOverlay";
 import {
   MidiClipBlock,
   type AltCloneDragStartPayload,
@@ -71,6 +73,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const micDevices = useDawStore((s) => s.micDevices);
   const liveRecording = useDawStore((s) => s.liveRecording);
   const extractingStemTrackIds = useDawStore((s) => s.extractingStemTrackIds);
+  const trackAutomationView = useDawStore((s) => s.trackAutomationView);
   const extractStemMidi = useDawStore((s) => s.extractStemMidi);
   const snapKeybind = useKeybindStore((s) => s.bindings.toggleSnap);
   const loopKeybind = useKeybindStore((s) => s.bindings.toggleLoop);
@@ -121,6 +124,22 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const clearTrackNotes = useDawStore((s) => s.clearTrackNotes);
   const humanizeTrack = useDawStore((s) => s.humanizeTrack);
   const toggleHybridTrackMode = useDawStore((s) => s.toggleHybridTrackMode);
+  const setTrackAutomationView = useDawStore((s) => s.setTrackAutomationView);
+  const upsertTrackAutomationPoint = useDawStore(
+    (s) => s.upsertTrackAutomationPoint
+  );
+  const moveTrackAutomationPoint = useDawStore(
+    (s) => s.moveTrackAutomationPoint
+  );
+  const removeTrackAutomationPoint = useDawStore(
+    (s) => s.removeTrackAutomationPoint
+  );
+  const applyTrackAutomationPreset = useDawStore(
+    (s) => s.applyTrackAutomationPreset
+  );
+  const clearTrackAutomationLane = useDawStore(
+    (s) => s.clearTrackAutomationLane
+  );
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [externalMarkerAdd, setExternalMarkerAdd] =
@@ -612,6 +631,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     selected={track.id === selectedTrackId}
                     isRecordingActive={isLiveRecording}
                     isExtractingMidi={Boolean(extractingStemTrackIds[track.id])}
+                    automationView={trackAutomationView[track.id] ?? "off"}
                     micDevices={micDevices}
                     onSelect={selectTrack}
                     onRename={renameTrack}
@@ -623,6 +643,9 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                     onPanChange={setTrackPan}
                     onOpenFx={handleOpenFx}
                     onOpenPianoRoll={openPianoRoll}
+                    onSetAutomationView={setTrackAutomationView}
+                    onApplyAutomationPreset={applyTrackAutomationPreset}
+                    onClearAutomationLane={clearTrackAutomationLane}
                     onHumanize={(id, amt, style) => void humanizeTrack(id, amt, style)}
                     onExtractMidi={(id) => void extractStemMidi(id)}
                     onToggleHybridMode={(id) => void toggleHybridTrackMode(id)}
@@ -784,6 +807,28 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                         color={track.color}
                         zoom={zoom}
                         bpm={bpm}
+                      />
+                    )}
+
+                    {(trackAutomationView[track.id] === "volume" ||
+                      trackAutomationView[track.id] === "filterCutoff") && (
+                      <AutomationLaneOverlay
+                        trackId={track.id}
+                        target={trackAutomationView[track.id] as "volume" | "filterCutoff"}
+                        points={getTrackAutomationLane(
+                          track,
+                          trackAutomationView[track.id] as "volume" | "filterCutoff"
+                        )}
+                        totalBeats={totalBars * BEATS_PER_BAR}
+                        zoom={zoom}
+                        heightPx={TRACK_ROW_HEIGHT}
+                        snapEnabled={snapEnabled}
+                        onPushHistory={pushHistoryCheckpoint}
+                        onUpsertPoint={upsertTrackAutomationPoint}
+                        onMovePoint={moveTrackAutomationPoint}
+                        onRemovePoint={removeTrackAutomationPoint}
+                        onClearLane={clearTrackAutomationLane}
+                        onClose={(id) => setTrackAutomationView(id, "off")}
                       />
                     )}
 

@@ -21,6 +21,10 @@ pub mod stretch_cache;
 pub mod studio_synth;
 pub mod synth;
 
+use automation::{
+    sanitize_automation_points, AutomationLane, AutomationPoint, AutomationTarget,
+    BusAutomationProcessor, BusAutomationUpdate,
+};
 use clips::{
     effective_tempo_rate, load_wav_mono, resolve_stretch_params, AudioClipPlayer, PreviewCommand,
     PreviewPlayer, ScheduledAudioClip, ScheduledAudioClipInput,
@@ -231,6 +235,7 @@ enum AudioGarbage {
     MidiFades(Vec<ScheduledMidiFadeRegion>),
     Clips(Vec<ScheduledAudioClip>),
     Samples(Arc<Vec<f32>>),
+    Automation(Arc<Vec<AutomationPoint>>),
 }
 
 struct StretchJob {
@@ -249,6 +254,7 @@ struct AudioConsumers {
     clip_rx: Consumer<Vec<ScheduledAudioClip>>,
     monitor_rx: Consumer<f32>,
     fx_rx: Consumer<TrackFxUpdate>,
+    auto_rx: Consumer<BusAutomationUpdate>,
     preview_rx: Consumer<PreviewCommand>,
     garbage_tx: Producer<AudioGarbage>,
 }
@@ -269,6 +275,7 @@ pub struct AudioEngine {
     sfz_registry: Arc<SfzRegistry>,
     clip_tx: Arc<Mutex<Producer<Vec<ScheduledAudioClip>>>>,
     fx_tx: Mutex<Producer<TrackFxUpdate>>,
+    auto_tx: Mutex<Producer<BusAutomationUpdate>>,
     preview_tx: Mutex<Producer<PreviewCommand>>,
     monitor_tx_slot: Mutex<Option<Producer<f32>>>,
     clip_cache: ClipSampleCache,
@@ -292,6 +299,7 @@ impl AudioEngine {
         let (clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(16);
         let (monitor_tx, monitor_rx) = RingBuffer::<f32>::new(8192);
         let (fx_tx, fx_rx) = RingBuffer::<TrackFxUpdate>::new(128);
+        let (auto_tx, auto_rx) = RingBuffer::<BusAutomationUpdate>::new(128);
         let (preview_tx, preview_rx) = RingBuffer::<PreviewCommand>::new(16);
         let (garbage_tx, mut garbage_rx) = RingBuffer::<AudioGarbage>::new(256);
 
@@ -311,6 +319,7 @@ impl AudioEngine {
             clip_rx,
             monitor_rx,
             fx_rx,
+            auto_rx,
             preview_rx,
             garbage_tx,
         };
@@ -420,6 +429,7 @@ impl AudioEngine {
             sfz_registry,
             clip_tx,
             fx_tx: Mutex::new(fx_tx),
+            auto_tx: Mutex::new(auto_tx),
             preview_tx: Mutex::new(preview_tx),
             monitor_tx_slot: Mutex::new(Some(monitor_tx)),
             clip_cache,
@@ -851,6 +861,39 @@ impl AudioEngine {
         }
     }
 
+    /// Lock-free full sync of per-bus Volume & Filter Cutoff automation lanes.
+    /// Clears any bus/target not present in `tracks` so deleted/undone tracks never leave stale curves.
+    pub fn sync_automation_lanes(&self, tracks: Vec<(u8, Vec<AutomationLane>)>) {
+        let mut by_bus: [(Vec<AutomationPoint>, Vec<AutomationPoint>); MAX_FX_BUSES] =
+            std::array::from_fn(|_| (Vec::new(), Vec::new()));
+
+        for (bus, lanes) in tracks {
+            let idx = (bus as usize) % MAX_FX_BUSES;
+            for lane in lanes {
+                let cleaned = sanitize_automation_points(lane.target, lane.points);
+                match lane.target {
+                    AutomationTarget::Volume => by_bus[idx].0 = cleaned,
+                    AutomationTarget::FilterCutoff => by_bus[idx].1 = cleaned,
+                }
+            }
+        }
+
+        if let Ok(mut tx) = self.auto_tx.lock() {
+            for (bus, (vol_pts, filt_pts)) in by_bus.into_iter().enumerate() {
+                let _ = tx.push(BusAutomationUpdate {
+                    bus: bus as u8,
+                    target: AutomationTarget::Volume,
+                    points: Arc::new(vol_pts),
+                });
+                let _ = tx.push(BusAutomationUpdate {
+                    bus: bus as u8,
+                    target: AutomationTarget::FilterCutoff,
+                    points: Arc::new(filt_pts),
+                });
+            }
+        }
+    }
+
     /// Plays a WAV file (or trimmed segment) through the lock-free PreviewPlayer.
     pub fn preview_play(
         &self,
@@ -933,6 +976,7 @@ struct RenderState {
     midi_fades: MidiFadePlayer,
     clip_player: AudioClipPlayer,
     fx_chains: Vec<TrackFxChain>,
+    bus_automation: [BusAutomationProcessor; MAX_FX_BUSES],
     bus_smoothers: [BusGainSmoother; MAX_FX_BUSES],
     sidechain_follower: SidechainEnvelopeFollower,
     concert_hall: ConcertHallBus,
@@ -967,6 +1011,7 @@ impl RenderState {
             midi_fades: MidiFadePlayer::new(),
             clip_player: AudioClipPlayer::new(),
             fx_chains,
+            bus_automation: std::array::from_fn(|_| BusAutomationProcessor::new()),
             bus_smoothers: std::array::from_fn(|_| BusGainSmoother::new()),
             sidechain_follower: SidechainEnvelopeFollower::new(),
             concert_hall: ConcertHallBus::new(),
@@ -1075,6 +1120,13 @@ impl RenderState {
             self.fx_chains[idx].set_config(fx_upd.config, sample_rate);
             self.backend
                 .set_bus_fx_has_reverb(idx, self.fx_chains[idx].config().has_reverb());
+        }
+        while let Ok(auto_upd) = consumers.auto_rx.pop() {
+            let idx = (auto_upd.bus as usize) % MAX_FX_BUSES;
+            if let Some(old_arc) = self.bus_automation[idx].set_lane(auto_upd.target, auto_upd.points)
+            {
+                self.defer_drop(AudioGarbage::Automation(old_arc), &mut consumers.garbage_tx);
+            }
         }
         while let Ok(prev_cmd) = consumers.preview_rx.pop() {
             if let Some(old_samples) = self.preview.apply(prev_cmd) {
@@ -1298,6 +1350,20 @@ impl RenderState {
                             sample_rate,
                             bpm,
                         );
+                        let loop_bounds = if loop_active {
+                            Some((loop_start, loop_end))
+                        } else {
+                            None
+                        };
+                        self.bus_automation[bus].process_block(
+                            playing,
+                            chunk_start_beat,
+                            step_beat,
+                            loop_bounds,
+                            sample_rate,
+                            &mut self.bus_left[..chunk],
+                            &mut self.bus_right[..chunk],
+                        );
                         let (mut target_l, mut target_r) = mixer.bus_target_gains(bus, any_solo);
                         if pass == 0 && (target_l > 0.0 || target_r > 0.0) {
                             for i in 0..chunk {
@@ -1330,6 +1396,21 @@ impl RenderState {
                                 self.hall_right[i] += br * hall_send;
                             }
                         }
+                    } else if self.bus_automation[bus].has_active_lanes() {
+                        let loop_bounds = if loop_active {
+                            Some((loop_start, loop_end))
+                        } else {
+                            None
+                        };
+                        self.bus_automation[bus].process_block(
+                            playing,
+                            chunk_start_beat,
+                            step_beat,
+                            loop_bounds,
+                            sample_rate,
+                            &mut self.bus_left[..chunk],
+                            &mut self.bus_right[..chunk],
+                        );
                     }
                 }
             }
@@ -1562,6 +1643,7 @@ mod tests {
         let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
         let (_mon_tx, monitor_rx) = RingBuffer::<f32>::new(64);
         let (_fx_tx, fx_rx) = RingBuffer::<TrackFxUpdate>::new(16);
+        let (_auto_tx, auto_rx) = RingBuffer::<BusAutomationUpdate>::new(16);
         let (_prev_tx, preview_rx) = RingBuffer::<PreviewCommand>::new(4);
         let (garbage_tx, _garbage_rx) = RingBuffer::<AudioGarbage>::new(16);
         let mut consumers = AudioConsumers {
@@ -1574,6 +1656,7 @@ mod tests {
             clip_rx,
             monitor_rx,
             fx_rx,
+            auto_rx,
             preview_rx,
             garbage_tx,
         };
@@ -1621,6 +1704,7 @@ mod tests {
         let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
         let (_mon_tx, monitor_rx) = RingBuffer::<f32>::new(64);
         let (_fx_tx, fx_rx) = RingBuffer::<TrackFxUpdate>::new(16);
+        let (_auto_tx, auto_rx) = RingBuffer::<BusAutomationUpdate>::new(16);
         let (_prev_tx, preview_rx) = RingBuffer::<PreviewCommand>::new(4);
         let (garbage_tx, _garbage_rx) = RingBuffer::<AudioGarbage>::new(16);
 
@@ -1647,6 +1731,7 @@ mod tests {
             clip_rx,
             monitor_rx,
             fx_rx,
+            auto_rx,
             preview_rx,
             garbage_tx,
         };
@@ -1681,6 +1766,7 @@ mod tests {
         let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
         let (_mon_tx, monitor_rx) = RingBuffer::<f32>::new(64);
         let (_fx_tx, fx_rx) = RingBuffer::<TrackFxUpdate>::new(16);
+        let (_auto_tx, auto_rx) = RingBuffer::<BusAutomationUpdate>::new(16);
         let (_prev_tx, preview_rx) = RingBuffer::<PreviewCommand>::new(4);
         let (garbage_tx, _garbage_rx) = RingBuffer::<AudioGarbage>::new(16);
 
@@ -1708,6 +1794,7 @@ mod tests {
             clip_rx,
             monitor_rx,
             fx_rx,
+            auto_rx,
             preview_rx,
             garbage_tx,
         };
@@ -1749,6 +1836,7 @@ mod tests {
         let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
         let (_mon_tx, monitor_rx) = RingBuffer::<f32>::new(64);
         let (_fx_tx, fx_rx) = RingBuffer::<TrackFxUpdate>::new(16);
+        let (_auto_tx, auto_rx) = RingBuffer::<BusAutomationUpdate>::new(16);
         let (_prev_tx, preview_rx) = RingBuffer::<PreviewCommand>::new(4);
         let (garbage_tx, _garbage_rx) = RingBuffer::<AudioGarbage>::new(16);
 
@@ -1782,6 +1870,7 @@ mod tests {
             clip_rx,
             monitor_rx,
             fx_rx,
+            auto_rx,
             preview_rx,
             garbage_tx,
         };
@@ -1794,6 +1883,138 @@ mod tests {
         assert!(
             peak > 0.05,
             "live note played during post-fade-out gap must be audible, got peak={peak}"
+        );
+    }
+
+    #[test]
+    fn render_buffer_applies_volume_and_filter_automation_and_defers_drop() {
+        let sr = 48_000u32;
+        let shared = SharedTransport::new(sr);
+        shared.set_bpm(120.0);
+        shared.set_metronome(false);
+        shared.play();
+
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(16);
+        let (mut seq_tx, seq_rx) = RingBuffer::<Vec<ScheduledNote>>::new(4);
+        let (_ctrl_tx, ctrl_rx) = RingBuffer::<Vec<ScheduledControlEvent>>::new(4);
+        let (_mf_tx, midi_fade_rx) = RingBuffer::<Vec<ScheduledMidiFadeRegion>>::new(4);
+        let (_sf_tx, sf_rx) = RingBuffer::<Box<SoundFontBank>>::new(2);
+        let (_sfz_tx, sfz_rx) = RingBuffer::<SfzBusUpdate>::new(4);
+        let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
+        let (_mon_tx, monitor_rx) = RingBuffer::<f32>::new(64);
+        let (_fx_tx, fx_rx) = RingBuffer::<TrackFxUpdate>::new(16);
+        let (mut auto_tx, auto_rx) = RingBuffer::<BusAutomationUpdate>::new(16);
+        let (_prev_tx, preview_rx) = RingBuffer::<PreviewCommand>::new(4);
+        let (garbage_tx, mut garbage_rx) = RingBuffer::<AudioGarbage>::new(16);
+
+        seq_tx
+            .push(vec![ScheduledNote {
+                channel: 0,
+                bank: 0,
+                program: 48,
+                is_drum: false,
+                note: 60,
+                velocity: 115,
+                start_beat: 0.0,
+                duration_beats: 4.0,
+            }])
+            .unwrap();
+
+        let first_lane = Arc::new(vec![
+            AutomationPoint {
+                beat: 0.0,
+                value: 0.0,
+            },
+            AutomationPoint {
+                beat: 2.0,
+                value: 0.0,
+            },
+        ]);
+        auto_tx
+            .push(BusAutomationUpdate {
+                bus: 0,
+                target: AutomationTarget::Volume,
+                points: Arc::clone(&first_lane),
+            })
+            .unwrap();
+
+        let mut consumers = AudioConsumers {
+            cmd_rx,
+            seq_rx,
+            ctrl_rx,
+            midi_fade_rx,
+            sf_rx,
+            sfz_rx,
+            clip_rx,
+            monitor_rx,
+            fx_rx,
+            auto_rx,
+            preview_rx,
+            garbage_tx,
+        };
+        let mut state = RenderState::new();
+        let mixer = SharedMixer::new();
+
+        // Render 0.25s while volume automation is 0.0 -> tail of buffer must be near-silent
+        let mut buf = vec![0.0f32; 12_000 * 2];
+        state.render_buffer(&mut buf, 2, sr as f32, &shared, &mixer, &mut consumers);
+        let tail_peak = buf[16_000..]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            tail_peak < 0.01,
+            "volume=0.0 automation during playback should silence bus 0, got tail_peak={tail_peak}"
+        );
+
+        // Now pause at beat 0.0 and trigger a live NoteOn: paused must relax to unity so live key is audible!
+        shared.pause();
+        shared.seek(0.0);
+        cmd_tx
+            .push(AudioCommand::NoteOn {
+                channel: 0,
+                note: 64,
+                velocity: 115,
+                bank: 0,
+                program: 48,
+                is_drum: false,
+            })
+            .unwrap();
+        let mut paused_buf = vec![0.0f32; 12_000 * 2];
+        state.render_buffer(
+            &mut paused_buf,
+            2,
+            sr as f32,
+            &shared,
+            &mixer,
+            &mut consumers,
+        );
+        let paused_tail_peak = paused_buf[8_000..]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            paused_tail_peak > 0.03,
+            "live NoteOn while paused must NOT be silenced by beat-0 volume=0 automation, got {paused_tail_peak}"
+        );
+
+        // Replace the lane and verify the old Arc is deferred to garbage_rx (zero RT drop)
+        auto_tx
+            .push(BusAutomationUpdate {
+                bus: 0,
+                target: AutomationTarget::Volume,
+                points: Arc::new(Vec::new()),
+            })
+            .unwrap();
+        let mut tiny = vec![0.0f32; 128 * 2];
+        state.render_buffer(&mut tiny, 2, sr as f32, &shared, &mixer, &mut consumers);
+        let mut saw_auto_garbage = false;
+        while let Ok(item) = garbage_rx.pop() {
+            if matches!(item, AudioGarbage::Automation(_)) {
+                saw_auto_garbage = true;
+            }
+        }
+        assert!(
+            saw_auto_garbage,
+            "replacing an automation lane must defer-drop the old Arc via garbage_tx"
         );
     }
 }

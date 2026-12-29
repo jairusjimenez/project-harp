@@ -679,6 +679,7 @@ fn main() {
                     notes,
                     control_events,
                     midi_fade_regions: Vec::new(),
+                    automation_lanes: Vec::new(),
                     audio_clips: Vec::new(),
                 });
             } else {
@@ -695,6 +696,7 @@ fn main() {
                     notes: Vec::new(),
                     control_events: Vec::new(),
                     midi_fade_regions: Vec::new(),
+                    automation_lanes: Vec::new(),
                     audio_clips: vec![ScheduledAudioClipInput {
                         clip_id: format!("clip-{kind}"),
                         file_path: wav_path.to_string_lossy().to_string(),
@@ -908,6 +910,7 @@ fn main() {
             notes,
             control_events,
             midi_fade_regions: Vec::new(),
+            automation_lanes: Vec::new(),
             audio_clips: Vec::new(),
         });
     }

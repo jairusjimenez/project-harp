@@ -3,6 +3,7 @@
 //! and `.wav` audio clips through per-track FX chains, Volume, Pan, Mute/Solo, and Master Volume.
 
 use crate::audio::{
+    automation::{sanitize_automation_points, AutomationLane, BusAutomationProcessor},
     beats_per_frame, clamp_bpm,
     clips::{
         clip_duration_beats, effective_tempo_rate, load_wav_mono, prepare_stretched_clip,
@@ -51,6 +52,8 @@ pub struct MixdownTrack {
     pub control_events: Vec<ScheduledControlEvent>,
     #[serde(default)]
     pub midi_fade_regions: Vec<ScheduledMidiFadeRegion>,
+    #[serde(default)]
+    pub automation_lanes: Vec<AutomationLane>,
     pub audio_clips: Vec<ScheduledAudioClipInput>,
 }
 
@@ -208,6 +211,8 @@ pub fn render_mixdown_to_wav_with_sfz(
     let mut bus_sfz_ids: [Option<String>; MAX_FX_BUSES] = std::array::from_fn(|_| None);
 
     let mut fx_chains: Vec<TrackFxChain> = (0..MAX_FX_BUSES).map(|_| TrackFxChain::new()).collect();
+    let mut bus_automation: [BusAutomationProcessor; MAX_FX_BUSES] =
+        std::array::from_fn(|_| BusAutomationProcessor::new());
     let mut all_notes: Vec<ScheduledNote> = Vec::new();
     let mut all_controls: Vec<ScheduledControlEvent> = Vec::new();
     let mut all_midi_fades: Vec<ScheduledMidiFadeRegion> = Vec::new();
@@ -237,6 +242,10 @@ pub fn render_mixdown_to_wav_with_sfz(
         };
         bus_sfz_ids[bus] = track.sfz_instrument_id.clone();
         fx_chains[bus].set_params(&track.fx, sr_f32);
+        for lane in &track.automation_lanes {
+            let cleaned = sanitize_automation_points(lane.target, lane.points.clone());
+            bus_automation[bus].set_lane(lane.target, Arc::new(cleaned));
+        }
 
         if audible {
             for note in &track.notes {
@@ -473,6 +482,15 @@ pub fn render_mixdown_to_wav_with_sfz(
                         sr_f32,
                         bpm,
                     );
+                    bus_automation[bus].process_block(
+                        true,
+                        chunk_start_beat,
+                        step_beat,
+                        None,
+                        sr_f32,
+                        &mut bus_left[..chunk],
+                        &mut bus_right[..chunk],
+                    );
                     if pass == 0 {
                         for i in 0..chunk {
                             kick_left[i] += bus_left[i];
@@ -497,6 +515,16 @@ pub fn render_mixdown_to_wav_with_sfz(
                             hall_right[i] += out_r * hs;
                         }
                     }
+                } else if bus_automation[bus].has_active_lanes() {
+                    bus_automation[bus].process_block(
+                        true,
+                        chunk_start_beat,
+                        step_beat,
+                        None,
+                        sr_f32,
+                        &mut bus_left[..chunk],
+                        &mut bus_right[..chunk],
+                    );
                 }
             }
         }
@@ -745,6 +773,7 @@ mod tests {
                     }],
                     control_events: vec![],
                     midi_fade_regions: vec![],
+                    automation_lanes: vec![],
                     audio_clips: vec![],
                 },
                 // Muted track that must NOT bleed into right channel
@@ -770,6 +799,7 @@ mod tests {
                     }],
                     control_events: vec![],
                     midi_fade_regions: vec![],
+                    automation_lanes: vec![],
                     audio_clips: vec![],
                 },
             ],
@@ -838,6 +868,7 @@ mod tests {
                 notes: vec![],
                 control_events: vec![],
                 midi_fade_regions: vec![],
+                automation_lanes: vec![],
                 audio_clips: vec![ScheduledAudioClipInput {
                     clip_id: "clip-loop-100bpm".to_string(),
                     file_path: src_wav.to_string_lossy().to_string(),
@@ -918,6 +949,7 @@ mod tests {
                     },
                 }],
                 midi_fade_regions: vec![],
+                automation_lanes: vec![],
                 audio_clips: vec![],
             }],
         };
@@ -1085,6 +1117,7 @@ mod tests {
                         })
                         .collect(),
                     midi_fade_regions: vec![],
+                    automation_lanes: vec![],
                     audio_clips: vec![],
                 }
             })
@@ -1183,6 +1216,7 @@ mod tests {
                     }],
                     control_events: vec![],
                     midi_fade_regions: vec![],
+                    automation_lanes: vec![],
                     audio_clips: vec![],
                 },
                 MixdownTrack {
@@ -1207,6 +1241,7 @@ mod tests {
                     }],
                     control_events: vec![],
                     midi_fade_regions: vec![],
+                    automation_lanes: vec![],
                     audio_clips: vec![],
                 },
             ],
@@ -1265,6 +1300,7 @@ mod tests {
                 }],
                 control_events: vec![],
                 midi_fade_regions: vec![],
+                automation_lanes: vec![],
                 audio_clips: vec![],
             }],
         };
@@ -1343,6 +1379,7 @@ mod tests {
                 notes: vec![],
                 control_events: vec![],
                 midi_fade_regions: vec![],
+                automation_lanes: vec![],
                 audio_clips: vec![ScheduledAudioClipInput {
                     clip_id: "looped-clip".to_string(),
                     file_path: src_wav.to_string_lossy().to_string(),
@@ -1446,6 +1483,7 @@ mod tests {
                     fade_in_beats: 1.0,
                     fade_out_beats: 1.0,
                 }],
+                automation_lanes: vec![],
                 audio_clips: vec![],
             }],
         };
@@ -1482,6 +1520,134 @@ mod tests {
         assert!(
             post_gap_rms < 0.005,
             "expected post-fade-out silence gap (< 0.005), got {post_gap_rms}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_mixdown_applies_volume_and_filter_automation_parity() {
+        use crate::audio::automation::{AutomationPoint, AutomationTarget};
+        use std::f32::consts::PI;
+
+        let dir = std::env::temp_dir().join(format!(
+            "harp_automation_export_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sr = 48_000u32;
+        // Write a 2.5s 6 kHz sine clip so both Volume dip and 120 Hz LPF are cleanly measurable
+        let src_wav = dir.join("sine6k.wav");
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(&src_wav, spec).unwrap();
+            for i in 0..(sr * 3) {
+                let s = (2.0 * PI * 6_000.0 * i as f32 / sr as f32).sin() * 0.6;
+                w.write_sample((s * i16::MAX as f32) as i16).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+
+        let make_clip = || ScheduledAudioClipInput {
+            clip_id: "c1".into(),
+            file_path: src_wav.to_string_lossy().to_string(),
+            start_beat: 0.0,
+            trim_start_secs: 0.0,
+            duration_secs: 2.5,
+            loop_total_secs: None,
+            loop_phase_offset_secs: 0.0,
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
+            gain: 1.0,
+            track_bus: 0,
+            original_bpm: None,
+            sync_to_bpm: false,
+            pitch_semitones: 0.0,
+        };
+
+        let render_and_rms = |wav_name: &str, lanes: Vec<AutomationLane>| -> (f32, f32) {
+            let out_wav = dir.join(wav_name);
+            let req = MixdownRequest {
+                bpm: 120.0, // 2 beats/sec
+                master_volume: 100.0,
+                bitrate_kbps: None,
+                tracks: vec![MixdownTrack {
+                    bus: 0,
+                    volume: 100.0,
+                    pan: 0.0,
+                    muted: false,
+                    solo: false,
+                    fx: FxParams::default(),
+                    sfz_instrument_id: None,
+                    sidechain_duck: 0.0,
+                    hall_send: 0.0,
+                    notes: vec![],
+                    control_events: vec![],
+                    midi_fade_regions: vec![],
+                    automation_lanes: lanes,
+                    audio_clips: vec![make_clip()],
+                }],
+            };
+            render_mixdown_to_wav(&req, None, &out_wav, sr, |_| {}).unwrap();
+            let mut reader = hound::WavReader::open(&out_wav).unwrap();
+            let pcm: Vec<f32> = reader
+                .samples::<i16>()
+                .map(|s| s.unwrap() as f32 / i16::MAX as f32)
+                .collect();
+            let rms = |t0: f64, t1: f64| -> f32 {
+                let a = ((t0 * sr as f64) as usize) * 2;
+                let b = (((t1 * sr as f64) as usize) * 2).min(pcm.len());
+                let slice = &pcm[a..b];
+                (slice.iter().map(|x| x * x).sum::<f32>() / slice.len().max(1) as f32).sqrt()
+            };
+            (rms(0.2, 0.8), rms(1.2, 1.8)) // beats 0.4..1.6 vs beats 2.4..3.6
+        };
+
+        // 1. Volume automation dip to 0.0 at beats 2..4
+        let (vol_early, vol_dip) = render_and_rms(
+            "vol_dip.wav",
+            vec![AutomationLane {
+                target: AutomationTarget::Volume,
+                points: vec![
+                    AutomationPoint { beat: 0.0, value: 1.0 },
+                    AutomationPoint { beat: 1.9, value: 1.0 },
+                    AutomationPoint { beat: 2.0, value: 0.0 },
+                    AutomationPoint { beat: 4.0, value: 0.0 },
+                ],
+            }],
+        );
+        assert!(vol_early > 0.1, "early un-dipped RMS should be loud, got {vol_early}");
+        assert!(
+            vol_dip < 0.01,
+            "volume=0.0 dip during beats 2..4 should silence export, got {vol_dip}"
+        );
+
+        // 2. Filter Cutoff: 20 kHz (1.0) vs 120 Hz (0.0) on 6 kHz tone
+        let (open_rms, _) = render_and_rms(
+            "filt_open.wav",
+            vec![AutomationLane {
+                target: AutomationTarget::FilterCutoff,
+                points: vec![AutomationPoint { beat: 0.0, value: 1.0 }],
+            }],
+        );
+        let (muffled_rms, _) = render_and_rms(
+            "filt_muffled.wav",
+            vec![AutomationLane {
+                target: AutomationTarget::FilterCutoff,
+                points: vec![AutomationPoint { beat: 0.0, value: 0.0 }],
+            }],
+        );
+        assert!(open_rms > 0.1, "20 kHz open filter should pass 6 kHz tone, got {open_rms}");
+        assert!(
+            muffled_rms < open_rms * 0.1,
+            "120 Hz LPF should attenuate 6 kHz tone >20 dB (open={open_rms}, muffled={muffled_rms})"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

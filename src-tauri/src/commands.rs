@@ -3,6 +3,7 @@
 
 use crate::audio::{
     analysis::TranscribedNote,
+    automation::AutomationLane,
     clips::ScheduledAudioClipInput,
     export::{export_project_to_mp3, ExportResult, MixdownRequest},
     fx::FxParams,
@@ -317,9 +318,25 @@ pub fn audio_clips_sync(clips: Vec<ScheduledAudioClipInput>, engine: State<'_, A
     engine.sync_audio_clips(clips);
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackAutomationSyncInput {
+    pub bus: u8,
+    pub lanes: Vec<AutomationLane>,
+}
+
 #[tauri::command]
 pub fn audio_set_track_fx(bus: u8, params: FxParams, engine: State<'_, AudioEngine>) {
     engine.set_track_fx(bus, params);
+}
+
+#[tauri::command]
+pub fn audio_sync_automation_lanes(
+    lanes: Vec<TrackAutomationSyncInput>,
+    engine: State<'_, AudioEngine>,
+) {
+    let pairs = lanes.into_iter().map(|entry| (entry.bus, entry.lanes)).collect();
+    engine.sync_automation_lanes(pairs);
 }
 
 #[tauri::command]

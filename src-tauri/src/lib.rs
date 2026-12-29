@@ -111,6 +111,7 @@ pub fn run() {
             commands::mic_stop_recording,
             commands::audio_clips_sync,
             commands::audio_set_track_fx,
+            commands::audio_sync_automation_lanes,
             commands::audio_preview_play,
             commands::audio_preview_stop,
             commands::media_extract_audio,

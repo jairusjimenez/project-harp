@@ -134,8 +134,8 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const upsertTrackAutomationPoint = useDawStore(
     (s) => s.upsertTrackAutomationPoint
   );
-  const moveTrackAutomationPoint = useDawStore(
-    (s) => s.moveTrackAutomationPoint
+  const replaceTrackAutomationLane = useDawStore(
+    (s) => s.replaceTrackAutomationLane
   );
   const removeTrackAutomationPoint = useDawStore(
     (s) => s.removeTrackAutomationPoint
@@ -620,7 +620,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
             {/* Sticky Left Track Headers Column */}
             <div
               style={{ width: `${headerWidth}px` }}
-              className="sticky left-0 z-20 shrink-0 bg-[#1A1D24]"
+              className="sticky left-0 z-30 shrink-0 bg-[#1A1D24]"
             >
               {tracks.length === 0 ? (
                 <div className="p-4 text-xs text-[#8F99AB]">
@@ -833,10 +833,11 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                         totalBeats={totalBars * BEATS_PER_BAR}
                         zoom={zoom}
                         heightPx={TRACK_ROW_HEIGHT}
+                        headerWidth={headerWidth}
                         snapEnabled={snapEnabled}
                         onPushHistory={pushHistoryCheckpoint}
                         onUpsertPoint={upsertTrackAutomationPoint}
-                        onMovePoint={moveTrackAutomationPoint}
+                        onReplaceLane={replaceTrackAutomationLane}
                         onRemovePoint={removeTrackAutomationPoint}
                         onClearLane={clearTrackAutomationLane}
                         onClose={(id) => setTrackAutomationView(id, "off")}

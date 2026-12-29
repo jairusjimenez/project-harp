@@ -63,3 +63,12 @@ export function resolveCountInStepLabel(
   const clamped = Math.max(0, Math.min(3, Math.floor(stepIndex)));
   return labels[clamped];
 }
+
+/** Guards async `play()` and `startMicRecording()` continuations against mid-flight cancellation. */
+export function isCountInSessionActive(
+  currentGeneration: number,
+  expectedGeneration: number,
+  isRecording: boolean
+): boolean {
+  return currentGeneration === expectedGeneration && isRecording;
+}

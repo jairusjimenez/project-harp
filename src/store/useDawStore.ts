@@ -63,6 +63,7 @@ import {
   computeEffectiveLatencyShiftMs,
   DEFAULT_INPUT_LATENCY_OFFSET_MS,
   findArmedAudioTrack,
+  isCountInSessionActive,
 } from "../lib/recording";
 import {
   clearTrackActiveContent,
@@ -86,6 +87,7 @@ import {
 import type {
   AudioClip,
   AudioInputDevice,
+  AutomationPoint,
   AutomationPresetId,
   AutomationTarget,
   AutomationViewMode,
@@ -420,6 +422,12 @@ interface DawState {
     trackId: string,
     target: AutomationTarget,
     index: number
+  ) => void;
+  replaceTrackAutomationLane: (
+    trackId: string,
+    target: AutomationTarget,
+    points: AutomationPoint[],
+    commitHistory?: boolean
   ) => void;
   applyTrackAutomationPreset: (
     trackId: string,
@@ -833,6 +841,68 @@ function waitCountInMs(ms: number, gen: number): Promise<boolean> {
   });
 }
 
+async function finalizeActiveMicRecording(
+  set: (
+    partial:
+      | Partial<DawState>
+      | ((state: DawState) => Partial<DawState> | DawState)
+  ) => void,
+  get: () => DawState,
+  clearRecordingFlag: boolean
+): Promise<void> {
+  const live = get().liveRecording;
+  if (!live) return;
+  const track = get().tracks.find((t) => t.id === live.trackId);
+  const effectiveShiftMs = computeEffectiveLatencyShiftMs(
+    get().inputLatencyOffsetMs,
+    track?.mic.latencyOffsetMs ?? 0
+  );
+  const bpm = get().bpm;
+  liveRecordingBuffer.clear();
+  set(
+    clearRecordingFlag
+      ? { liveRecording: null, isRecording: false }
+      : { liveRecording: null }
+  );
+  try {
+    const finalized = await audioApi.stopMicRecording(effectiveShiftMs, bpm);
+    if (finalized) {
+      set((state) => {
+        const nextTracks = state.tracks.map((t) =>
+          t.id === live.trackId
+            ? {
+                ...t,
+                audioClips: [
+                  ...t.audioClips,
+                  {
+                    ...finalized,
+                    originalBpm: bpm,
+                    syncToBpm: false,
+                    pitchSemitones: 0,
+                  },
+                ],
+              }
+            : t
+        );
+        syncSequencer(nextTracks);
+        return {
+          past: pushPast(state),
+          future: [],
+          tracks: nextTracks,
+          selectedClipId: finalized.id,
+          selectedClips: [
+            { trackId: live.trackId, clipId: finalized.id, kind: "audio" },
+          ],
+          isDirty: true,
+        };
+      });
+      get().showToast(`Saved ${finalized.name}.wav to audio/`);
+    }
+  } catch (err) {
+    get().showToast(`Recording stop error: ${String(err)}`);
+  }
+}
+
 function pickNextChannel(tracks: Track[]): number {
   const used = new Set(tracks.map((t) => t.midiChannel));
   for (let ch = 0; ch < MAX_AUDIO_BUSES; ch++) {
@@ -1170,52 +1240,7 @@ export const useDawStore = create<DawState>((set, get) => ({
     }
     const currentlyPlaying = get().isPlaying;
     if (currentlyPlaying && get().liveRecording) {
-      const live = get().liveRecording!;
-      const track = get().tracks.find((t) => t.id === live.trackId);
-      const effectiveShiftMs = computeEffectiveLatencyShiftMs(
-        get().inputLatencyOffsetMs,
-        track?.mic.latencyOffsetMs ?? 0
-      );
-      const bpm = get().bpm;
-      liveRecordingBuffer.clear();
-      set({ liveRecording: null, isRecording: false });
-      try {
-        const finalized = await audioApi.stopMicRecording(effectiveShiftMs, bpm);
-        if (finalized) {
-          set((state) => {
-            const nextTracks = state.tracks.map((t) =>
-              t.id === live.trackId
-                ? {
-                    ...t,
-                    audioClips: [
-                      ...t.audioClips,
-                      {
-                        ...finalized,
-                        originalBpm: bpm,
-                        syncToBpm: false,
-                        pitchSemitones: 0,
-                      },
-                    ],
-                  }
-                : t
-            );
-            syncSequencer(nextTracks);
-            return {
-              past: pushPast(state),
-              future: [],
-              tracks: nextTracks,
-              selectedClipId: finalized.id,
-              selectedClips: [
-                { trackId: live.trackId, clipId: finalized.id, kind: "audio" },
-              ],
-              isDirty: true,
-            };
-          });
-          get().showToast(`Saved ${finalized.name}.wav to audio/`);
-        }
-      } catch (err) {
-        get().showToast(`Recording stop error: ${String(err)}`);
-      }
+      await finalizeActiveMicRecording(set, get, true);
     }
 
     const snap = currentlyPlaying
@@ -1230,56 +1255,13 @@ export const useDawStore = create<DawState>((set, get) => ({
   },
 
   stopTransport: async () => {
+    countInGeneration += 1;
+    clearCountInTimer();
     if (get().countInState) {
-      get().cancelCountIn();
+      set({ countInState: null });
     }
     if (get().liveRecording) {
-      const live = get().liveRecording!;
-      const track = get().tracks.find((t) => t.id === live.trackId);
-      const effectiveShiftMs = computeEffectiveLatencyShiftMs(
-        get().inputLatencyOffsetMs,
-        track?.mic.latencyOffsetMs ?? 0
-      );
-      const bpm = get().bpm;
-      liveRecordingBuffer.clear();
-      set({ liveRecording: null });
-      try {
-        const finalized = await audioApi.stopMicRecording(effectiveShiftMs, bpm);
-        if (finalized) {
-          set((state) => {
-            const nextTracks = state.tracks.map((t) =>
-              t.id === live.trackId
-                ? {
-                    ...t,
-                    audioClips: [
-                      ...t.audioClips,
-                      {
-                        ...finalized,
-                        originalBpm: bpm,
-                        syncToBpm: false,
-                        pitchSemitones: 0,
-                      },
-                    ],
-                  }
-                : t
-            );
-            syncSequencer(nextTracks);
-            return {
-              past: pushPast(state),
-              future: [],
-              tracks: nextTracks,
-              selectedClipId: finalized.id,
-              selectedClips: [
-                { trackId: live.trackId, clipId: finalized.id, kind: "audio" },
-              ],
-              isDirty: true,
-            };
-          });
-          get().showToast(`Saved ${finalized.name}.wav to audio/`);
-        }
-      } catch (err) {
-        get().showToast(`Recording stop error: ${String(err)}`);
-      }
+      await finalizeActiveMicRecording(set, get, false);
     }
 
     const snap = await audioApi.stop();
@@ -1299,6 +1281,10 @@ export const useDawStore = create<DawState>((set, get) => ({
     }
 
     const nextRecording = !get().isRecording;
+    // Invalidate any prior in-flight count-in or async record start on every toggle
+    countInGeneration += 1;
+    clearCountInTimer();
+    const myGen = countInGeneration;
     set({ isRecording: nextRecording });
 
     if (nextRecording) {
@@ -1308,10 +1294,11 @@ export const useDawStore = create<DawState>((set, get) => ({
       );
       const startRecordFlow = async () => {
         if (armedAudio && get().countInEnabled && !get().isPlaying) {
-          countInGeneration += 1;
-          const myGen = countInGeneration;
           for (let step = 0; step < 4; step++) {
-            if (countInGeneration !== myGen) return;
+            if (!isCountInSessionActive(countInGeneration, myGen, get().isRecording)) {
+              set({ countInState: null });
+              return;
+            }
             set({
               countInState: {
                 active: true,
@@ -1324,14 +1311,26 @@ export const useDawStore = create<DawState>((set, get) => ({
               computeCountInBeatDurationMs(get().bpm),
               myGen
             );
-            if (!stillValid) return;
+            if (!stillValid || !get().isRecording) {
+              set({ countInState: null });
+              return;
+            }
           }
-          if (countInGeneration !== myGen) return;
+          if (!isCountInSessionActive(countInGeneration, myGen, get().isRecording)) {
+            set({ countInState: null });
+            return;
+          }
           set({ countInState: null });
         }
 
         if (!get().isPlaying) {
           const snap = await audioApi.play();
+          if (!isCountInSessionActive(countInGeneration, myGen, get().isRecording)) {
+            const stopped = await audioApi.stop();
+            playbackClock.applySnapshot(stopped);
+            set({ isPlaying: false, isRecording: false, countInState: null });
+            return;
+          }
           playbackClock.applySnapshot(snap);
           set({
             isPlaying: snap.isPlaying,
@@ -1344,7 +1343,11 @@ export const useDawStore = create<DawState>((set, get) => ({
           get().tracks,
           get().selectedTrackId
         );
-        if (currentArmed && get().isRecording && !get().liveRecording) {
+        if (
+          currentArmed &&
+          isCountInSessionActive(countInGeneration, myGen, get().isRecording) &&
+          !get().liveRecording
+        ) {
           audioApi.setMicSettings(
             currentArmed.mic.gain,
             currentArmed.mic.monitor,
@@ -1357,6 +1360,11 @@ export const useDawStore = create<DawState>((set, get) => ({
               startBeat,
               get().projectDir
             );
+            // If user cancelled/stopped/opened project while startMicRecording was awaiting:
+            if (!isCountInSessionActive(countInGeneration, myGen, get().isRecording)) {
+              void audioApi.stopMicRecording(0, get().bpm).catch(() => {});
+              return;
+            }
             liveRecordingBuffer.reset(info.clipId);
             set({
               liveRecording: {
@@ -1369,60 +1377,16 @@ export const useDawStore = create<DawState>((set, get) => ({
               },
             });
           } catch (err) {
-            set({ isRecording: false });
-            get().showToast(`Microphone error: ${String(err)}`);
+            if (isCountInSessionActive(countInGeneration, myGen, get().isRecording)) {
+              set({ isRecording: false });
+              get().showToast(`Microphone error: ${String(err)}`);
+            }
           }
         }
       };
       void startRecordFlow();
     } else if (get().liveRecording) {
-      const live = get().liveRecording!;
-      const track = get().tracks.find((t) => t.id === live.trackId);
-      const effectiveShiftMs = computeEffectiveLatencyShiftMs(
-        get().inputLatencyOffsetMs,
-        track?.mic.latencyOffsetMs ?? 0
-      );
-      const bpm = get().bpm;
-      liveRecordingBuffer.clear();
-      set({ liveRecording: null });
-      void audioApi
-        .stopMicRecording(effectiveShiftMs, bpm)
-        .then((finalized) => {
-          if (!finalized) return;
-          set((state) => {
-            const nextTracks = state.tracks.map((t) =>
-              t.id === live.trackId
-                ? {
-                    ...t,
-                    audioClips: [
-                      ...t.audioClips,
-                      {
-                        ...finalized,
-                        originalBpm: bpm,
-                        syncToBpm: false,
-                        pitchSemitones: 0,
-                      },
-                    ],
-                  }
-                : t
-            );
-            syncSequencer(nextTracks);
-            return {
-              past: pushPast(state),
-              future: [],
-              tracks: nextTracks,
-              selectedClipId: finalized.id,
-              selectedClips: [
-                { trackId: live.trackId, clipId: finalized.id, kind: "audio" },
-              ],
-              isDirty: true,
-            };
-          });
-          get().showToast(`Saved ${finalized.name}.wav to audio/`);
-        })
-        .catch((err) => {
-          get().showToast(`Recording stop error: ${String(err)}`);
-        });
+      void finalizeActiveMicRecording(set, get, false);
     }
   },
 
@@ -2702,6 +2666,27 @@ export const useDawStore = create<DawState>((set, get) => ({
     });
   },
 
+  replaceTrackAutomationLane: (trackId, target, points, commitHistory = false) => {
+    set((state) => {
+      const tr = state.tracks.find((t) => t.id === trackId);
+      if (!tr) return state;
+      const rest = (tr.automationLanes ?? []).filter(
+        (l) => l.target !== target && l.points.length > 0
+      );
+      const nextLanes =
+        points.length === 0 ? rest : [...rest, { target, points }];
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, automationLanes: nextLanes } : t
+      );
+      syncAllTrackAutomation(nextTracks);
+      return {
+        ...(commitHistory ? { past: pushPast(state), future: [] } : {}),
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
   applyTrackAutomationPreset: (trackId, presetId) => {
     const presetMeta = AUTOMATION_PRESETS.find((p) => p.id === presetId);
     if (!presetMeta) return;
@@ -2926,7 +2911,8 @@ export const useDawStore = create<DawState>((set, get) => ({
     if (!picked || Array.isArray(picked)) return;
 
     try {
-      if (get().isPlaying) {
+      get().cancelCountIn();
+      if (get().isPlaying || get().liveRecording) {
         await get().stopTransport();
       }
       const res = await audioApi.loadProject(picked);
@@ -2972,6 +2958,7 @@ export const useDawStore = create<DawState>((set, get) => ({
       if (!proceed) return false;
     }
 
+    get().cancelCountIn();
     if (get().isPlaying || get().liveRecording) {
       await get().stopTransport();
     } else {
@@ -3594,6 +3581,7 @@ export const useDawStore = create<DawState>((set, get) => ({
           };
         });
         syncSequencer(nextTracks);
+        syncActiveMonitorRouting(nextTracks, state.selectedTrackId);
         return {
           past: pushPast(state),
           future: [],
@@ -3634,9 +3622,11 @@ export const useDawStore = create<DawState>((set, get) => ({
             hallSend: midiSnap.hallSend,
             sidechainDuck: midiSnap.sidechainDuck ?? 0,
             fx: midiSnap.fx,
+            mic: { ...t.mic, armed: false, monitor: false },
           });
         });
         syncSequencer(nextTracks);
+        syncActiveMonitorRouting(nextTracks, state.selectedTrackId);
         return {
           past: pushPast(state),
           future: [],
@@ -3753,9 +3743,11 @@ export const useDawStore = create<DawState>((set, get) => ({
               beat: ev.beat + clipStartBeat,
             })),
             fx: midiFx,
+            mic: { ...t.mic, armed: false, monitor: false },
           });
         });
         syncSequencer(nextTracks);
+        syncActiveMonitorRouting(nextTracks, state.selectedTrackId);
         return {
           past: pushPast(state),
           future: [],
@@ -4527,6 +4519,7 @@ export const useDawStore = create<DawState>((set, get) => ({
     const remainingPast = state.past.slice(0, -1);
     const currentSnap = makeSnapshot(state);
     syncSequencer(previous.tracks);
+    syncActiveMonitorRouting(previous.tracks, previous.selectedTrackId);
     set({
       tracks: previous.tracks,
       markers: previous.markers,
@@ -4554,6 +4547,7 @@ export const useDawStore = create<DawState>((set, get) => ({
     const [next, ...remainingFuture] = state.future;
     const currentSnap = makeSnapshot(state);
     syncSequencer(next.tracks);
+    syncActiveMonitorRouting(next.tracks, next.selectedTrackId);
     set({
       tracks: next.tracks,
       markers: next.markers,

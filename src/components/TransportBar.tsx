@@ -856,7 +856,7 @@ export function TransportBar({
 
         {/* Quick Audio Input Device Selector + Live Input Level Meter */}
         <div
-          className="hidden xl:flex items-center gap-1.5 h-10 px-2 rounded-lg bg-[#121418] border border-[#2E3442]"
+          className="hidden md:flex items-center gap-1.5 h-10 px-2 rounded-lg bg-[#121418] border border-[#2E3442]"
           title="Live audio input device (Mic or USB Audio Interface for Direct Guitar)"
         >
           <Mic className="w-3.5 h-3.5 text-[#FB7185] shrink-0" />
@@ -869,7 +869,7 @@ export function TransportBar({
               );
               e.currentTarget.blur();
             }}
-            className="h-7 max-w-[118px] bg-transparent text-[11px] text-[#E2E8F0] truncate focus:outline-none cursor-pointer"
+            className="h-7 max-w-[96px] lg:max-w-[118px] bg-transparent text-[11px] text-[#E2E8F0] truncate focus:outline-none cursor-pointer"
           >
             <option value="" className="bg-[#181B24]">
               Default Input

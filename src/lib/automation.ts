@@ -231,6 +231,47 @@ export function moveAutomationPoint(
   };
 }
 
+/**
+ * Non-destructive drag move computed from a drag-start baseline snapshot.
+ * Sweeping the dragged point past a neighbor at the exact same snapped beat NEVER
+ * deletes the neighbor; it keeps all other baseline points intact in sorted order.
+ */
+export function moveAutomationPointFromBaseline(
+  baseline: AutomationPoint[],
+  originalIndex: number,
+  beat: number,
+  value: number,
+  target: AutomationTarget
+): { points: AutomationPoint[]; index: number } {
+  if (originalIndex < 0 || originalIndex >= baseline.length) {
+    return upsertAutomationPoint(baseline, beat, value, target);
+  }
+  const safeBeat = Math.max(0, Number.isFinite(beat) ? beat : 0);
+  const safeValue = clampAutomationValue(target, value);
+
+  const tagged = baseline.map((p, i) => ({
+    beat: i === originalIndex ? safeBeat : p.beat,
+    value: i === originalIndex ? safeValue : p.value,
+    moved: i === originalIndex,
+    order: i,
+  }));
+
+  tagged.sort((a, b) => {
+    if (a.beat !== b.beat) return a.beat - b.beat;
+    if (a.moved !== b.moved) return a.moved ? 1 : -1;
+    return a.order - b.order;
+  });
+
+  const newIndex = Math.max(
+    0,
+    tagged.findIndex((p) => p.moved)
+  );
+  return {
+    points: tagged.map(({ beat: b, value: v }) => ({ beat: b, value: v })),
+    index: newIndex,
+  };
+}
+
 export function removeAutomationPoint(
   points: AutomationPoint[],
   index: number

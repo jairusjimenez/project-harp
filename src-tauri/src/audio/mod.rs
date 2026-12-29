@@ -283,6 +283,49 @@ struct AudioConsumers {
 }
 
 type ClipSampleCache = Arc<Mutex<HashMap<String, (Arc<Vec<f32>>, u32)>>>;
+type BusAutomationCache = [(Vec<AutomationPoint>, Vec<AutomationPoint>); MAX_FX_BUSES];
+
+fn empty_bus_automation_cache() -> BusAutomationCache {
+    std::array::from_fn(|_| (Vec::new(), Vec::new()))
+}
+
+fn diff_bus_automation_updates(
+    last_sent: &mut BusAutomationCache,
+    tracks: Vec<(u8, Vec<AutomationLane>)>,
+) -> Vec<BusAutomationUpdate> {
+    let mut by_bus = empty_bus_automation_cache();
+    for (bus, lanes) in tracks {
+        let idx = (bus as usize) % MAX_FX_BUSES;
+        for lane in lanes {
+            let cleaned = sanitize_automation_points(lane.target, lane.points);
+            match lane.target {
+                AutomationTarget::Volume => by_bus[idx].0 = cleaned,
+                AutomationTarget::FilterCutoff => by_bus[idx].1 = cleaned,
+            }
+        }
+    }
+
+    let mut updates = Vec::new();
+    for (bus, (vol_pts, filt_pts)) in by_bus.into_iter().enumerate() {
+        if last_sent[bus].0 != vol_pts {
+            updates.push(BusAutomationUpdate {
+                bus: bus as u8,
+                target: AutomationTarget::Volume,
+                points: Arc::new(vol_pts.clone()),
+            });
+            last_sent[bus].0 = vol_pts;
+        }
+        if last_sent[bus].1 != filt_pts {
+            updates.push(BusAutomationUpdate {
+                bus: bus as u8,
+                target: AutomationTarget::FilterCutoff,
+                points: Arc::new(filt_pts.clone()),
+            });
+            last_sent[bus].1 = filt_pts;
+        }
+    }
+    updates
+}
 
 /// Owned by Tauri managed state.
 /// The `cpal::Stream` lives on a dedicated host thread while commands flow lock-free via `rtrb`.
@@ -299,6 +342,7 @@ pub struct AudioEngine {
     clip_tx: Arc<Mutex<Producer<Vec<ScheduledAudioClip>>>>,
     fx_tx: Mutex<Producer<TrackFxUpdate>>,
     auto_tx: Mutex<Producer<BusAutomationUpdate>>,
+    last_sent_automation: Mutex<BusAutomationCache>,
     preview_tx: Mutex<Producer<PreviewCommand>>,
     monitor_tx_slot: Mutex<Option<Producer<f32>>>,
     clip_cache: ClipSampleCache,
@@ -322,7 +366,7 @@ impl AudioEngine {
         let (clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(16);
         let (monitor_tx, monitor_rx) = RingBuffer::<f32>::new(8192);
         let (fx_tx, fx_rx) = RingBuffer::<TrackFxUpdate>::new(128);
-        let (auto_tx, auto_rx) = RingBuffer::<BusAutomationUpdate>::new(128);
+        let (auto_tx, auto_rx) = RingBuffer::<BusAutomationUpdate>::new(512);
         let (preview_tx, preview_rx) = RingBuffer::<PreviewCommand>::new(16);
         let (garbage_tx, mut garbage_rx) = RingBuffer::<AudioGarbage>::new(256);
 
@@ -453,6 +497,7 @@ impl AudioEngine {
             clip_tx,
             fx_tx: Mutex::new(fx_tx),
             auto_tx: Mutex::new(auto_tx),
+            last_sent_automation: Mutex::new(empty_bus_automation_cache()),
             preview_tx: Mutex::new(preview_tx),
             monitor_tx_slot: Mutex::new(Some(monitor_tx)),
             clip_cache,
@@ -894,35 +939,29 @@ impl AudioEngine {
         }
     }
 
-    /// Lock-free full sync of per-bus Volume & Filter Cutoff automation lanes.
-    /// Clears any bus/target not present in `tracks` so deleted/undone tracks never leave stale curves.
+    /// Lock-free diffed sync of per-bus Volume & Filter Cutoff automation lanes.
+    /// Only pushes `(bus, target)` pairs whose sanitized points actually changed so rapid
+    /// drags never flood `auto_tx`, while deleted/undone tracks still clear cleanly.
     pub fn sync_automation_lanes(&self, tracks: Vec<(u8, Vec<AutomationLane>)>) {
-        let mut by_bus: [(Vec<AutomationPoint>, Vec<AutomationPoint>); MAX_FX_BUSES] =
-            std::array::from_fn(|_| (Vec::new(), Vec::new()));
-
-        for (bus, lanes) in tracks {
-            let idx = (bus as usize) % MAX_FX_BUSES;
-            for lane in lanes {
-                let cleaned = sanitize_automation_points(lane.target, lane.points);
-                match lane.target {
-                    AutomationTarget::Volume => by_bus[idx].0 = cleaned,
-                    AutomationTarget::FilterCutoff => by_bus[idx].1 = cleaned,
-                }
-            }
+        let updates = match self.last_sent_automation.lock() {
+            Ok(mut cache) => diff_bus_automation_updates(&mut cache, tracks),
+            Err(_) => return,
+        };
+        if updates.is_empty() {
+            return;
         }
-
         if let Ok(mut tx) = self.auto_tx.lock() {
-            for (bus, (vol_pts, filt_pts)) in by_bus.into_iter().enumerate() {
-                let _ = tx.push(BusAutomationUpdate {
-                    bus: bus as u8,
-                    target: AutomationTarget::Volume,
-                    points: Arc::new(vol_pts),
-                });
-                let _ = tx.push(BusAutomationUpdate {
-                    bus: bus as u8,
-                    target: AutomationTarget::FilterCutoff,
-                    points: Arc::new(filt_pts),
-                });
+            for upd in updates {
+                if let Err(rtrb::PushError::Full(rejected)) = tx.push(upd) {
+                    // Revert cache entry for rejected update so the next sync retries cleanly.
+                    if let Ok(mut cache) = self.last_sent_automation.lock() {
+                        let idx = (rejected.bus as usize) % MAX_FX_BUSES;
+                        match rejected.target {
+                            AutomationTarget::Volume => cache[idx].0.clear(),
+                            AutomationTarget::FilterCutoff => cache[idx].1.clear(),
+                        }
+                    }
+                }
             }
         }
     }
@@ -2231,5 +2270,55 @@ mod tests {
             peak > 0.1,
             "standalone MetronomeClick while paused should produce audible click peak > 0.1, got {peak}"
         );
+    }
+
+    #[test]
+    fn diff_automation_updates_skips_unchanged_buses_and_handles_rapid_drags() {
+        let mut last_sent = empty_bus_automation_cache();
+        let (mut tx, mut rx) = RingBuffer::<BusAutomationUpdate>::new(128);
+
+        // Simulate 100 rapid pointermove drag updates on bus 0 Volume (without RT thread draining yet).
+        // Previously this pushed 100 * 64 = 6,400 updates and dropped everything after drag #2!
+        for step in 0..100 {
+            let val = (step as f32) / 99.0;
+            let updates = diff_bus_automation_updates(
+                &mut last_sent,
+                vec![(
+                    0,
+                    vec![AutomationLane {
+                        target: AutomationTarget::Volume,
+                        points: vec![AutomationPoint {
+                            beat: 2.0,
+                            value: val,
+                        }],
+                    }],
+                )],
+            );
+            assert_eq!(
+                updates.len(),
+                1,
+                "only the 1 modified (bus, target) lane should be pushed per drag step, got {}",
+                updates.len()
+            );
+            for upd in updates {
+                tx.push(upd)
+                    .expect("100 single-lane drag updates must fit cleanly without dropping");
+            }
+        }
+
+        // Verify the final value (1.0) landed intact at the tail of the ring buffer
+        let mut last_val = -1.0f32;
+        while let Ok(upd) = rx.pop() {
+            last_val = upd.points[0].value;
+        }
+        assert!(
+            (last_val - 1.0).abs() < 1e-6,
+            "final dragged automation point must arrive intact, got {last_val}"
+        );
+
+        // Verify clearing bus 0 emits exactly 1 clearing update (not 64)
+        let clear_updates = diff_bus_automation_updates(&mut last_sent, vec![]);
+        assert_eq!(clear_updates.len(), 1);
+        assert!(clear_updates[0].points.is_empty());
     }
 }

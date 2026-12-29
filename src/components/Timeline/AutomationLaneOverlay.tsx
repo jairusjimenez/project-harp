@@ -4,6 +4,7 @@ import {
   AUTOMATION_FILTER_DEFAULT,
   AUTOMATION_VOLUME_DEFAULT,
   formatAutomationValue,
+  moveAutomationPointFromBaseline,
   normalizedYToValue,
   valueToNormalizedY,
 } from "../../lib/automation";
@@ -12,6 +13,7 @@ import type { AutomationPoint, AutomationTarget } from "../../types/daw";
 
 const PAD_TOP = 10;
 const PAD_BOTTOM = 10;
+const DRAG_THRESHOLD_PX = 3;
 
 interface AutomationLaneOverlayProps {
   trackId: string;
@@ -20,6 +22,7 @@ interface AutomationLaneOverlayProps {
   totalBeats: number;
   zoom: number;
   heightPx: number;
+  headerWidth: number;
   snapEnabled: boolean;
   onPushHistory: () => void;
   onUpsertPoint: (
@@ -29,14 +32,12 @@ interface AutomationLaneOverlayProps {
     value: number,
     commitHistory?: boolean
   ) => number;
-  onMovePoint: (
+  onReplaceLane: (
     trackId: string,
     target: AutomationTarget,
-    index: number,
-    beat: number,
-    value: number,
+    points: AutomationPoint[],
     commitHistory?: boolean
-  ) => number;
+  ) => void;
   onRemovePoint: (
     trackId: string,
     target: AutomationTarget,
@@ -53,6 +54,16 @@ interface ActiveDragTooltip {
   value: number;
 }
 
+interface DragGesture {
+  baseline: AutomationPoint[];
+  origIndex: number;
+  startClientX: number;
+  startClientY: number;
+  pointerId: number;
+  didMove: boolean;
+  historyCommitted: boolean;
+}
+
 function formatBarBeat(beat: number): string {
   const safe = Math.max(0, beat);
   const bar = Math.floor(safe / BEATS_PER_BAR) + 1;
@@ -67,16 +78,17 @@ export const AutomationLaneOverlay = memo(function AutomationLaneOverlay({
   totalBeats,
   zoom,
   heightPx,
+  headerWidth,
   snapEnabled,
   onPushHistory,
   onUpsertPoint,
-  onMovePoint,
+  onReplaceLane,
   onRemovePoint,
   onClearLane,
   onClose,
 }: AutomationLaneOverlayProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const dragIndexRef = useRef<number | null>(null);
+  const dragRef = useRef<DragGesture | null>(null);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [tooltip, setTooltip] = useState<ActiveDragTooltip | null>(null);
 
@@ -134,7 +146,7 @@ export const AutomationLaneOverlay = memo(function AutomationLaneOverlay({
       ? AUTOMATION_VOLUME_DEFAULT
       : AUTOMATION_FILTER_DEFAULT;
     const defaultY = valueToY(defaultVal);
-    const uY = isVolume ? valueToY(1.0) : valueToY(1.0);
+    const uY = valueToY(1.0);
 
     if (points.length === 0) {
       const line = `M 0 ${defaultY.toFixed(1)} L ${widthPx.toFixed(1)} ${defaultY.toFixed(1)}`;
@@ -177,7 +189,26 @@ export const AutomationLaneOverlay = memo(function AutomationLaneOverlay({
     );
     onPushHistory();
     const idx = onUpsertPoint(trackId, target, beat, value, false);
-    dragIndexRef.current = idx;
+    // Construct post-upsert baseline so subsequent drag preserves all existing points
+    const nextBaseline = [...points];
+    const existingIdx = nextBaseline.findIndex(
+      (p) => Math.abs(p.beat - beat) <= 1e-4
+    );
+    if (existingIdx >= 0) {
+      nextBaseline[existingIdx] = { beat, value };
+    } else {
+      nextBaseline.push({ beat, value });
+      nextBaseline.sort((a, b) => a.beat - b.beat);
+    }
+    dragRef.current = {
+      baseline: nextBaseline,
+      origIndex: idx,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      pointerId: e.pointerId,
+      didMove: true,
+      historyCommitted: true,
+    };
     setActiveIndex(idx);
     setTooltip({ x, y, beat, value });
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -189,8 +220,25 @@ export const AutomationLaneOverlay = memo(function AutomationLaneOverlay({
   ) => {
     if (e.button !== 0) return;
     e.stopPropagation();
-    onPushHistory();
-    dragIndexRef.current = idx;
+    // Double-click deletes the point cleanly with a single Undo entry (no pointer-capture swallow)
+    if (e.detail >= 2) {
+      dragRef.current = null;
+      setActiveIndex(null);
+      setTooltip(null);
+      onRemovePoint(trackId, target, idx);
+      return;
+    }
+
+    // Defer history checkpoint & pointer capture until actual drag movement >= 3px
+    dragRef.current = {
+      baseline: points.map((p) => ({ ...p })),
+      origIndex: idx,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      pointerId: e.pointerId,
+      didMove: false,
+      historyCommitted: false,
+    };
     setActiveIndex(idx);
     const pt = points[idx];
     if (pt) {
@@ -201,34 +249,53 @@ export const AutomationLaneOverlay = memo(function AutomationLaneOverlay({
         value: pt.value,
       });
     }
-    containerRef.current?.setPointerCapture(e.pointerId);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragIndexRef.current === null) return;
+    const drag = dragRef.current;
+    if (!drag) return;
     e.stopPropagation();
+
+    if (!drag.didMove) {
+      const dist = Math.hypot(
+        e.clientX - drag.startClientX,
+        e.clientY - drag.startClientY
+      );
+      if (dist < DRAG_THRESHOLD_PX) return;
+      drag.didMove = true;
+      if (!drag.historyCommitted) {
+        onPushHistory();
+        drag.historyCommitted = true;
+      }
+      try {
+        containerRef.current?.setPointerCapture(drag.pointerId);
+      } catch {
+        // ignore if pointer already released
+      }
+    }
+
     const { beat, value, x, y } = pointerToBeatAndValue(
       e.clientX,
       e.clientY,
       e.altKey
     );
-    const nextIdx = onMovePoint(
-      trackId,
-      target,
-      dragIndexRef.current,
+    const moved = moveAutomationPointFromBaseline(
+      drag.baseline,
+      drag.origIndex,
       beat,
       value,
-      false
+      target
     );
-    dragIndexRef.current = nextIdx;
-    setActiveIndex(nextIdx);
+    onReplaceLane(trackId, target, moved.points, false);
+    setActiveIndex(moved.index);
     setTooltip({ x, y, beat, value });
   };
 
   const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragIndexRef.current === null) return;
+    const drag = dragRef.current;
+    if (!drag) return;
     e.stopPropagation();
-    dragIndexRef.current = null;
+    dragRef.current = null;
     setActiveIndex(null);
     setTooltip(null);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -292,7 +359,7 @@ export const AutomationLaneOverlay = memo(function AutomationLaneOverlay({
           const cy = valueToY(pt.value);
           const isActive = activeIndex === idx;
           return (
-            <g key={`${idx}-${pt.beat.toFixed(4)}`}>
+            <g key={idx}>
               {/* Generous invisible hit area for effortless clicking/touching */}
               <circle
                 cx={cx}
@@ -302,11 +369,6 @@ export const AutomationLaneOverlay = memo(function AutomationLaneOverlay({
                 className="cursor-grab active:cursor-grabbing"
                 onPointerDown={(e) => handlePointPointerDown(e, idx)}
                 onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onRemovePoint(trackId, target, idx);
-                }}
-                onDoubleClick={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
                   onRemovePoint(trackId, target, idx);
@@ -344,12 +406,13 @@ export const AutomationLaneOverlay = memo(function AutomationLaneOverlay({
         </div>
       )}
 
-      {/* Compact sticky left-edge HUD badge (stays visible when scrolling right) */}
+      {/* Compact sticky HUD badge offset past TrackHeader so it never overlaps headers on scroll */}
       <div className="pointer-events-none absolute inset-x-0 top-1.5 z-30">
         <div
+          style={{ left: `${headerWidth + 8}px` }}
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
-          className="pointer-events-auto sticky left-2 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#121418]/90 border border-[#3D4557]/80 text-[10px] font-semibold shadow"
+          className="pointer-events-auto sticky inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#121418]/90 border border-[#3D4557]/80 text-[10px] font-semibold shadow"
         >
           <span
             className="w-1.5 h-1.5 rounded-full"
@@ -359,7 +422,7 @@ export const AutomationLaneOverlay = memo(function AutomationLaneOverlay({
             {isVolume ? "Volume (0–125%)" : "Filter Cutoff (120 Hz–20 kHz)"}
           </span>
           <span className="text-[#7E899E] hidden sm:inline">
-            • Click to add · Drag · Right-click to delete
+            • Click to add · Drag · Right-click or double-click to delete
           </span>
           {points.length > 0 && (
             <button

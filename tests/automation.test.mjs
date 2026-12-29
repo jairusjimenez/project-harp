@@ -82,3 +82,34 @@ test("buildAutomationPreset creates all 3 starter presets spanning 2 bars (8 bea
   assert.equal(sweep.points[sweep.points.length - 1].beat, 8);
   assert.equal(sweep.points[sweep.points.length - 1].value, 1.0);
 });
+
+test("moveAutomationPointFromBaseline sweeps past neighbor at exact snapped beat without deleting it", () => {
+  const baseline = [
+    { beat: 0, value: 0.2 },
+    { beat: 2, value: 0.8 },
+    { beat: 4, value: 1.0 },
+  ];
+  // Sweep point 0 directly onto beat 2 (exact neighbor beat), then continue to beat 3
+  const atNeighbor = auto.moveAutomationPointFromBaseline(
+    baseline,
+    0,
+    2,
+    0.5,
+    "volume"
+  );
+  assert.equal(atNeighbor.points.length, 3, "neighbor at beat 2 must not be deleted during sweep");
+  const pastNeighbor = auto.moveAutomationPointFromBaseline(
+    baseline,
+    0,
+    3,
+    0.6,
+    "volume"
+  );
+  assert.equal(pastNeighbor.points.length, 3);
+  assert.deepEqual(
+    pastNeighbor.points.map((p) => p.beat),
+    [2, 3, 4]
+  );
+  assert.equal(pastNeighbor.points[0].value, 0.8);
+  assert.equal(pastNeighbor.points[1].value, 0.6);
+});

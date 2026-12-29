@@ -102,3 +102,9 @@ test("count-in beat duration and countdown labels 4..1 are exact", () => {
   assert.equal(rec.resolveCountInStepLabel(2), "2");
   assert.equal(rec.resolveCountInStepLabel(3), "1");
 });
+
+test("isCountInSessionActive detects cancellation across async play and startMicRecording boundaries", () => {
+  assert.equal(rec.isCountInSessionActive(5, 5, true), true);
+  assert.equal(rec.isCountInSessionActive(6, 5, true), false);
+  assert.equal(rec.isCountInSessionActive(5, 5, false), false);
+});

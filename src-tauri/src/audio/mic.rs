@@ -9,7 +9,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
     Arc, Mutex,
 };
 use std::thread::JoinHandle;
@@ -91,6 +91,46 @@ pub struct MicStreamErrorEvent {
     pub was_recording: bool,
 }
 
+const STREAM_ERR_NONE: u8 = 0;
+const STREAM_ERR_DISCONNECTED: u8 = 1;
+const STREAM_ERR_PERMISSION: u8 = 2;
+const STREAM_ERR_GENERIC: u8 = 3;
+
+fn stream_error_code_from_cpal(err: &cpal::StreamError) -> u8 {
+    match err {
+        cpal::StreamError::DeviceNotAvailable => STREAM_ERR_DISCONNECTED,
+        cpal::StreamError::BackendSpecific { err } => {
+            let d = err.description.as_str();
+            if d.contains("0x80070005")
+                || d.contains("Access is denied")
+                || d.contains("access is denied")
+                || d.contains("Permission")
+                || d.contains("permission")
+                || d.contains("Unauthorized")
+            {
+                STREAM_ERR_PERMISSION
+            } else if d.contains("INVALIDATED")
+                || d.contains("disconnected")
+                || d.contains("Disconnected")
+                || d.contains("unplugged")
+                || d.contains("device not available")
+            {
+                STREAM_ERR_DISCONNECTED
+            } else {
+                STREAM_ERR_GENERIC
+            }
+        }
+    }
+}
+
+fn stream_error_message_from_code(code: u8) -> String {
+    match code {
+        STREAM_ERR_DISCONNECTED => classify_mic_error("AUDCLNT_E_DEVICE_INVALIDATED"),
+        STREAM_ERR_PERMISSION => classify_mic_error("Access is denied"),
+        _ => "Audio input stream stopped due to a driver error. Re-select your input device to continue.".to_string(),
+    }
+}
+
 pub fn classify_mic_error(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("access is denied")
@@ -164,6 +204,7 @@ struct SharedMicState {
     sample_rate: AtomicU32,
     shutdown: AtomicBool,
     stream_error_flag: AtomicBool,
+    stream_error_kind: AtomicU8,
 }
 
 impl SharedMicState {
@@ -178,6 +219,7 @@ impl SharedMicState {
             sample_rate: AtomicU32::new(48_000),
             shutdown: AtomicBool::new(false),
             stream_error_flag: AtomicBool::new(false),
+            stream_error_kind: AtomicU8::new(STREAM_ERR_NONE),
         }
     }
 }
@@ -524,11 +566,17 @@ fn run_mic_host_thread(
         if shared.stream_error_flag.swap(false, Ordering::AcqRel) {
             // Drop broken stream immediately so monitor_tx returns to monitor_slot cleanly.
             drop(current_stream.take());
-            let err_msg = classify_mic_error("AUDCLNT_E_DEVICE_INVALIDATED");
-            if let Ok(mut st) = status.lock() {
+            let err_code = shared
+                .stream_error_kind
+                .swap(STREAM_ERR_NONE, Ordering::AcqRel);
+            let err_msg = stream_error_message_from_code(err_code);
+            let active_device = if let Ok(mut st) = status.lock() {
                 st.is_open = false;
                 st.error = Some(err_msg.clone());
-            }
+                st.active_device.clone()
+            } else {
+                None
+            };
             let aborted_session = active_rec.lock().ok().and_then(|mut g| g.take());
             let was_recording = aborted_session.is_some();
             if let Some(session) = aborted_session {
@@ -539,6 +587,21 @@ fn run_mic_host_thread(
                 let _ = std::fs::remove_file(&session.file_path);
             }
             if let Some(app) = app_handle.lock().ok().and_then(|g| g.clone()) {
+                // Emit one zeroed meter snapshot so TransportBar & MicStripDock reset LEDs immediately.
+                let _ = app.emit(
+                    "mic-meter",
+                    MicMeterSnapshot {
+                        level: 0.0,
+                        peak: 0.0,
+                        clipping: false,
+                        active_device,
+                        sample_rate: shared.sample_rate.load(Ordering::Relaxed),
+                        is_recording: false,
+                        monitor_enabled: shared.monitor_enabled.load(Ordering::Relaxed),
+                        is_open: false,
+                        error: Some(err_msg.clone()),
+                    },
+                );
                 let _ = app.emit(
                     "mic-stream-error",
                     MicStreamErrorEvent {
@@ -823,12 +886,17 @@ fn open_input_stream(
     };
 
     shared.stream_error_flag.store(false, Ordering::Release);
+    shared
+        .stream_error_kind
+        .store(STREAM_ERR_NONE, Ordering::Release);
     let err_shared = Arc::clone(&shared);
-    let err_fn = move |_err| {
+    let err_fn = move |err: cpal::StreamError| {
         // Lock-free atomic updates only — never lock a Mutex, allocate, or log inside cpal err_fn.
+        let code = stream_error_code_from_cpal(&err);
         err_shared.is_recording.store(false, Ordering::Release);
         err_shared.meter_level_bits.store(0, Ordering::Relaxed);
         err_shared.meter_peak_bits.store(0, Ordering::Relaxed);
+        err_shared.stream_error_kind.store(code, Ordering::Release);
         err_shared.stream_error_flag.store(true, Ordering::Release);
     };
 
@@ -1218,5 +1286,37 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_error_code_preserves_unplug_permission_and_generic_categories() {
+        let unplug = stream_error_code_from_cpal(&cpal::StreamError::DeviceNotAvailable);
+        assert_eq!(unplug, STREAM_ERR_DISCONNECTED);
+        assert!(stream_error_message_from_code(unplug)
+            .to_ascii_lowercase()
+            .contains("unplugged"));
+
+        let perm = stream_error_code_from_cpal(&cpal::StreamError::BackendSpecific {
+            err: cpal::BackendSpecificError {
+                description: "WASAPI Access is denied (0x80070005)".to_string(),
+            },
+        });
+        assert_eq!(perm, STREAM_ERR_PERMISSION);
+        assert!(stream_error_message_from_code(perm)
+            .to_ascii_lowercase()
+            .contains("permission"));
+
+        let generic = stream_error_code_from_cpal(&cpal::StreamError::BackendSpecific {
+            err: cpal::BackendSpecificError {
+                description: "Buffer overrun in driver".to_string(),
+            },
+        });
+        assert_eq!(generic, STREAM_ERR_GENERIC);
+        assert!(
+            !stream_error_message_from_code(generic)
+                .to_ascii_lowercase()
+                .contains("unplugged"),
+            "generic driver error must not be misreported as unplugged"
+        );
     }
 }

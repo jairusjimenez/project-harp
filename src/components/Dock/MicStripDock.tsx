@@ -29,11 +29,6 @@ export function MicStripDock({ track }: MicStripDockProps) {
   const clipRef = useRef(false);
   const clipHoldUntilRef = useRef(0);
 
-  // Sync current track mic gain & FX-bus monitor setting to Rust when opening the Mic dock.
-  useEffect(() => {
-    audioApi.setMicSettings(gain, monitor, monitor ? track.midiChannel : null);
-  }, [gain, monitor, track.midiChannel]);
-
   // Subscribe to ~30fps live mic-meter events (zero React re-renders on level bars),
   // with an initial getMicMeter fetch and browser-preview polling fallback.
   useEffect(() => {

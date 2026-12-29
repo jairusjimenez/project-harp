@@ -383,6 +383,13 @@ export function PianoRollDock({
     [releasePreviewNote]
   );
 
+  // Close Chord Palette automatically when switching to a Drum or Audio-active track
+  useEffect(() => {
+    if (isDrum || !isMidiTrack) {
+      setChordPaletteOpen(false);
+    }
+  }, [isDrum, isMidiTrack]);
+
   // Release preview voices on blur, track change, or unmount
   useEffect(() => {
     window.addEventListener("blur", releasePreviewNote);
@@ -1590,7 +1597,7 @@ export function PianoRollDock({
       const startBar = Math.floor(startBeat / BEATS_PER_BAR) + 1;
       const foldHint =
         state.foldToScale && progression.hasBorrowedChords
-          ? " — disable Fold to view borrowed chords"
+          ? " — borrowed modal chords are hidden & unselected while Fold is on"
           : "";
 
       commitTrackNotes(track.id, [...track.notes, ...insertedNotes], {

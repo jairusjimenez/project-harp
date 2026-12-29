@@ -102,7 +102,15 @@ export const ChordPaletteDrawer = forwardRef<
 
   useEffect(() => {
     stopPreview();
-  }, [trackId, musicalKey, rhythmStyle, midiChannel, instrument.id, stopPreview]);
+  }, [
+    trackId,
+    musicalKey,
+    rhythmStyle,
+    bpm,
+    midiChannel,
+    instrument.id,
+    stopPreview,
+  ]);
 
   useEffect(() => {
     window.addEventListener("blur", stopPreview);
@@ -155,10 +163,9 @@ export const ChordPaletteDrawer = forwardRef<
                 ? "No project key set yet — defaulting to C Major. Change key in the Top Transport Bar or Piano Roll toolbar anytime."
                 : `Transposed automatically to ${activeKeyLabel}`
             }
-            className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-400/35 text-[10px] font-mono font-medium text-violet-200 shrink-0"
+            className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-400/35 text-[10px] font-mono font-medium text-violet-200 truncate"
           >
-            {activeKeyLabel}
-            {isDefaultKey ? " *" : ""}
+            {isDefaultKey ? `${activeKeyLabel} (default)` : activeKeyLabel}
           </span>
         </div>
         <button

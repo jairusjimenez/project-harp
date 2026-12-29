@@ -3,6 +3,7 @@
 //! and stores relative paths inside `project.json` so projects can be moved or shared freely.
 
 use crate::audio::{
+    automation::AutomationLane,
     clips::{
         compute_waveform_peaks, effective_tempo_rate, load_wav_mono, resolve_stretch_params,
     },
@@ -193,6 +194,8 @@ pub struct ProjectTrack {
     pub control_events: Vec<ProjectControlEvent>,
     #[serde(default)]
     pub audio_clips: Vec<ProjectAudioClip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation_lanes: Vec<AutomationLane>,
     #[serde(default)]
     pub fx: FxParams,
     pub mic: ProjectMicSettings,
@@ -657,6 +660,7 @@ mod tests {
                     stem_kind: None,
                     first_downbeat_sec: None,
                 }],
+                automation_lanes: vec![],
                 fx: FxParams::default(),
                 mic: ProjectMicSettings {
                     armed: false,
@@ -878,6 +882,7 @@ mod tests {
                         first_downbeat_sec: Some(0.05),
                     },
                 ],
+                automation_lanes: vec![],
                 fx: FxParams::default(),
                 mic: ProjectMicSettings {
                     armed: false,
@@ -1012,6 +1017,7 @@ mod tests {
                         first_downbeat_sec: None,
                     },
                 ],
+                automation_lanes: vec![],
                 fx: FxParams::default(),
                 mic: ProjectMicSettings {
                     armed: false,
@@ -1259,6 +1265,7 @@ mod tests {
                     stem_kind: None,
                     first_downbeat_sec: None,
                 }],
+                automation_lanes: vec![],
                 fx: FxParams::default(),
                 mic: ProjectMicSettings {
                     armed: false,
@@ -1321,5 +1328,81 @@ mod tests {
         assert_eq!(parsed.tracks[0].audio_clips[0].fade_in_secs, 0.0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_project_json_without_automation_lanes_deserializes_empty() {
+        use crate::audio::automation::{AutomationLane, AutomationPoint, AutomationTarget};
+
+        let legacy_json = r##"{
+            "schemaVersion": 1,
+            "name": "LegacyAuto",
+            "bpm": 120.0,
+            "tracks": [{
+                "id": "t1",
+                "name": "Synth",
+                "preset": "synth",
+                "instrumentId": "gm-synth-lead",
+                "midiChannel": 1,
+                "color": "#A78BFA",
+                "volume": 80.0,
+                "octave": 4,
+                "notes": [],
+                "audioClips": [],
+                "mic": {}
+            }]
+        }"##;
+
+        let mut parsed: ProjectFile =
+            serde_json::from_str(legacy_json).expect("legacy JSON without automationLanes loads");
+        assert!(parsed.tracks[0].automation_lanes.is_empty());
+
+        // Empty automationLanes must be skipped on serialization
+        let serialized_empty = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized_empty.contains("automationLanes"));
+
+        // Round-trip non-empty Volume & FilterCutoff lanes
+        parsed.tracks[0].automation_lanes = vec![
+            AutomationLane {
+                target: AutomationTarget::Volume,
+                points: vec![
+                    AutomationPoint {
+                        beat: 0.0,
+                        value: 0.0,
+                    },
+                    AutomationPoint {
+                        beat: 8.0,
+                        value: 1.0,
+                    },
+                ],
+            },
+            AutomationLane {
+                target: AutomationTarget::FilterCutoff,
+                points: vec![
+                    AutomationPoint {
+                        beat: 0.0,
+                        value: 0.15,
+                    },
+                    AutomationPoint {
+                        beat: 4.0,
+                        value: 1.0,
+                    },
+                ],
+            },
+        ];
+        let json = serde_json::to_string(&parsed).unwrap();
+        assert!(json.contains("\"automationLanes\""));
+        assert!(json.contains("\"filterCutoff\""));
+        let reparsed: ProjectFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(reparsed.tracks[0].automation_lanes.len(), 2);
+        assert_eq!(
+            reparsed.tracks[0].automation_lanes[0].target,
+            AutomationTarget::Volume
+        );
+        assert_eq!(
+            reparsed.tracks[0].automation_lanes[1].target,
+            AutomationTarget::FilterCutoff
+        );
+        assert!((reparsed.tracks[0].automation_lanes[1].points[0].value - 0.15).abs() < 1e-6);
     }
 }

@@ -6,7 +6,7 @@ import type {
   Track,
   TrackNote,
 } from "../types/daw";
-import { isTrackAudioActive, isTrackMidiActive } from "./smartHybrid";
+import { isTrackMidiActive } from "./smartHybrid";
 
 export interface SectionMarkerPreset {
   name: string;
@@ -30,6 +30,126 @@ const MIN_AUDIO_SECS = 0.05;
 export function snapMarkerBeat(beat: number): number {
   if (!Number.isFinite(beat) || beat <= 0) return 0;
   return Math.max(0, Math.round(beat / 4) * 4);
+}
+
+/** True when an audio clip has active loop extension or split-loop phase offset metadata. */
+export function isAudioClipLoopOrPhaseActive(clip: AudioClip): boolean {
+  const hasLoopTotal =
+    typeof clip.loopTotalSecs === "number" &&
+    Number.isFinite(clip.loopTotalSecs) &&
+    clip.loopTotalSecs > 0;
+  const hasPhase =
+    typeof clip.loopPhaseOffsetSecs === "number" &&
+    Number.isFinite(clip.loopPhaseOffsetSecs) &&
+    Math.abs(clip.loopPhaseOffsetSecs) > 1e-5;
+  return hasLoopTotal || hasPhase;
+}
+
+/** Non-destructively trims the left edge of an audio clip (loop- & phase-aware). */
+export function trimAudioClipLeft(
+  clip: AudioClip,
+  nextStartBeat: number,
+  projectBpm: number
+): AudioClip {
+  const refBpm = getAudioClipRefBpm(clip, projectBpm);
+  const beatsPerSec = refBpm / 60;
+  const minDurSecs = 0.15;
+
+  if (isAudioClipLoopOrPhaseActive(clip)) {
+    const unitSecs = Math.max(MIN_AUDIO_SECS, clip.durationSecs);
+    const effTotalSecs = getAudioClipEffectiveDurationSecs(clip);
+    const rightEdgeBeat = clip.startBeat + effTotalSecs * beatsPerSec;
+    const maxStartBeat = Math.max(0, rightEdgeBeat - minDurSecs * beatsPerSec);
+    const clampedStart = Math.max(0, Math.min(maxStartBeat, nextStartBeat));
+    const deltaSecs = (clampedStart - clip.startBeat) / beatsPerSec;
+    const nextTotalSecs = Math.max(minDurSecs, effTotalSecs - deltaSecs);
+    const prevPhase = Number.isFinite(clip.loopPhaseOffsetSecs ?? 0)
+      ? (clip.loopPhaseOffsetSecs ?? 0)
+      : 0;
+    const nextPhase = (((prevPhase + deltaSecs) % unitSecs) + unitSecs) % unitSecs;
+    const fades = clampFadePair(
+      clip.fadeInSecs ?? 0,
+      clip.fadeOutSecs ?? 0,
+      nextTotalSecs,
+      "in"
+    );
+    return {
+      ...clip,
+      startBeat: clampedStart,
+      loopTotalSecs: nextTotalSecs,
+      loopPhaseOffsetSecs: nextPhase,
+      fadeInSecs: fades.fadeIn,
+      fadeOutSecs: fades.fadeOut,
+    };
+  }
+
+  const rawDeltaSecs = (nextStartBeat - clip.startBeat) / beatsPerSec;
+  const minDeltaSecs = -clip.trimStartSecs;
+  const maxDeltaSecs = Math.max(0, clip.durationSecs - minDurSecs);
+  const clampedDeltaSecs = Math.max(minDeltaSecs, Math.min(maxDeltaSecs, rawDeltaSecs));
+  const clampedStart = Math.max(0, clip.startBeat + clampedDeltaSecs * beatsPerSec);
+  const actualDeltaSecs = (clampedStart - clip.startBeat) / beatsPerSec;
+  const nextTrim = Math.max(0, clip.trimStartSecs + actualDeltaSecs);
+  const nextDur = Math.max(
+    minDurSecs,
+    Math.min(clip.totalDurationSecs - nextTrim, clip.durationSecs - actualDeltaSecs)
+  );
+  const fades = clampFadePair(
+    clip.fadeInSecs ?? 0,
+    clip.fadeOutSecs ?? 0,
+    nextDur,
+    "in"
+  );
+  return {
+    ...clip,
+    startBeat: clampedStart,
+    trimStartSecs: nextTrim,
+    durationSecs: nextDur,
+    loopTotalSecs: null,
+    loopPhaseOffsetSecs: 0,
+    fadeInSecs: fades.fadeIn,
+    fadeOutSecs: fades.fadeOut,
+  };
+}
+
+/** Non-destructively trims or extends the right edge of an audio clip (loop- & phase-aware). */
+export function trimAudioClipRight(
+  clip: AudioClip,
+  nextTotalSecs: number
+): AudioClip {
+  const minDurSecs = 0.15;
+  if (isAudioClipLoopOrPhaseActive(clip)) {
+    const safeTotal = Math.max(minDurSecs, nextTotalSecs);
+    const fades = clampFadePair(
+      clip.fadeInSecs ?? 0,
+      clip.fadeOutSecs ?? 0,
+      safeTotal,
+      "out"
+    );
+    return {
+      ...clip,
+      loopTotalSecs: safeTotal,
+      fadeInSecs: fades.fadeIn,
+      fadeOutSecs: fades.fadeOut,
+    };
+  }
+
+  const maxDur = Math.max(minDurSecs, clip.totalDurationSecs - clip.trimStartSecs);
+  const clampedDur = Math.max(minDurSecs, Math.min(maxDur, nextTotalSecs));
+  const fades = clampFadePair(
+    clip.fadeInSecs ?? 0,
+    clip.fadeOutSecs ?? 0,
+    clampedDur,
+    "out"
+  );
+  return {
+    ...clip,
+    durationSecs: clampedDur,
+    loopTotalSecs: null,
+    loopPhaseOffsetSecs: 0,
+    fadeInSecs: fades.fadeIn,
+    fadeOutSecs: fades.fadeOut,
+  };
 }
 
 /** Returns total played source seconds for an audio clip (accounting for loop extension). */
@@ -187,15 +307,18 @@ export function flattenMidiClipsToNotes(clips: MidiClip[]): TrackNote[] {
     for (let iter = firstIter; iter <= lastIter; iter++) {
       const iterOffset = iter * loopLen;
       for (const n of clip.notes) {
-        const dur = Number.isFinite(n.durationBeats)
-          ? Math.max(0.0625, n.durationBeats)
-          : 0.25;
+        const origDur =
+          Number.isFinite(n.durationBeats) && n.durationBeats > 0
+            ? n.durationBeats
+            : 0.25;
         const srcStart = iterOffset + n.startBeat;
-        const srcEnd = srcStart + dur;
+        const srcEnd = srcStart + origDur;
         const visStart = Math.max(srcStart, windowStart);
         const visEnd = Math.min(srcEnd, windowEnd);
         const visDur = visEnd - visStart;
-        if (visDur < MIN_NOTE_FRAGMENT_BEATS) continue;
+        if (visDur <= 1e-6) continue;
+        const wasClipped = visDur < origDur - 1e-6;
+        if (wasClipped && visDur < MIN_NOTE_FRAGMENT_BEATS) continue;
 
         const globalStart = clip.startBeat + (visStart - windowStart);
         const id =
@@ -207,7 +330,7 @@ export function flattenMidiClipsToNotes(clips: MidiClip[]): TrackNote[] {
           ...n,
           id,
           startBeat: globalStart,
-          durationBeats: visDur,
+          durationBeats: wasClipped ? visDur : origDur,
         });
       }
     }
@@ -230,18 +353,22 @@ export function projectClipsToEditableNotes(clips: MidiClip[]): TrackNote[] {
     const winEnd = offset + editableSpan;
 
     for (const n of clip.notes) {
-      const dur = Number.isFinite(n.durationBeats)
-        ? Math.max(0.0625, n.durationBeats)
-        : 0.25;
-      const nEnd = n.startBeat + dur;
+      const origDur =
+        Number.isFinite(n.durationBeats) && n.durationBeats > 0
+          ? n.durationBeats
+          : 0.25;
+      const nEnd = n.startBeat + origDur;
       if (nEnd <= offset + 1e-6 || n.startBeat >= winEnd - 1e-6) continue;
       const visStart = Math.max(n.startBeat, offset);
       const visEnd = Math.min(nEnd, winEnd);
-      if (visEnd - visStart < MIN_NOTE_FRAGMENT_BEATS) continue;
+      const visDur = visEnd - visStart;
+      if (visDur <= 1e-6) continue;
+      const wasClipped = visDur < origDur - 1e-6;
+      if (wasClipped && visDur < MIN_NOTE_FRAGMENT_BEATS) continue;
       out.push({
         ...n,
         startBeat: clip.startBeat + (visStart - offset),
-        durationBeats: visEnd - visStart,
+        durationBeats: wasClipped ? visDur : origDur,
       });
     }
   }
@@ -423,6 +550,47 @@ export function buildTrackMidiFadeRegions(track: Track): ScheduledMidiFadeRegion
       fadeOutBeats: c.fadeOutBeats ?? 0,
     };
   });
+}
+
+/**
+ * Builds Rust `ScheduledMidiFadeRegion[]` across all tracks. Whenever ANY MIDI-active track on a
+ * given bus has a fade, emits regions for ALL MIDI-active tracks sharing that bus so an unfaded
+ * sibling track is never silenced by another track's fade-out gap.
+ */
+export function buildScheduledMidiFadeRegionsForTracks(
+  tracks: Track[]
+): ScheduledMidiFadeRegion[] {
+  const fadedBuses = new Set<number>();
+  for (const track of tracks) {
+    if (!isTrackMidiActive(track)) continue;
+    const clips = track.midiClips ?? [];
+    if (
+      clips.some(
+        (c) => (c.fadeInBeats ?? 0) > 1e-4 || (c.fadeOutBeats ?? 0) > 1e-4
+      )
+    ) {
+      fadedBuses.add(track.midiChannel % 16);
+    }
+  }
+  if (fadedBuses.size === 0) return [];
+
+  const regions: ScheduledMidiFadeRegion[] = [];
+  for (const track of tracks) {
+    if (!isTrackMidiActive(track)) continue;
+    const bus = track.midiChannel % 16;
+    if (!fadedBuses.has(bus)) continue;
+    for (const raw of track.midiClips ?? []) {
+      const c = normalizeMidiClip(raw);
+      regions.push({
+        bus,
+        startBeat: c.startBeat,
+        endBeat: c.startBeat + c.lengthBeats,
+        fadeInBeats: c.fadeInBeats ?? 0,
+        fadeOutBeats: c.fadeOutBeats ?? 0,
+      });
+    }
+  }
+  return regions;
 }
 
 /** Splits a `MidiClip` cleanly at `cutBeat`, trimming crossing notes and clamping fades. */
@@ -672,7 +840,11 @@ export function areTracksCompatibleForClip(
   isDrumFn: (t: Track) => boolean
 ): boolean {
   if (kind === "audio") {
-    return isTrackAudioActive(target);
+    return (
+      target.hybridSourceMode === "audio" ||
+      target.preset === "mic" ||
+      target.preset === "fx"
+    );
   }
   if (!isTrackMidiActive(target)) return false;
   return isDrumFn(source) === isDrumFn(target);

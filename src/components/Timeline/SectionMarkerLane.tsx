@@ -87,6 +87,9 @@ export const SectionMarkerLane = memo(function SectionMarkerLane({
   const addPopoverRef = useRef<HTMLDivElement | null>(null);
   const editPopoverRef = useRef<HTMLDivElement | null>(null);
   const addButtonRef = useRef<HTMLButtonElement | null>(null);
+  const lastHandledExternalSeqRef = useRef<number>(0);
+  const markersCountRef = useRef<number>(markers.length);
+  markersCountRef.current = markers.length;
 
   const dragRef = useRef<{
     id: string;
@@ -95,9 +98,11 @@ export const SectionMarkerLane = memo(function SectionMarkerLane({
     didDrag: boolean;
   } | null>(null);
 
-  // Allow double-clicking the bar ruler below to open the quick-add popover at that bar.
+  // Allow double-clicking the bar ruler below to open the quick-add popover strictly once per seq.
   useEffect(() => {
     if (!externalAddRequest) return;
+    if (externalAddRequest.seq === lastHandledExternalSeqRef.current) return;
+    lastHandledExternalSeqRef.current = externalAddRequest.seq;
     const snapped = snapMarkerBeat(externalAddRequest.beat);
     const pos = clampPopoverPosition(
       externalAddRequest.clientX,
@@ -108,11 +113,12 @@ export const SectionMarkerLane = memo(function SectionMarkerLane({
     setEditPopover(null);
     setCustomName("");
     setCustomColor(
-      SECTION_MARKER_PRESETS[markers.length % SECTION_MARKER_PRESETS.length]
-        .color
+      SECTION_MARKER_PRESETS[
+        markersCountRef.current % SECTION_MARKER_PRESETS.length
+      ].color
     );
     setAddPopover({ beat: snapped, ...pos });
-  }, [externalAddRequest, markers.length]);
+  }, [externalAddRequest]);
 
   useEffect(() => {
     if (!addPopover && !editPopover) return;

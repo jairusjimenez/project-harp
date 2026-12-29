@@ -349,4 +349,110 @@ test("duplicateMidiClips, duplicateAudioClips, and areTracksCompatibleForClip be
   assert.equal(arr.areTracksCompatibleForClip(piano, hybridMidi, "midi", isDrum), true);
   assert.equal(arr.areTracksCompatibleForClip(mic, hybridAudio, "audio", isDrum), true);
   assert.equal(arr.areTracksCompatibleForClip(mic, hybridMidi, "audio", isDrum), false);
+  // Regression (Important 1): audio clips must NOT clone onto pure MIDI instrument tracks
+  assert.equal(arr.areTracksCompatibleForClip(mic, piano, "audio", isDrum), false);
+  assert.equal(arr.areTracksCompatibleForClip(mic, drums, "audio", isDrum), false);
+});
+
+test("trimAudioClipLeft and trimAudioClipRight preserve loop unit, right edge, and phase offset on looped/split clips", () => {
+  // 1. Left-trimming a looped clip keeps right edge anchored, keeps durationSecs (loop unit) constant, and shifts phase
+  const looped = {
+    id: "ac-loop",
+    trackId: "t-1",
+    name: "Loop",
+    filePath: "audio/loop.flac",
+    sampleRate: 48000,
+    totalDurationSecs: 2.0,
+    startBeat: 0,
+    trimStartSecs: 0,
+    durationSecs: 2.0, // 4 beats at 120 BPM
+    loopTotalSecs: 6.0, // 12 beats total (ends at beat 12)
+    loopPhaseOffsetSecs: 0,
+    fadeInSecs: 0.5,
+    fadeOutSecs: 0.5,
+    peaks: [0.5, 0.5],
+    syncToBpm: false,
+  };
+  const leftTrimmed = arr.trimAudioClipLeft(looped, 2, 120); // move start to beat 2 (+1.0s)
+  assert.equal(leftTrimmed.startBeat, 2);
+  assert.ok(Math.abs(leftTrimmed.durationSecs - 2.0) < 1e-6, "loop unit durationSecs must stay 2.0s");
+  assert.ok(Math.abs(leftTrimmed.loopTotalSecs - 5.0) < 1e-6, "right edge anchored at beat 12 -> 5.0s left");
+  assert.ok(Math.abs(leftTrimmed.loopPhaseOffsetSecs - 1.0) < 1e-6, "phase offset advances by 1.0s");
+
+  // 2. Right-trimming a shortened left split half (loopTotalSecs < durationSecs) extends smoothly from loopTotalSecs
+  const shortenedHalf = {
+    ...looped,
+    loopTotalSecs: 1.2,
+    loopPhaseOffsetSecs: 0,
+  };
+  const rightExtended = arr.trimAudioClipRight(shortenedHalf, 1.8);
+  assert.ok(Math.abs(rightExtended.loopTotalSecs - 1.8) < 1e-6);
+  assert.ok(Math.abs(rightExtended.durationSecs - 2.0) < 1e-6);
+
+  // 3. Left-trimming a phase-shifted right split half (loopTotalSecs < durationSecs, phase > 0) keeps phase coherent
+  const shiftedHalf = {
+    ...looped,
+    startBeat: 6,
+    loopTotalSecs: 1.5,
+    loopPhaseOffsetSecs: 1.2,
+  };
+  const trimmedShifted = arr.trimAudioClipLeft(shiftedHalf, 7, 120); // +0.5s
+  assert.equal(trimmedShifted.startBeat, 7);
+  assert.ok(Math.abs(trimmedShifted.loopTotalSecs - 1.0) < 1e-6);
+  assert.ok(Math.abs(trimmedShifted.loopPhaseOffsetSecs - 1.7) < 1e-6);
+});
+
+test("short unclipped grace/flam notes (< 0.05 beats) are preserved while clipped split slivers are still dropped", () => {
+  const clip = {
+    id: "mc-flam",
+    name: "Drums",
+    startBeat: 0,
+    lengthBeats: 4,
+    loopLengthBeats: 4,
+    offsetBeats: 0,
+    notes: [
+      { id: "flam", pitch: 38, startBeat: 1.0, durationBeats: 0.03, velocity: 75, label: "Snare" },
+      { id: "main", pitch: 38, startBeat: 1.04, durationBeats: 0.25, velocity: 115, label: "Snare" },
+    ],
+  };
+
+  const editable = arr.projectClipsToEditableNotes([clip]);
+  assert.equal(editable.length, 2, "unclipped 0.03-beat flam must stay editable");
+  assert.equal(editable[0].durationBeats, 0.03, "unclipped flam duration must not be stretched");
+  const flat = arr.flattenMidiClipsToNotes([clip]);
+  assert.equal(flat.length, 2, "unclipped 0.03-beat flam must stay playable");
+  assert.equal(flat[0].durationBeats, 0.03, "unclipped flam playable duration must be preserved");
+
+  // Clipped sliver (< 0.05 beats created by cutting a 1.0-beat note 0.02 beats before its end) is dropped
+  const longClip = {
+    id: "mc-long",
+    name: "Lead",
+    startBeat: 0,
+    lengthBeats: 4,
+    loopLengthBeats: 4,
+    notes: [{ id: "n1", pitch: 60, startBeat: 0, durationBeats: 1.02, velocity: 100, label: "C4" }],
+  };
+  const split = arr.splitMidiClipAtBeat(longClip, 1.0, makeId);
+  assert.ok(split);
+  assert.equal(split[1].notes.length, 0, "0.02-beat clipped right sliver should be dropped");
+});
+
+test("buildScheduledMidiFadeRegionsForTracks includes unfaded sibling tracks sharing the same midiChannel", () => {
+  const fadedTrack = makeTrack({
+    id: "t-a",
+    midiChannel: 0,
+    midiClips: [
+      { id: "ca", name: "A", startBeat: 0, lengthBeats: 4, loopLengthBeats: 4, fadeInBeats: 0, fadeOutBeats: 1, notes: [] },
+    ],
+  });
+  const siblingTrack = makeTrack({
+    id: "t-b",
+    midiChannel: 0,
+    midiClips: [
+      { id: "cb", name: "B", startBeat: 4, lengthBeats: 8, loopLengthBeats: 8, fadeInBeats: 0, fadeOutBeats: 0, notes: [] },
+    ],
+  });
+  const regions = arr.buildScheduledMidiFadeRegionsForTracks([fadedTrack, siblingTrack]);
+  assert.equal(regions.length, 2, "both tracks on bus 0 must emit regions so sibling isn't silenced after beat 4");
+  assert.ok(regions.some((r) => r.startBeat === 4 && r.endBeat === 12 && r.fadeOutBeats === 0));
 });

@@ -441,7 +441,7 @@ export const MidiClipBlock = memo(function MidiClipBlock({
     }
   };
 
-  const fadeOutHandleRightPx = Math.max(20, fadeOutPx - 5);
+  const fadeOutHandleRightPx = Math.max(0, fadeOutPx - 5);
 
   return (
     <div
@@ -568,7 +568,7 @@ export const MidiClipBlock = memo(function MidiClipBlock({
         )}
       </div>
 
-      {/* Top-Left Fade-In Handle */}
+      {/* Top-Left Fade-In Handle (aligned to top-left corner of clip body / fade curve) */}
       <div
         onPointerDown={(e) => beginDrag(e, "fade-in")}
         onPointerMove={handlePointerMove}
@@ -576,14 +576,14 @@ export const MidiClipBlock = memo(function MidiClipBlock({
         onPointerCancel={endDrag}
         style={{ left: `${Math.max(0, fadeInPx - 5)}px` }}
         title={`Fade-in (${fadeInBeats.toFixed(2)} beats) • Drag right to create smooth fade-in`}
-        className={`absolute top-0 z-20 w-[11px] h-[11px] rounded-br-sm bg-white/90 border border-[#0F1218] shadow cursor-ew-resize transition-opacity ${
+        className={`absolute top-[20px] z-20 w-[11px] h-[11px] rounded-br-sm bg-white/90 border border-[#0F1218] shadow cursor-ew-resize transition-opacity ${
           fadeInBeats > 0.01
             ? "opacity-95"
             : "opacity-0 group-hover/clip:opacity-90"
         }`}
       />
 
-      {/* Top-Right Fade-Out Handle (offset inward from upper-right loop handle so zero overlap) */}
+      {/* Top-Right Fade-Out Handle (aligned to top-right corner of clip body / fade curve — zero overlap with header X or loop handle) */}
       <div
         onPointerDown={(e) => beginDrag(e, "fade-out")}
         onPointerMove={handlePointerMove}
@@ -591,7 +591,7 @@ export const MidiClipBlock = memo(function MidiClipBlock({
         onPointerCancel={endDrag}
         style={{ right: `${fadeOutHandleRightPx}px` }}
         title={`Fade-out (${fadeOutBeats.toFixed(2)} beats) • Drag left to create smooth fade-out`}
-        className={`absolute top-0 z-20 w-[11px] h-[11px] rounded-bl-sm bg-white/90 border border-[#0F1218] shadow cursor-ew-resize transition-opacity ${
+        className={`absolute top-[20px] z-20 w-[11px] h-[11px] rounded-bl-sm bg-white/90 border border-[#0F1218] shadow cursor-ew-resize transition-opacity ${
           fadeOutBeats > 0.01
             ? "opacity-95"
             : "opacity-0 group-hover/clip:opacity-90"
@@ -621,7 +621,7 @@ export const MidiClipBlock = memo(function MidiClipBlock({
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         title="Drag to trim clip start non-destructively"
-        className="coarse-trim-handle absolute left-0 top-[21px] bottom-0 w-2 z-[15] cursor-ew-resize hover:bg-white/30 transition-colors"
+        className="coarse-trim-handle absolute left-0 top-[32px] bottom-0 w-2 z-[15] cursor-ew-resize hover:bg-white/30 transition-colors"
       />
 
       {/* Lower-Right Non-Destructive Trim Handle */}
@@ -631,7 +631,7 @@ export const MidiClipBlock = memo(function MidiClipBlock({
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         title="Drag to trim or extend clip length"
-        className="coarse-trim-handle absolute right-0 top-[21px] bottom-0 w-2 z-[15] cursor-ew-resize hover:bg-white/30 transition-colors"
+        className="coarse-trim-handle absolute right-0 top-[32px] bottom-0 w-2 z-[15] cursor-ew-resize hover:bg-white/30 transition-colors"
       />
     </div>
   );

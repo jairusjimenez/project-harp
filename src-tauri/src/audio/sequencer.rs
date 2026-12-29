@@ -146,6 +146,7 @@ impl MidiFadePlayer {
             let beat = start_beat + step_beat * (i as f64);
             let mut in_region = false;
             let mut active_gain = 0.0f32;
+            let mut latest_end_beat = f64::NEG_INFINITY;
             let mut prev_had_fade_out = false;
 
             for r in &self.regions {
@@ -165,7 +166,13 @@ impl MidiFadePlayer {
                     }
                     in_region = true;
                 } else if r.end_beat < beat {
-                    prev_had_fade_out = r.fade_out_beats > 1e-4;
+                    let has_fo = r.fade_out_beats > 1e-4;
+                    if r.end_beat > latest_end_beat + 1e-6 {
+                        latest_end_beat = r.end_beat;
+                        prev_had_fade_out = has_fo;
+                    } else if (r.end_beat - latest_end_beat).abs() <= 1e-6 {
+                        prev_had_fade_out = prev_had_fade_out && has_fo;
+                    }
                 } else if r.start_beat > beat {
                     break;
                 }
@@ -809,6 +816,37 @@ mod tests {
             (l_after[0] - 1.0).abs() < 1e-5,
             "expected unity after non-faded clip, got {}",
             l_after[0]
+        );
+    }
+
+    #[test]
+    fn midi_fade_player_uses_latest_end_beat_for_nested_regions() {
+        let mut fades = MidiFadePlayer::new();
+        fades.replace_regions(vec![
+            ScheduledMidiFadeRegion {
+                bus: 0,
+                start_beat: 0.0,
+                end_beat: 16.0,
+                fade_in_beats: 0.0,
+                fade_out_beats: 0.0,
+            },
+            ScheduledMidiFadeRegion {
+                bus: 0,
+                start_beat: 2.0,
+                end_beat: 4.0,
+                fade_in_beats: 0.5,
+                fade_out_beats: 1.0,
+            },
+        ]);
+
+        // After beat 16.0, the latest-ending region is [0, 16] (fade_out == 0.0),
+        // NOT the nested [2, 4] clip! So post-16.0 release tail must stay at 1.0.
+        let (mut l, mut r) = ([1.0f32; 4], [1.0f32; 4]);
+        fades.apply_bus_chunk(0, 16.5, 0.01, &mut l, &mut r);
+        assert!(
+            (l[0] - 1.0).abs() < 1e-5,
+            "expected unity after [0, 16] with nested [2, 4] fade-out, got {}",
+            l[0]
         );
     }
 }

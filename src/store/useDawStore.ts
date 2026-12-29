@@ -2,7 +2,7 @@ import { ask, open } from "@tauri-apps/plugin-dialog";
 import { create } from "zustand";
 import {
   areTracksCompatibleForClip,
-  buildTrackMidiFadeRegions,
+  buildScheduledMidiFadeRegionsForTracks,
   clampFadePair,
   cloneAudioClipAt,
   cloneMidiClipAt,
@@ -21,6 +21,8 @@ import {
   sortSectionMarkers,
   splitAudioClipAtBeat,
   splitMidiClipAtBeat,
+  trimAudioClipLeft,
+  trimAudioClipRight,
   trimMidiClipLeft,
   trimMidiClipRight,
 } from "../lib/arrangement";
@@ -310,6 +312,13 @@ interface DawState {
     trackId: string,
     clipId: string,
     nextTotalSecs: number,
+    syncNow?: boolean
+  ) => void;
+  trimAudioClipEdge: (
+    trackId: string,
+    clipId: string,
+    edge: "left" | "right",
+    nextValue: number,
     syncNow?: boolean
   ) => void;
   setAudioClipFades: (
@@ -604,14 +613,7 @@ function buildScheduledNotes(tracks: Track[]): ScheduledNote[] {
 }
 
 function buildScheduledMidiFades(tracks: Track[]): ScheduledMidiFadeRegion[] {
-  const regions: ScheduledMidiFadeRegion[] = [];
-  for (const track of tracks) {
-    const trackRegions = buildTrackMidiFadeRegions(track);
-    for (const r of trackRegions) {
-      regions.push(r);
-    }
-  }
-  return regions;
+  return buildScheduledMidiFadeRegionsForTracks(tracks);
 }
 
 function buildScheduledControls(tracks: Track[]): ScheduledControlEvent[] {
@@ -962,6 +964,9 @@ export const useDawStore = create<DawState>((set, get) => ({
               future: [],
               tracks: nextTracks,
               selectedClipId: finalized.id,
+              selectedClips: [
+                { trackId: live.trackId, clipId: finalized.id, kind: "audio" },
+              ],
               isDirty: true,
             };
           });
@@ -1017,6 +1022,9 @@ export const useDawStore = create<DawState>((set, get) => ({
               future: [],
               tracks: nextTracks,
               selectedClipId: finalized.id,
+              selectedClips: [
+                { trackId: live.trackId, clipId: finalized.id, kind: "audio" },
+              ],
               isDirty: true,
             };
           });
@@ -1105,6 +1113,9 @@ export const useDawStore = create<DawState>((set, get) => ({
               future: [],
               tracks: nextTracks,
               selectedClipId: finalized.id,
+              selectedClips: [
+                { trackId: live.trackId, clipId: finalized.id, kind: "audio" },
+              ],
               isDirty: true,
             };
           });
@@ -1539,6 +1550,27 @@ export const useDawStore = create<DawState>((set, get) => ({
           audioClips: t.audioClips.map((c) =>
             c.id === clipId ? applyLoopDragAudioClip(c, nextTotalSecs) : c
           ),
+        };
+      });
+      if (syncNow) {
+        syncSequencer(nextTracks);
+      }
+      return { tracks: nextTracks, isDirty: true };
+    });
+  },
+
+  trimAudioClipEdge: (trackId, clipId, edge, nextValue, syncNow = false) => {
+    set((state) => {
+      const nextTracks = state.tracks.map((t) => {
+        if (t.id !== trackId || !isTrackAudioActive(t)) return t;
+        return {
+          ...t,
+          audioClips: t.audioClips.map((c) => {
+            if (c.id !== clipId) return c;
+            return edge === "left"
+              ? trimAudioClipLeft(c, nextValue, state.bpm)
+              : trimAudioClipRight(c, nextValue);
+          }),
         };
       });
       if (syncNow) {
@@ -2276,6 +2308,8 @@ export const useDawStore = create<DawState>((set, get) => ({
 
   buildMixdownRequest: (bitrateKbps = 320): MixdownRequest => {
     const { bpm, masterVolume, tracks } = get();
+    const allFadeRegions = buildScheduledMidiFadeRegionsForTracks(tracks);
+    const assignedFadeBuses = new Set<number>();
     return {
       bpm,
       masterVolume,
@@ -2285,6 +2319,15 @@ export const useDawStore = create<DawState>((set, get) => ({
         const midiActive = isTrackMidiActive(track);
         const audioActive = isTrackAudioActive(track);
         const bus = track.midiChannel;
+        const busIdx = bus % 16;
+        const trackMidiFadeRegions =
+          midiActive && !assignedFadeBuses.has(busIdx)
+            ? (() => {
+                const matching = allFadeRegions.filter((r) => r.bus === busIdx);
+                if (matching.length > 0) assignedFadeBuses.add(busIdx);
+                return matching;
+              })()
+            : [];
         return {
           bus,
           volume: track.volume,
@@ -2321,7 +2364,7 @@ export const useDawStore = create<DawState>((set, get) => ({
                   kind: ev.kind,
                 }))
               : [],
-          midiFadeRegions: buildTrackMidiFadeRegions(track),
+          midiFadeRegions: trackMidiFadeRegions,
           audioClips: audioActive
             ? track.audioClips.map((c) => ({
                 clipId: c.id,
@@ -3951,6 +3994,7 @@ export const useDawStore = create<DawState>((set, get) => ({
               selectedNoteIds: deduped,
               selectedNoteId: deduped[0] ?? null,
               selectedClipId: null,
+              selectedClips: [],
             };
           })()
         : {};

@@ -101,6 +101,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
   const seekToBeat = useDawStore((s) => s.seekToBeat);
   const moveAudioClip = useDawStore((s) => s.moveAudioClip);
   const trimAudioClip = useDawStore((s) => s.trimAudioClip);
+  const trimAudioClipEdge = useDawStore((s) => s.trimAudioClipEdge);
   const loopDragAudioClip = useDawStore((s) => s.loopDragAudioClip);
   const setAudioClipFades = useDawStore((s) => s.setAudioClipFades);
   const moveMidiClip = useDawStore((s) => s.moveMidiClip);
@@ -712,6 +713,7 @@ export function TimelineZone({ onOpenTemplates }: TimelineZoneProps) {
                           onPushHistory={pushHistoryCheckpoint}
                           onMove={handleMoveAudioClip}
                           onTrim={trimAudioClip}
+                          onTrimEdge={trimAudioClipEdge}
                           onLoopDrag={loopDragAudioClip}
                           onSetFades={setAudioClipFades}
                           onCommitDrag={commitSequencerSync}

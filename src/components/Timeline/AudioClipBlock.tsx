@@ -12,6 +12,7 @@ import { Link2, Music2, Repeat, RotateCcw, X } from "lucide-react";
 import {
   clampFadePair,
   getAudioClipEffectiveDurationSecs,
+  isAudioClipLoopOrPhaseActive,
 } from "../../lib/arrangement";
 import { liveRecordingBuffer } from "../../lib/liveRecordingBuffer";
 import { SNAP_SUBDIVISION_BEATS } from "../../store/useDawStore";
@@ -242,6 +243,12 @@ interface AudioClipBlockProps {
     nextTrimStartSecs: number,
     nextDurationSecs: number
   ) => void;
+  onTrimEdge?: (
+    trackId: string,
+    clipId: string,
+    edge: "left" | "right",
+    nextValue: number
+  ) => void;
   onLoopDrag?: (trackId: string, clipId: string, nextTotalSecs: number) => void;
   onSetFades?: (
     trackId: string,
@@ -276,6 +283,7 @@ export const AudioClipBlock = memo(function AudioClipBlock({
   onPushHistory,
   onMove,
   onTrim,
+  onTrimEdge,
   onLoopDrag,
   onSetFades,
   onCommitDrag,
@@ -469,32 +477,38 @@ export const AudioClipBlock = memo(function AudioClipBlock({
     if (drag.kind === "move") {
       onMove(trackId, clip.id, drag.origStartBeat + deltaBeats);
     } else if (drag.kind === "trim-left") {
-      // Shift start & trim together while keeping the right edge anchored
-      const minDeltaSecs = -drag.origTrimStartSecs;
-      const maxDeltaSecs = drag.origDurationSecs - 0.15;
-      const clampedDeltaSecs = Math.max(
-        minDeltaSecs,
-        Math.min(maxDeltaSecs, deltaSecs)
-      );
-      const nextStartBeat = Math.max(
-        0,
-        drag.origStartBeat + clampedDeltaSecs * beatsPerSec
-      );
-      const actualDeltaSecs = (nextStartBeat - drag.origStartBeat) / beatsPerSec;
-      onTrim(
-        trackId,
-        clip.id,
-        nextStartBeat,
-        drag.origTrimStartSecs + actualDeltaSecs,
-        drag.origDurationSecs - actualDeltaSecs
-      );
+      if (onTrimEdge && isAudioClipLoopOrPhaseActive(clip)) {
+        const nextStartBeat = Math.max(0, drag.origStartBeat + deltaBeats);
+        onTrimEdge(trackId, clip.id, "left", nextStartBeat);
+      } else {
+        // Shift start & trim together while keeping the right edge anchored
+        const minDeltaSecs = -drag.origTrimStartSecs;
+        const maxDeltaSecs = drag.origDurationSecs - 0.15;
+        const clampedDeltaSecs = Math.max(
+          minDeltaSecs,
+          Math.min(maxDeltaSecs, deltaSecs)
+        );
+        const nextStartBeat = Math.max(
+          0,
+          drag.origStartBeat + clampedDeltaSecs * beatsPerSec
+        );
+        const actualDeltaSecs =
+          (nextStartBeat - drag.origStartBeat) / beatsPerSec;
+        onTrim(
+          trackId,
+          clip.id,
+          nextStartBeat,
+          drag.origTrimStartSecs + actualDeltaSecs,
+          drag.origDurationSecs - actualDeltaSecs
+        );
+      }
     } else if (drag.kind === "trim-right") {
-      if (isLooped && onLoopDrag) {
+      if (onTrimEdge && isAudioClipLoopOrPhaseActive(clip)) {
         const nextTotalSecs = Math.max(
           0.15,
           drag.origEffectiveTotalSecs + deltaSecs
         );
-        onLoopDrag(trackId, clip.id, nextTotalSecs);
+        onTrimEdge(trackId, clip.id, "right", nextTotalSecs);
       } else {
         const maxDur = clip.totalDurationSecs - drag.origTrimStartSecs;
         const nextDur = Math.max(
@@ -855,7 +869,7 @@ export const AudioClipBlock = memo(function AudioClipBlock({
         )}
       </div>
 
-      {/* Top-Left Fade-In Handle */}
+      {/* Top-Left Fade-In Handle (aligned to top-left corner of waveform body / fade curve) */}
       {onSetFades && (
         <div
           onPointerDown={(e) => beginDrag(e, "fade-in")}
@@ -864,7 +878,7 @@ export const AudioClipBlock = memo(function AudioClipBlock({
           onPointerCancel={endDrag}
           style={{ left: `${Math.max(0, fadeInPx - 5)}px` }}
           title={`Fade-in (${fadeInSecs.toFixed(2)}s) • Drag right to create smooth fade-in`}
-          className={`absolute top-0 z-20 w-[11px] h-[11px] rounded-br-sm bg-white/90 border border-[#0F1218] shadow cursor-ew-resize transition-opacity ${
+          className={`absolute top-[20px] z-20 w-[11px] h-[11px] rounded-br-sm bg-white/90 border border-[#0F1218] shadow cursor-ew-resize transition-opacity ${
             fadeInSecs > 0.005
               ? "opacity-95"
               : "opacity-0 group-hover/clip:opacity-90"
@@ -872,16 +886,16 @@ export const AudioClipBlock = memo(function AudioClipBlock({
         />
       )}
 
-      {/* Top-Right Fade-Out Handle */}
+      {/* Top-Right Fade-Out Handle (aligned to top-right corner of waveform body / fade curve — zero overlap with header X or loop handle) */}
       {onSetFades && (
         <div
           onPointerDown={(e) => beginDrag(e, "fade-out")}
           onPointerMove={handlePointerMove}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
-          style={{ right: `${Math.max(20, fadeOutPx - 5)}px` }}
+          style={{ right: `${Math.max(0, fadeOutPx - 5)}px` }}
           title={`Fade-out (${fadeOutSecs.toFixed(2)}s) • Drag left to create smooth fade-out`}
-          className={`absolute top-0 z-20 w-[11px] h-[11px] rounded-bl-sm bg-white/90 border border-[#0F1218] shadow cursor-ew-resize transition-opacity ${
+          className={`absolute top-[20px] z-20 w-[11px] h-[11px] rounded-bl-sm bg-white/90 border border-[#0F1218] shadow cursor-ew-resize transition-opacity ${
             fadeOutSecs > 0.005
               ? "opacity-95"
               : "opacity-0 group-hover/clip:opacity-90"
@@ -914,7 +928,7 @@ export const AudioClipBlock = memo(function AudioClipBlock({
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         title="Drag to trim clip start"
-        className="coarse-trim-handle absolute left-0 top-[21px] bottom-0 w-2 z-[15] cursor-ew-resize hover:bg-white/30 transition-colors"
+        className="coarse-trim-handle absolute left-0 top-[32px] bottom-0 w-2 z-[15] cursor-ew-resize hover:bg-white/30 transition-colors"
       />
 
       {/* Lower-Right Non-Destructive Trim Handle */}
@@ -924,7 +938,7 @@ export const AudioClipBlock = memo(function AudioClipBlock({
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         title="Drag to trim clip end"
-        className="coarse-trim-handle absolute right-0 top-[21px] bottom-0 w-2 z-[15] cursor-ew-resize hover:bg-white/30 transition-colors"
+        className="coarse-trim-handle absolute right-0 top-[32px] bottom-0 w-2 z-[15] cursor-ew-resize hover:bg-white/30 transition-colors"
       />
     </div>
   );

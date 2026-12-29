@@ -2,14 +2,24 @@ import {
   memo,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { Link2, Music2, RotateCcw, X } from "lucide-react";
+import { Link2, Music2, Repeat, RotateCcw, X } from "lucide-react";
+import {
+  clampFadePair,
+  getAudioClipEffectiveDurationSecs,
+} from "../../lib/arrangement";
 import { liveRecordingBuffer } from "../../lib/liveRecordingBuffer";
+import { SNAP_SUBDIVISION_BEATS } from "../../store/useDawStore";
 import type { AudioClip, LiveRecordingClip } from "../../types/daw";
+import {
+  buildEqualPowerFadeSvgPaths,
+  type AltCloneDragStartPayload,
+} from "./MidiClipBlock";
 
 const MAX_WAVEFORM_CANVAS_CSS_WIDTH = 4096;
 
@@ -20,6 +30,8 @@ interface WaveformCanvasProps {
   color: string;
   startRatio?: number;
   endRatio?: number;
+  loopUnitWidthPx?: number;
+  loopPhaseRatio?: number;
   headerWidth?: number;
   scrollContainerRef?: RefObject<HTMLDivElement | null>;
 }
@@ -31,6 +43,8 @@ const WaveformCanvas = memo(function WaveformCanvas({
   color,
   startRatio = 0,
   endRatio = 1,
+  loopUnitWidthPx,
+  loopPhaseRatio = 0,
   headerWidth = 0,
   scrollContainerRef,
 }: WaveformCanvasProps) {
@@ -121,11 +135,26 @@ const WaveformCanvas = memo(function WaveformCanvas({
         Math.ceil((sliceStartPx + drawW) / barPitch)
       );
       const maxAmp = h * 0.43;
+      const isTiledLoop =
+        typeof loopUnitWidthPx === "number" &&
+        loopUnitWidthPx > 2 &&
+        (totalW > loopUnitWidthPx + 0.5 || Math.abs(loopPhaseRatio) > 1e-4);
+      const phasePx = isTiledLoop ? loopPhaseRatio * loopUnitWidthPx! : 0;
 
       ctx.fillStyle = color;
       for (let b = firstBar; b <= lastBar; b++) {
-        const t0 = b / totalBarCount;
-        const t1 = (b + 1) / totalBarCount;
+        let t0: number;
+        let t1: number;
+        if (isTiledLoop) {
+          const px = b * barPitch;
+          const unitW = loopUnitWidthPx!;
+          const wrapped = (((px + phasePx) % unitW) + unitW) % unitW;
+          t0 = wrapped / unitW;
+          t1 = Math.min(1, (wrapped + barPitch) / unitW);
+        } else {
+          t0 = b / totalBarCount;
+          t1 = (b + 1) / totalBarCount;
+        }
         const i0 = startIdx + Math.floor(t0 * sliceLen);
         const i1 = Math.max(i0 + 1, startIdx + Math.ceil(t1 * sliceLen));
         let peak = 0;
@@ -169,6 +198,8 @@ const WaveformCanvas = memo(function WaveformCanvas({
     color,
     startRatio,
     endRatio,
+    loopUnitWidthPx,
+    loopPhaseRatio,
     headerWidth,
     scrollContainerRef,
   ]);
@@ -196,11 +227,12 @@ interface AudioClipBlockProps {
   color: string;
   muted: boolean;
   selected: boolean;
+  snapEnabled?: boolean;
   zoom: number;
   bpm: number;
   headerWidth: number;
   scrollContainerRef: RefObject<HTMLDivElement | null>;
-  onSelect: (trackId: string, clipId: string) => void;
+  onSelect: (trackId: string, clipId: string, additive?: boolean) => void;
   onPushHistory: () => void;
   onMove: (trackId: string, clipId: string, nextStartBeat: number) => void;
   onTrim: (
@@ -209,6 +241,13 @@ interface AudioClipBlockProps {
     nextStartBeat: number,
     nextTrimStartSecs: number,
     nextDurationSecs: number
+  ) => void;
+  onLoopDrag?: (trackId: string, clipId: string, nextTotalSecs: number) => void;
+  onSetFades?: (
+    trackId: string,
+    clipId: string,
+    fadeInSecs: number,
+    fadeOutSecs: number
   ) => void;
   onCommitDrag: () => void;
   onToggleSyncToBpm: (trackId: string, clipId: string) => void;
@@ -219,6 +258,7 @@ interface AudioClipBlockProps {
     recordHistory?: boolean
   ) => void;
   onDelete: (trackId: string, clipId: string) => void;
+  onAltCloneStart?: (payload: AltCloneDragStartPayload) => void;
 }
 
 export const AudioClipBlock = memo(function AudioClipBlock({
@@ -227,6 +267,7 @@ export const AudioClipBlock = memo(function AudioClipBlock({
   color,
   muted,
   selected,
+  snapEnabled = true,
   zoom,
   bpm,
   headerWidth,
@@ -235,10 +276,13 @@ export const AudioClipBlock = memo(function AudioClipBlock({
   onPushHistory,
   onMove,
   onTrim,
+  onLoopDrag,
+  onSetFades,
   onCommitDrag,
   onToggleSyncToBpm,
   onSetPitchSemitones,
   onDelete,
+  onAltCloneStart,
 }: AudioClipBlockProps) {
   const [pitchOpen, setPitchOpen] = useState(false);
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
@@ -246,11 +290,14 @@ export const AudioClipBlock = memo(function AudioClipBlock({
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
   const dragModeRef = useRef<{
-    kind: "move" | "trim-left" | "trim-right";
+    kind: "move" | "trim-left" | "trim-right" | "loop" | "fade-in" | "fade-out";
     startClientX: number;
     origStartBeat: number;
     origTrimStartSecs: number;
     origDurationSecs: number;
+    origEffectiveTotalSecs: number;
+    origFadeInSecs: number;
+    origFadeOutSecs: number;
     didCommitHistory: boolean;
   } | null>(null);
 
@@ -261,9 +308,47 @@ export const AudioClipBlock = memo(function AudioClipBlock({
   // original BPM so bars & waveforms stay aligned to the grid as project BPM changes.
   const effectiveBpm = isSynced ? origBpm : bpm;
   const beatsPerSec = effectiveBpm / 60;
-  const durationBeats = clip.durationSecs * beatsPerSec;
+  const unitSecs = Math.max(0.05, clip.durationSecs);
+  const effectiveTotalSecs = getAudioClipEffectiveDurationSecs(clip);
+  const durationBeats = effectiveTotalSecs * beatsPerSec;
+  const unitWidthPx = Math.max(8, unitSecs * beatsPerSec * zoom);
   const widthPx = Math.max(28, durationBeats * zoom - 2);
   const leftPx = clip.startBeat * zoom + 1;
+  const phaseOffsetSecs = clip.loopPhaseOffsetSecs ?? 0;
+  const phaseRatio = unitSecs > 0 ? phaseOffsetSecs / unitSecs : 0;
+  const isLooped =
+    effectiveTotalSecs > unitSecs + 0.005 || Math.abs(phaseOffsetSecs) > 0.005;
+
+  const fadeInSecs = clip.fadeInSecs ?? 0;
+  const fadeOutSecs = clip.fadeOutSecs ?? 0;
+  const fadeInPx = Math.min(widthPx, fadeInSecs * beatsPerSec * zoom);
+  const fadeOutPx = Math.min(widthPx, fadeOutSecs * beatsPerSec * zoom);
+  const bodyHeightPx = 50;
+
+  const loopNotchPositionsPx = useMemo(() => {
+    if (effectiveTotalSecs <= unitSecs + 0.005 && Math.abs(phaseOffsetSecs) <= 0.005) {
+      return [];
+    }
+    const positions: number[] = [];
+    const firstBoundarySecs =
+      (Math.floor(phaseOffsetSecs / unitSecs) + 1) * unitSecs - phaseOffsetSecs;
+    for (
+      let relSecs = firstBoundarySecs;
+      relSecs < effectiveTotalSecs - 0.005;
+      relSecs += unitSecs
+    ) {
+      if (relSecs > 0.005) {
+        positions.push(relSecs * beatsPerSec * zoom);
+      }
+      if (positions.length >= 256) break;
+    }
+    return positions;
+  }, [effectiveTotalSecs, unitSecs, phaseOffsetSecs, beatsPerSec, zoom]);
+
+  const fadePaths = useMemo(
+    () => buildEqualPowerFadeSvgPaths(widthPx, bodyHeightPx, fadeInPx, fadeOutPx),
+    [widthPx, fadeInPx, fadeOutPx]
+  );
 
   const pitchSemitones = Math.round(clip.pitchSemitones ?? 0);
   const stretchPercent = isSynced ? Math.round((bpm / origBpm) * 100) : 100;
@@ -328,12 +413,29 @@ export const AudioClipBlock = memo(function AudioClipBlock({
 
   const beginDrag = (
     e: React.PointerEvent<HTMLElement>,
-    kind: "move" | "trim-left" | "trim-right"
+    kind: "move" | "trim-left" | "trim-right" | "loop" | "fade-in" | "fade-out"
   ) => {
     if (e.button !== 0) return;
 
     e.stopPropagation();
-    onSelect(trackId, clip.id);
+    const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+    onSelect(trackId, clip.id, additive);
+
+    if (kind === "move" && e.altKey && onAltCloneStart) {
+      onAltCloneStart({
+        sourceTrackId: trackId,
+        clipId: clip.id,
+        kind: "audio",
+        origStartBeat: clip.startBeat,
+        lengthBeats: durationBeats,
+        name: clip.name,
+        color,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+      });
+      return;
+    }
+
     e.currentTarget.setPointerCapture(e.pointerId);
 
     dragModeRef.current = {
@@ -342,6 +444,9 @@ export const AudioClipBlock = memo(function AudioClipBlock({
       origStartBeat: clip.startBeat,
       origTrimStartSecs: clip.trimStartSecs,
       origDurationSecs: clip.durationSecs,
+      origEffectiveTotalSecs: effectiveTotalSecs,
+      origFadeInSecs: fadeInSecs,
+      origFadeOutSecs: fadeOutSecs,
       didCommitHistory: false,
     };
   };
@@ -383,19 +488,58 @@ export const AudioClipBlock = memo(function AudioClipBlock({
         drag.origTrimStartSecs + actualDeltaSecs,
         drag.origDurationSecs - actualDeltaSecs
       );
-    } else {
-      const maxDur = clip.totalDurationSecs - drag.origTrimStartSecs;
-      const nextDur = Math.max(
-        0.15,
-        Math.min(maxDur, drag.origDurationSecs + deltaSecs)
+    } else if (drag.kind === "trim-right") {
+      if (isLooped && onLoopDrag) {
+        const nextTotalSecs = Math.max(
+          0.15,
+          drag.origEffectiveTotalSecs + deltaSecs
+        );
+        onLoopDrag(trackId, clip.id, nextTotalSecs);
+      } else {
+        const maxDur = clip.totalDurationSecs - drag.origTrimStartSecs;
+        const nextDur = Math.max(
+          0.15,
+          Math.min(maxDur, drag.origDurationSecs + deltaSecs)
+        );
+        onTrim(
+          trackId,
+          clip.id,
+          drag.origStartBeat,
+          drag.origTrimStartSecs,
+          nextDur
+        );
+      }
+    } else if (drag.kind === "loop" && onLoopDrag) {
+      const freeDrag = e.altKey || !snapEnabled;
+      const rawBeats = Math.max(
+        0.25,
+        drag.origEffectiveTotalSecs * beatsPerSec + deltaBeats
       );
-      onTrim(
-        trackId,
-        clip.id,
-        drag.origStartBeat,
-        drag.origTrimStartSecs,
-        nextDur
+      const targetBeats = freeDrag
+        ? rawBeats
+        : Math.max(
+            SNAP_SUBDIVISION_BEATS,
+            Math.round(rawBeats / SNAP_SUBDIVISION_BEATS) * SNAP_SUBDIVISION_BEATS
+          );
+      onLoopDrag(trackId, clip.id, targetBeats / beatsPerSec);
+    } else if (drag.kind === "fade-in" && onSetFades) {
+      const nextIn = Math.max(0, drag.origFadeInSecs + deltaSecs);
+      const clamped = clampFadePair(
+        nextIn,
+        drag.origFadeOutSecs,
+        drag.origEffectiveTotalSecs,
+        "in"
       );
+      onSetFades(trackId, clip.id, clamped.fadeIn, clamped.fadeOut);
+    } else if (drag.kind === "fade-out" && onSetFades) {
+      const nextOut = Math.max(0, drag.origFadeOutSecs - deltaSecs);
+      const clamped = clampFadePair(
+        drag.origFadeInSecs,
+        nextOut,
+        drag.origEffectiveTotalSecs,
+        "out"
+      );
+      onSetFades(trackId, clip.id, clamped.fadeIn, clamped.fadeOut);
     }
   };
 
@@ -419,7 +563,8 @@ export const AudioClipBlock = memo(function AudioClipBlock({
       role="button"
       tabIndex={0}
       aria-label={`Audio clip ${clip.name}`}
-      title={`${clip.name}.wav (${clip.durationSecs.toFixed(1)}s) • Drag to move, drag edges to trim, right-click or Delete to remove`}
+      title={`${clip.name} (${effectiveTotalSecs.toFixed(1)}s${isLooped ? " • Looped" : ""}) • Drag to move • Alt+Drag to clone • Upper-right corner to loop • Top corners to fade • Right-click or Delete to remove`}
+      onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => beginDrag(e, "move")}
       onPointerMove={handlePointerMove}
       onPointerUp={endDrag}
@@ -443,7 +588,7 @@ export const AudioClipBlock = memo(function AudioClipBlock({
       {/* Top clip header bar */}
       <div
         style={{ backgroundColor: `${color}40` }}
-        className="h-[20px] px-1.5 flex items-center justify-between gap-1 shrink-0"
+        className="h-[20px] pl-3 pr-5 flex items-center justify-between gap-1 shrink-0"
       >
         <span className="text-[10px] font-semibold text-[#F8FAFC] truncate leading-none pointer-events-none">
           {clip.name}
@@ -648,38 +793,138 @@ export const AudioClipBlock = memo(function AudioClipBlock({
           document.body
         )}
 
-      {/* Waveform body */}
-      <div className="flex-1 flex items-center overflow-hidden px-0.5">
+      {/* Waveform body + Loop Notches + Equal-Power Fade Curves */}
+      <div className="relative flex-1 flex items-center overflow-hidden px-0.5">
         <WaveformCanvas
           peaks={clip.peaks}
           widthPx={widthPx - 4}
-          heightPx={50}
+          heightPx={bodyHeightPx}
           color={color}
           startRatio={startRatio}
           endRatio={endRatio}
+          loopUnitWidthPx={isLooped ? unitWidthPx : undefined}
+          loopPhaseRatio={phaseRatio}
           headerWidth={headerWidth}
           scrollContainerRef={scrollContainerRef}
         />
+
+        {/* Loop Iteration Vertical Notch Lines */}
+        {loopNotchPositionsPx.map((xPx, idx) => (
+          <div
+            key={idx}
+            style={{ left: `${xPx}px` }}
+            className="pointer-events-none absolute inset-y-0 w-0 border-l border-dashed border-white/40 z-[7]"
+          >
+            <div className="absolute -top-[1px] -left-[3px] w-0 h-0 border-l-[3px] border-r-[3px] border-t-[4px] border-l-transparent border-r-transparent border-t-white/75" />
+          </div>
+        ))}
+
+        {/* Translucent Equal-Power Fade-In / Fade-Out SVG Overlay */}
+        {(fadePaths.fadeInStroke || fadePaths.fadeOutStroke) && (
+          <svg
+            aria-hidden="true"
+            width={widthPx}
+            height={bodyHeightPx}
+            viewBox={`0 0 ${widthPx} ${bodyHeightPx}`}
+            preserveAspectRatio="none"
+            className="pointer-events-none absolute inset-0 z-[8]"
+          >
+            {fadePaths.fadeInFill && (
+              <path d={fadePaths.fadeInFill} fill="rgba(12, 15, 22, 0.56)" />
+            )}
+            {fadePaths.fadeInStroke && (
+              <path
+                d={fadePaths.fadeInStroke}
+                fill="none"
+                stroke="rgba(248, 250, 252, 0.88)"
+                strokeWidth="1.5"
+              />
+            )}
+            {fadePaths.fadeOutFill && (
+              <path d={fadePaths.fadeOutFill} fill="rgba(12, 15, 22, 0.56)" />
+            )}
+            {fadePaths.fadeOutStroke && (
+              <path
+                d={fadePaths.fadeOutStroke}
+                fill="none"
+                stroke="rgba(248, 250, 252, 0.88)"
+                strokeWidth="1.5"
+              />
+            )}
+          </svg>
+        )}
       </div>
 
-      {/* Left trim handle */}
+      {/* Top-Left Fade-In Handle */}
+      {onSetFades && (
+        <div
+          onPointerDown={(e) => beginDrag(e, "fade-in")}
+          onPointerMove={handlePointerMove}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          style={{ left: `${Math.max(0, fadeInPx - 5)}px` }}
+          title={`Fade-in (${fadeInSecs.toFixed(2)}s) • Drag right to create smooth fade-in`}
+          className={`absolute top-0 z-20 w-[11px] h-[11px] rounded-br-sm bg-white/90 border border-[#0F1218] shadow cursor-ew-resize transition-opacity ${
+            fadeInSecs > 0.005
+              ? "opacity-95"
+              : "opacity-0 group-hover/clip:opacity-90"
+          }`}
+        />
+      )}
+
+      {/* Top-Right Fade-Out Handle */}
+      {onSetFades && (
+        <div
+          onPointerDown={(e) => beginDrag(e, "fade-out")}
+          onPointerMove={handlePointerMove}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          style={{ right: `${Math.max(20, fadeOutPx - 5)}px` }}
+          title={`Fade-out (${fadeOutSecs.toFixed(2)}s) • Drag left to create smooth fade-out`}
+          className={`absolute top-0 z-20 w-[11px] h-[11px] rounded-bl-sm bg-white/90 border border-[#0F1218] shadow cursor-ew-resize transition-opacity ${
+            fadeOutSecs > 0.005
+              ? "opacity-95"
+              : "opacity-0 group-hover/clip:opacity-90"
+          }`}
+        />
+      )}
+
+      {/* Upper-Right Loop-Drag Handle */}
+      {onLoopDrag && (
+        <div
+          onPointerDown={(e) => beginDrag(e, "loop")}
+          onPointerMove={handlePointerMove}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          title="Loop-drag right to repeat audio clip seamlessly (hold Alt for unsnapped)"
+          className={`absolute top-0 right-0 z-20 w-[19px] h-[20px] flex items-center justify-center rounded-bl bg-black/45 hover:bg-[#38BDF8]/80 text-white cursor-ew-resize transition-opacity ${
+            isLooped || selected
+              ? "opacity-95"
+              : "opacity-0 group-hover/clip:opacity-95"
+          }`}
+        >
+          <Repeat className="w-2.5 h-2.5 pointer-events-none" />
+        </div>
+      )}
+
+      {/* Lower-Left Non-Destructive Trim Handle */}
       <div
         onPointerDown={(e) => beginDrag(e, "trim-left")}
         onPointerMove={handlePointerMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         title="Drag to trim clip start"
-        className="coarse-trim-handle absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-white/30 transition-colors"
+        className="coarse-trim-handle absolute left-0 top-[21px] bottom-0 w-2 z-[15] cursor-ew-resize hover:bg-white/30 transition-colors"
       />
 
-      {/* Right trim handle */}
+      {/* Lower-Right Non-Destructive Trim Handle */}
       <div
         onPointerDown={(e) => beginDrag(e, "trim-right")}
         onPointerMove={handlePointerMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         title="Drag to trim clip end"
-        className="coarse-trim-handle absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-white/30 transition-colors"
+        className="coarse-trim-handle absolute right-0 top-[21px] bottom-0 w-2 z-[15] cursor-ew-resize hover:bg-white/30 transition-colors"
       />
     </div>
   );

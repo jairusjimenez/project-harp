@@ -43,6 +43,7 @@ import type {
   SfzPackProgressEvent,
   SfzPackQuality,
   PackStorageInfo,
+  TrackAutomationSyncInput,
   TrackNote,
   TransportSnapshot,
 } from "../types/daw";
@@ -565,6 +566,12 @@ export const audioApi = {
   setTrackFx(bus: number, params: FxParams): void {
     if (isTauriRuntime()) {
       void invoke("audio_set_track_fx", { bus, params });
+    }
+  },
+
+  syncAutomationLanes(lanes: TrackAutomationSyncInput[]): void {
+    if (isTauriRuntime()) {
+      void invoke("audio_sync_automation_lanes", { lanes });
     }
   },
 

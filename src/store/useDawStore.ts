@@ -28,6 +28,16 @@ import {
 } from "../lib/arrangement";
 import { audioApi, isTauriRuntime } from "../lib/audioApi";
 import {
+  AUTOMATION_PRESETS,
+  buildAutomationPreset,
+  getTrackAutomationLane,
+  moveAutomationPoint,
+  removeAutomationPoint,
+  sanitizeAutomationPoints,
+  setTrackAutomationLanePoints,
+  upsertAutomationPoint,
+} from "../lib/automation";
+import {
   buildFxParamsFromPreset,
   createFxSlot,
   FX_PRESETS,
@@ -68,6 +78,9 @@ import {
 import type {
   AudioClip,
   AudioInputDevice,
+  AutomationPresetId,
+  AutomationTarget,
+  AutomationViewMode,
   ChordMode,
   FxEffectType,
   FxLibraryItem,
@@ -221,6 +234,7 @@ interface DawState {
   toastMessage: string | null;
   activeDockTab: DockTab;
   drumDockView: DrumDockView;
+  trackAutomationView: Record<string, AutomationViewMode>;
 
   // Undo / Redo stacks
   past: HistorySnapshot[];
@@ -368,6 +382,32 @@ interface DawState {
   ) => void;
   applyTrackFxPreset: (trackId: string, presetId: string) => void;
   clearTrackFx: (trackId: string) => void;
+  setTrackAutomationView: (trackId: string, mode: AutomationViewMode) => void;
+  upsertTrackAutomationPoint: (
+    trackId: string,
+    target: AutomationTarget,
+    beat: number,
+    value: number,
+    commitHistory?: boolean
+  ) => number;
+  moveTrackAutomationPoint: (
+    trackId: string,
+    target: AutomationTarget,
+    index: number,
+    beat: number,
+    value: number,
+    commitHistory?: boolean
+  ) => number;
+  removeTrackAutomationPoint: (
+    trackId: string,
+    target: AutomationTarget,
+    index: number
+  ) => void;
+  applyTrackAutomationPreset: (
+    trackId: string,
+    presetId: AutomationPresetId
+  ) => void;
+  clearTrackAutomationLane: (trackId: string, target: AutomationTarget) => void;
   updateTrackMic: (trackId: string, patch: Partial<MicSettings>) => void;
   buildMixdownRequest: (bitrateKbps?: number) => MixdownRequest;
   saveProject: (saveAs?: boolean) => Promise<void>;
@@ -499,6 +539,12 @@ function cloneTracks(tracks: Track[]): Track[] {
       ? t.controlEvents.map((c) => ({ beat: c.beat, kind: { ...c.kind } }))
       : undefined,
     audioClips: t.audioClips.map((c) => ({ ...c, peaks: [...c.peaks] })),
+    automationLanes: t.automationLanes
+      ? t.automationLanes.map((lane) => ({
+          target: lane.target,
+          points: lane.points.map((pt) => ({ ...pt })),
+        }))
+      : undefined,
     fx: {
       ...t.fx,
       slots: t.fx.slots ? t.fx.slots.map((s) => ({ ...s })) : undefined,
@@ -685,12 +731,21 @@ function syncAllTrackMix(tracks: Track[]): void {
   }
 }
 
+function syncAllTrackAutomation(tracks: Track[]): void {
+  const payload = tracks.map((track) => ({
+    bus: track.midiChannel,
+    lanes: (track.automationLanes ?? []).filter((lane) => lane.points.length > 0),
+  }));
+  audioApi.syncAutomationLanes(payload);
+}
+
 function syncSequencer(tracks: Track[]): void {
   audioApi.syncSequencerNotes(buildScheduledNotes(tracks));
   audioApi.syncSequencerControls(buildScheduledControls(tracks));
   audioApi.syncMidiFadeRegions(buildScheduledMidiFades(tracks));
   audioApi.syncAudioClips(buildScheduledAudioClips(tracks));
   syncAllTrackFx(tracks);
+  syncAllTrackAutomation(tracks);
   syncAllTrackMix(tracks);
 }
 
@@ -751,6 +806,20 @@ async function applyHydratedProject(
         ? [...t.soloDrumPitches]
         : undefined,
       controlEvents: Array.isArray(t.controlEvents) ? t.controlEvents : [],
+      automationLanes: Array.isArray(t.automationLanes)
+        ? t.automationLanes
+            .filter(
+              (l) =>
+                l &&
+                (l.target === "volume" || l.target === "filterCutoff") &&
+                Array.isArray(l.points)
+            )
+            .map((l) => ({
+              target: l.target,
+              points: sanitizeAutomationPoints(l.target, l.points),
+            }))
+            .filter((l) => l.points.length > 0)
+        : undefined,
       fx: normalizeFxParams(t.fx),
       mic: { ...DEFAULT_MIC, ...t.mic },
     })
@@ -817,6 +886,7 @@ async function applyHydratedProject(
     projectDir: folderPath,
     isDirty: false,
     extractingStemTrackIds: {},
+    trackAutomationView: {},
     past: [],
     future: [],
   });
@@ -846,6 +916,7 @@ export const useDawStore = create<DawState>((set, get) => ({
   isDirty: false,
   activeDockTab: "instrument",
   drumDockView: "sequencer",
+  trackAutomationView: {},
 
   isPlaying: false,
   isRecording: false,
@@ -1953,10 +2024,13 @@ export const useDawStore = create<DawState>((set, get) => ({
       const nextSelectedClips = state.selectedClips.filter(
         (c) => c.trackId !== trackId
       );
+      const { [trackId]: _removedAutoView, ...nextAutoView } =
+        state.trackAutomationView;
       return {
         past: pushPast(state),
         future: [],
         tracks: remaining,
+        trackAutomationView: nextAutoView,
         selectedTrackId: nextSelected,
         selectedNoteId: null,
         selectedNoteIds: [],
@@ -2303,6 +2377,136 @@ export const useDawStore = create<DawState>((set, get) => ({
     });
   },
 
+  setTrackAutomationView: (trackId, mode) => {
+    set((state) => ({
+      trackAutomationView: {
+        ...state.trackAutomationView,
+        [trackId]: mode,
+      },
+    }));
+  },
+
+  upsertTrackAutomationPoint: (trackId, target, beat, value, commitHistory = true) => {
+    let insertedIndex = 0;
+    set((state) => {
+      const tr = state.tracks.find((t) => t.id === trackId);
+      if (!tr) return state;
+      const existing = getTrackAutomationLane(tr, target);
+      const res = upsertAutomationPoint(existing, beat, value, target);
+      insertedIndex = res.index;
+      const nextLanes = setTrackAutomationLanePoints(tr.automationLanes, target, res.points);
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, automationLanes: nextLanes } : t
+      );
+      syncAllTrackAutomation(nextTracks);
+      return {
+        ...(commitHistory ? { past: pushPast(state), future: [] } : {}),
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+    return insertedIndex;
+  },
+
+  moveTrackAutomationPoint: (trackId, target, index, beat, value, commitHistory = false) => {
+    let nextIndex = index;
+    set((state) => {
+      const tr = state.tracks.find((t) => t.id === trackId);
+      if (!tr) return state;
+      const existing = getTrackAutomationLane(tr, target);
+      const res = moveAutomationPoint(existing, index, beat, value, target);
+      nextIndex = res.index;
+      const nextLanes = setTrackAutomationLanePoints(tr.automationLanes, target, res.points);
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, automationLanes: nextLanes } : t
+      );
+      syncAllTrackAutomation(nextTracks);
+      return {
+        ...(commitHistory ? { past: pushPast(state), future: [] } : {}),
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+    return nextIndex;
+  },
+
+  removeTrackAutomationPoint: (trackId, target, index) => {
+    set((state) => {
+      const tr = state.tracks.find((t) => t.id === trackId);
+      if (!tr) return state;
+      const existing = getTrackAutomationLane(tr, target);
+      const nextPts = removeAutomationPoint(existing, index);
+      const nextLanes = setTrackAutomationLanePoints(tr.automationLanes, target, nextPts);
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, automationLanes: nextLanes } : t
+      );
+      syncAllTrackAutomation(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
+  applyTrackAutomationPreset: (trackId, presetId) => {
+    const presetMeta = AUTOMATION_PRESETS.find((p) => p.id === presetId);
+    if (!presetMeta) return;
+    let appliedTrackName: string | null = null;
+    set((state) => {
+      const tr = state.tracks.find((t) => t.id === trackId);
+      if (!tr) return state;
+      appliedTrackName = tr.name;
+      // Compute track's content end beat for Fade Out placement
+      let endBeat = 0;
+      for (const n of getTrackPlayableNotes(tr)) {
+        endBeat = Math.max(endBeat, n.startBeat + n.durationBeats);
+      }
+      for (const c of tr.audioClips) {
+        endBeat = Math.max(endBeat, c.startBeat + getAudioClipEffectiveDurationBeats(c, state.bpm));
+      }
+      const anchor = Math.max(0, playbackClock.getBeat());
+      const built = buildAutomationPreset(presetId, anchor, endBeat > 0 ? endBeat : undefined);
+      const nextLanes = setTrackAutomationLanePoints(tr.automationLanes, built.target, built.points);
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, automationLanes: nextLanes } : t
+      );
+      syncAllTrackAutomation(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        trackAutomationView: {
+          ...state.trackAutomationView,
+          [trackId]: built.target,
+        },
+        isDirty: true,
+      };
+    });
+    if (appliedTrackName) {
+      get().showToast(`Applied "${presetMeta.label}" automation to ${appliedTrackName}`);
+    }
+  },
+
+  clearTrackAutomationLane: (trackId, target) => {
+    set((state) => {
+      const tr = state.tracks.find((t) => t.id === trackId);
+      if (!tr) return state;
+      const nextLanes = setTrackAutomationLanePoints(tr.automationLanes, target, []);
+      const nextTracks = state.tracks.map((t) =>
+        t.id === trackId ? { ...t, automationLanes: nextLanes } : t
+      );
+      syncAllTrackAutomation(nextTracks);
+      return {
+        past: pushPast(state),
+        future: [],
+        tracks: nextTracks,
+        isDirty: true,
+      };
+    });
+  },
+
   buildMixdownRequest: (bitrateKbps = 320): MixdownRequest => {
     const { bpm, masterVolume, tracks } = get();
     const allFadeRegions = buildScheduledMidiFadeRegionsForTracks(tracks);
@@ -2362,6 +2566,9 @@ export const useDawStore = create<DawState>((set, get) => ({
                 }))
               : [],
           midiFadeRegions: trackMidiFadeRegions,
+          automationLanes: (track.automationLanes ?? []).filter(
+            (lane) => lane.points.length > 0
+          ),
           audioClips: audioActive
             ? track.audioClips.map((c) => ({
                 clipId: c.id,

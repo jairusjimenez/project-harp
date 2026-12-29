@@ -40,6 +40,8 @@ pub fn run() {
         .manage(ai_midi_install_manager)
         .setup(|app| {
             let engine = app.state::<AudioEngine>();
+            app.state::<MicEngine>()
+                .attach_app_handle(app.handle().clone());
 
             // 1. Check writable AppData/soundfonts for the user's active installed plugin pack first.
             let mut loaded_from_appdata = false;
@@ -103,6 +105,8 @@ pub fn run() {
             commands::sfz_pack_relink_folder,
             commands::sfz_pack_get_storage_info,
             commands::sfz_pack_set_storage_dir,
+            commands::list_input_devices,
+            commands::audio_metronome_click,
             commands::mic_list_devices,
             commands::mic_select_device,
             commands::mic_set_settings,

@@ -53,7 +53,7 @@ use soundfont::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
     Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -61,6 +61,7 @@ use std::time::{Duration, Instant};
 pub const MIN_BPM: f32 = 40.0;
 pub const MAX_BPM: f32 = 240.0;
 pub const DEFAULT_BPM: f32 = 120.0;
+pub const NO_MONITOR_BUS: u8 = u8::MAX;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +94,9 @@ pub enum AudioCommand {
     },
     AllNotesOff,
     ResetToFallback,
+    MetronomeClick {
+        beat_index: u64,
+    },
 }
 
 /// Lock-free shared transport state read directly by the real-time audio callback.
@@ -107,6 +111,7 @@ pub struct SharedTransport {
     seek_version: AtomicU64,
     pending_seek_bits: AtomicU64,
     sample_rate: AtomicU32,
+    monitor_bus: AtomicU8,
     shutdown: AtomicBool,
     stream_error_flag: AtomicBool,
 }
@@ -124,6 +129,7 @@ impl SharedTransport {
             seek_version: AtomicU64::new(0),
             pending_seek_bits: AtomicU64::new(0.0f64.to_bits()),
             sample_rate: AtomicU32::new(sample_rate),
+            monitor_bus: AtomicU8::new(NO_MONITOR_BUS),
             shutdown: AtomicBool::new(false),
             stream_error_flag: AtomicBool::new(false),
         }
@@ -172,6 +178,23 @@ impl SharedTransport {
 
     pub fn set_metronome(&self, enabled: bool) {
         self.metronome_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_monitor_bus(&self, bus: Option<u8>) {
+        let encoded = bus
+            .map(|b| (b as usize % MAX_FX_BUSES) as u8)
+            .unwrap_or(NO_MONITOR_BUS);
+        self.monitor_bus.store(encoded, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn monitor_bus(&self) -> Option<usize> {
+        let raw = self.monitor_bus.load(Ordering::Acquire);
+        if raw == NO_MONITOR_BUS {
+            None
+        } else {
+            Some((raw as usize) % MAX_FX_BUSES)
+        }
     }
 
     pub fn metronome_enabled(&self) -> bool {
@@ -790,6 +813,16 @@ impl AudioEngine {
         self.snapshot()
     }
 
+    pub fn trigger_metronome_click(&self, beat_index: u64) {
+        if let Ok(mut tx) = self.cmd_tx.lock() {
+            let _ = tx.push(AudioCommand::MetronomeClick { beat_index });
+        }
+    }
+
+    pub fn set_monitor_bus(&self, bus: Option<u8>) {
+        self.shared.set_monitor_bus(bus);
+    }
+
     pub fn set_loop(&self, enabled: bool, start_beat: f64, end_beat: f64) -> TransportSnapshot {
         self.shared.set_loop(enabled, start_beat, end_beat);
         self.snapshot()
@@ -990,6 +1023,7 @@ struct RenderState {
     kick_right: [f32; RENDER_CHUNK_FRAMES],
     hall_left: [f32; RENDER_CHUNK_FRAMES],
     hall_right: [f32; RENDER_CHUNK_FRAMES],
+    monitor_chunk: [f32; RENDER_CHUNK_FRAMES],
     live_held_mask: [u128; MAX_FX_BUSES],
     live_tail_frames: [u32; MAX_FX_BUSES],
     overflow_garbage: [Option<AudioGarbage>; 16],
@@ -1025,6 +1059,7 @@ impl RenderState {
             kick_right: [0.0; RENDER_CHUNK_FRAMES],
             hall_left: [0.0; RENDER_CHUNK_FRAMES],
             hall_right: [0.0; RENDER_CHUNK_FRAMES],
+            monitor_chunk: [0.0; RENDER_CHUNK_FRAMES],
             live_held_mask: [0; MAX_FX_BUSES],
             live_tail_frames: [0; MAX_FX_BUSES],
             overflow_garbage: std::array::from_fn(|_| None),
@@ -1197,6 +1232,9 @@ impl RenderState {
                         );
                     }
                 }
+                AudioCommand::MetronomeClick { beat_index } => {
+                    self.metronome.trigger(beat_index, sample_rate);
+                }
             }
         }
 
@@ -1283,6 +1321,14 @@ impl RenderState {
             self.hall_left[..chunk].fill(0.0);
             self.hall_right[..chunk].fill(0.0);
 
+            // Drain live mic/guitar input samples lock-free for routing through the armed track's FX bus.
+            let monitor_bus_opt = shared.monitor_bus();
+            for i in 0..chunk {
+                let raw = consumers.monitor_rx.pop().unwrap_or(0.0);
+                let safe = if raw.is_finite() { raw } else { 0.0 };
+                self.monitor_chunk[i] = if monitor_bus_opt.is_some() { safe } else { 0.0 };
+            }
+
             for pass in 0..2 {
                 let kick_env = if pass == 1 {
                     self.sidechain_follower.process_kick_chunk(
@@ -1343,7 +1389,20 @@ impl RenderState {
                         false
                     };
 
-                    if synth_active || clip_active || self.fx_chains[bus].config().has_tail() {
+                    let monitor_active = monitor_bus_opt == Some(bus);
+                    if monitor_active {
+                        for i in 0..chunk {
+                            let m = self.monitor_chunk[i];
+                            self.bus_left[i] += m;
+                            self.bus_right[i] += m;
+                        }
+                    }
+
+                    if synth_active
+                        || clip_active
+                        || monitor_active
+                        || self.fx_chains[bus].config().has_tail()
+                    {
                         self.fx_chains[bus].process_block(
                             &mut self.bus_left[..chunk],
                             &mut self.bus_right[..chunk],
@@ -1460,12 +1519,10 @@ impl RenderState {
                 }
 
                 let metro_s = self.metronome.next_sample(sample_rate);
-                let mon_raw = consumers.monitor_rx.pop().unwrap_or(0.0);
-                let mon_s = if mon_raw.is_finite() { mon_raw } else { 0.0 };
                 let prev_raw = self.preview.next_sample(sample_rate);
                 let prev_s = if prev_raw.is_finite() { prev_raw } else { 0.0 };
-                let raw_l = (self.left_chunk[i] + metro_s + mon_s + prev_s) * master_vol;
-                let raw_r = (self.right_chunk[i] + metro_s + mon_s + prev_s) * master_vol;
+                let raw_l = (self.left_chunk[i] + metro_s + prev_s) * master_vol;
+                let raw_r = (self.right_chunk[i] + metro_s + prev_s) * master_vol;
                 let safe_l = if raw_l.is_finite() { raw_l } else { 0.0 };
                 let safe_r = if raw_r.is_finite() { raw_r } else { 0.0 };
                 if safe_l.abs() > 0.97 || safe_r.abs() > 0.97 {
@@ -2015,6 +2072,164 @@ mod tests {
         assert!(
             saw_auto_garbage,
             "replacing an automation lane must defer-drop the old Arc via garbage_tx"
+        );
+    }
+
+    #[test]
+    fn render_buffer_routes_live_monitor_through_armed_bus_fx_chain() {
+        use std::f32::consts::PI;
+
+        let sr = 48_000u32;
+        let shared = SharedTransport::new(sr);
+        shared.set_bpm(120.0);
+        shared.set_metronome(false);
+        shared.pause(); // Live monitoring must work while paused (e.g. rehearsing guitar)
+        shared.set_monitor_bus(Some(3));
+
+        let (_cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(16);
+        let (_seq_tx, seq_rx) = RingBuffer::<Vec<ScheduledNote>>::new(4);
+        let (_ctrl_tx, ctrl_rx) = RingBuffer::<Vec<ScheduledControlEvent>>::new(4);
+        let (_mf_tx, midi_fade_rx) = RingBuffer::<Vec<ScheduledMidiFadeRegion>>::new(4);
+        let (_sf_tx, sf_rx) = RingBuffer::<Box<SoundFontBank>>::new(2);
+        let (_sfz_tx, sfz_rx) = RingBuffer::<SfzBusUpdate>::new(4);
+        let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
+        let (mut mon_tx, monitor_rx) = RingBuffer::<f32>::new(4096);
+        let (mut fx_tx, fx_rx) = RingBuffer::<TrackFxUpdate>::new(16);
+        let (_auto_tx, auto_rx) = RingBuffer::<BusAutomationUpdate>::new(16);
+        let (_prev_tx, preview_rx) = RingBuffer::<PreviewCommand>::new(4);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<AudioGarbage>::new(16);
+
+        // Configure a steep low-pass filter on Bus 3 so a 6 kHz live input is heavily attenuated
+        // ONLY if monitor audio actually flows through Bus 3's FX chain!
+        let fx_params = FxParams {
+            slots: Some(vec![fx::FxSlot {
+                id: "lpf-mon".to_string(),
+                effect: fx::FxEffectType::Filter,
+                enabled: true,
+                mix: 100,
+                param1: 5,  // ~150 Hz low cutoff
+                param2: 10, // gentle Q
+                param3: 0,  // Low-Pass mode
+            }]),
+            ..FxParams::default()
+        };
+        fx_tx
+            .push(TrackFxUpdate {
+                bus: 3,
+                config: fx_params.to_rt_config(),
+            })
+            .unwrap();
+
+        let n = 1024usize;
+        for i in 0..n {
+            let s = (2.0 * PI * 6_000.0 * i as f32 / sr as f32).sin() * 0.5;
+            mon_tx.push(s).unwrap();
+        }
+
+        let mut consumers = AudioConsumers {
+            cmd_rx,
+            seq_rx,
+            ctrl_rx,
+            midi_fade_rx,
+            sf_rx,
+            sfz_rx,
+            clip_rx,
+            monitor_rx,
+            fx_rx,
+            auto_rx,
+            preview_rx,
+            garbage_tx,
+        };
+        let mut state = RenderState::new();
+        let mixer = SharedMixer::new();
+        mixer.set_bus(3, 100.0, 0.0, false, false);
+        mixer.set_master_volume(100.0);
+
+        let mut buf = vec![0.0f32; n * 2];
+        state.render_buffer(&mut buf, 2, sr as f32, &shared, &mixer, &mut consumers);
+
+        // Check second half after biquad settles: 6 kHz through 180 Hz LPF must be < 0.05 RMS
+        // (whereas raw bypassed monitor would be ~0.35 RMS!)
+        let tail = &buf[n..];
+        let rms_filtered =
+            (tail.iter().map(|s| s * s).sum::<f32>() / tail.len().max(1) as f32).sqrt();
+        assert!(
+            rms_filtered < 0.05,
+            "live monitor routed through bus 3 LPF should attenuate 6 kHz sine (got rms={rms_filtered:.4})"
+        );
+
+        // And when monitor_bus is None, incoming monitor samples must stay silent
+        shared.set_monitor_bus(None);
+        for i in 0..512 {
+            let s = (2.0 * PI * 440.0 * i as f32 / sr as f32).sin() * 0.5;
+            let _ = mon_tx.push(s);
+        }
+        let mut silent_buf = vec![0.0f32; 512 * 2];
+        state.render_buffer(
+            &mut silent_buf,
+            2,
+            sr as f32,
+            &shared,
+            &mixer,
+            &mut consumers,
+        );
+        let peak_off = silent_buf
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            peak_off < 0.01,
+            "monitor_bus=None must not pass monitor samples to master (peak={peak_off})"
+        );
+    }
+
+    #[test]
+    fn render_buffer_plays_standalone_metronome_click_while_paused() {
+        let sr = 48_000u32;
+        let shared = SharedTransport::new(sr);
+        shared.set_bpm(120.0);
+        shared.set_metronome(false);
+        shared.pause();
+
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(16);
+        let (_seq_tx, seq_rx) = RingBuffer::<Vec<ScheduledNote>>::new(4);
+        let (_ctrl_tx, ctrl_rx) = RingBuffer::<Vec<ScheduledControlEvent>>::new(4);
+        let (_mf_tx, midi_fade_rx) = RingBuffer::<Vec<ScheduledMidiFadeRegion>>::new(4);
+        let (_sf_tx, sf_rx) = RingBuffer::<Box<SoundFontBank>>::new(2);
+        let (_sfz_tx, sfz_rx) = RingBuffer::<SfzBusUpdate>::new(4);
+        let (_clip_tx, clip_rx) = RingBuffer::<Vec<ScheduledAudioClip>>::new(4);
+        let (_mon_tx, monitor_rx) = RingBuffer::<f32>::new(64);
+        let (_fx_tx, fx_rx) = RingBuffer::<TrackFxUpdate>::new(16);
+        let (_auto_tx, auto_rx) = RingBuffer::<BusAutomationUpdate>::new(16);
+        let (_prev_tx, preview_rx) = RingBuffer::<PreviewCommand>::new(4);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<AudioGarbage>::new(16);
+
+        cmd_tx
+            .push(AudioCommand::MetronomeClick { beat_index: 0 })
+            .unwrap();
+
+        let mut consumers = AudioConsumers {
+            cmd_rx,
+            seq_rx,
+            ctrl_rx,
+            midi_fade_rx,
+            sf_rx,
+            sfz_rx,
+            clip_rx,
+            monitor_rx,
+            fx_rx,
+            auto_rx,
+            preview_rx,
+            garbage_tx,
+        };
+        let mut state = RenderState::new();
+        let mixer = SharedMixer::new();
+        let mut buf = vec![0.0f32; 2048 * 2];
+        state.render_buffer(&mut buf, 2, sr as f32, &shared, &mixer, &mut consumers);
+
+        let peak = buf.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            peak > 0.1,
+            "standalone MetronomeClick while paused should produce audible click peak > 0.1, got {peak}"
         );
     }
 }

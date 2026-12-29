@@ -84,6 +84,42 @@ pub struct MicLivePeaksEvent {
     pub duration_secs: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicStreamErrorEvent {
+    pub message: String,
+    pub was_recording: bool,
+}
+
+pub fn classify_mic_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("access is denied")
+        || lower.contains("0x80070005")
+        || lower.contains("permission")
+        || lower.contains("unauthorized")
+        || lower.contains("not allowed")
+    {
+        return "Microphone permission denied. Enable microphone access for Project Harp in your OS privacy settings.".to_string();
+    }
+    if lower.contains("no microphone")
+        || lower.contains("no device")
+        || lower.contains("not found")
+        || lower.contains("no input")
+    {
+        return "No microphone or audio interface detected. Connect an input device and try again."
+            .to_string();
+    }
+    if lower.contains("invalidated")
+        || lower.contains("disconnected")
+        || lower.contains("unplugged")
+        || lower.contains("device not available")
+        || lower.contains("device lost")
+    {
+        return "Audio input device was unplugged or disconnected. Check your connection and re-select your input device.".to_string();
+    }
+    raw.to_string()
+}
+
 /// Enumerates available audio input devices via `cpal`, placing the system default first.
 pub fn list_input_devices() -> Vec<AudioInputDevice> {
     let host = cpal::default_host();
@@ -163,6 +199,7 @@ struct ActiveRecordingSession {
     start_beat: f64,
     sample_rate: u32,
     stop_flag: Arc<AtomicBool>,
+    abort_flag: Arc<AtomicBool>,
     writer_handle: JoinHandle<Result<Vec<f32>, String>>,
 }
 
@@ -172,7 +209,8 @@ pub struct MicEngine {
     shared: Arc<SharedMicState>,
     host_tx: Mutex<std::sync::mpsc::Sender<MicHostCmd>>,
     status: Arc<Mutex<MicStatus>>,
-    active_rec: Mutex<Option<ActiveRecordingSession>>,
+    active_rec: Arc<Mutex<Option<ActiveRecordingSession>>>,
+    app_handle: Arc<Mutex<Option<AppHandle>>>,
 }
 
 impl MicEngine {
@@ -184,15 +222,26 @@ impl MicEngine {
             is_open: false,
             error: None,
         }));
+        let active_rec = Arc::new(Mutex::new(None));
+        let app_handle = Arc::new(Mutex::new(None));
 
         let (host_tx, host_rx) = std::sync::mpsc::channel::<MicHostCmd>();
         let shared_thread = Arc::clone(&shared);
         let status_thread = Arc::clone(&status);
+        let active_rec_thread = Arc::clone(&active_rec);
+        let app_handle_thread = Arc::clone(&app_handle);
 
         if let Err(err) = std::thread::Builder::new()
             .name("harp-mic-host".to_string())
             .spawn(move || {
-                run_mic_host_thread(shared_thread, status_thread, host_rx, monitor_tx);
+                run_mic_host_thread(
+                    shared_thread,
+                    status_thread,
+                    active_rec_thread,
+                    app_handle_thread,
+                    host_rx,
+                    monitor_tx,
+                );
             })
         {
             if let Ok(mut st) = status.lock() {
@@ -205,7 +254,14 @@ impl MicEngine {
             shared,
             host_tx: Mutex::new(host_tx),
             status,
-            active_rec: Mutex::new(None),
+            active_rec,
+            app_handle,
+        }
+    }
+
+    pub fn attach_app_handle(&self, app: AppHandle) {
+        if let Ok(mut guard) = self.app_handle.lock() {
+            *guard = Some(app);
         }
     }
 
@@ -295,15 +351,17 @@ impl MicEngine {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let clip_id = format!("clip-{ts}");
-        let file_name = format!("take-{ts}.wav");
+        let file_name = format!("rec_{ts}.wav");
         let file_path = audio_dir.join(&file_name);
         let sample_rate = self.shared.sample_rate.load(Ordering::Relaxed).max(8_000);
 
         let (rec_tx, rec_rx) = RingBuffer::<f32>::new((sample_rate as usize) * 3);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let abort_flag = Arc::new(AtomicBool::new(false));
 
         let writer_path = file_path.clone();
         let writer_stop = Arc::clone(&stop_flag);
+        let writer_abort = Arc::clone(&abort_flag);
         let writer_clip_id = clip_id.clone();
         let writer_track_id = track_id.clone();
 
@@ -313,6 +371,7 @@ impl MicEngine {
                 run_wav_writer_thread(
                     rec_rx,
                     writer_stop,
+                    writer_abort,
                     writer_path,
                     sample_rate,
                     writer_clip_id,
@@ -344,6 +403,7 @@ impl MicEngine {
             start_beat,
             sample_rate,
             stop_flag,
+            abort_flag,
             writer_handle,
         });
 
@@ -421,6 +481,8 @@ impl Drop for MicEngine {
 fn run_mic_host_thread(
     shared: Arc<SharedMicState>,
     status: Arc<Mutex<MicStatus>>,
+    active_rec: Arc<Mutex<Option<ActiveRecordingSession>>>,
+    app_handle: Arc<Mutex<Option<AppHandle>>>,
     host_rx: std::sync::mpsc::Receiver<MicHostCmd>,
     monitor_tx: Option<Producer<f32>>,
 ) {
@@ -451,6 +513,8 @@ fn run_mic_host_thread(
         *st = init_status;
     }
 
+    let mut last_meter_emit = std::time::Instant::now();
+
     while !shared.shutdown.load(Ordering::Relaxed) {
         if let Some(ref mut rx) = rec_garbage_rx {
             while let Ok(old_prod) = rx.pop() {
@@ -458,12 +522,59 @@ fn run_mic_host_thread(
             }
         }
         if shared.stream_error_flag.swap(false, Ordering::AcqRel) {
+            // Drop broken stream immediately so monitor_tx returns to monitor_slot cleanly.
+            drop(current_stream.take());
+            let err_msg = classify_mic_error("AUDCLNT_E_DEVICE_INVALIDATED");
             if let Ok(mut st) = status.lock() {
                 st.is_open = false;
-                st.error = Some("Microphone disconnected or stream error".to_string());
+                st.error = Some(err_msg.clone());
+            }
+            let aborted_session = active_rec.lock().ok().and_then(|mut g| g.take());
+            let was_recording = aborted_session.is_some();
+            if let Some(session) = aborted_session {
+                shared.is_recording.store(false, Ordering::Release);
+                session.abort_flag.store(true, Ordering::Release);
+                session.stop_flag.store(true, Ordering::Release);
+                let _ = session.writer_handle.join();
+                let _ = std::fs::remove_file(&session.file_path);
+            }
+            if let Some(app) = app_handle.lock().ok().and_then(|g| g.clone()) {
+                let _ = app.emit(
+                    "mic-stream-error",
+                    MicStreamErrorEvent {
+                        message: err_msg,
+                        was_recording,
+                    },
+                );
             }
         }
-        match host_rx.recv_timeout(Duration::from_millis(50)) {
+
+        // Emit ~30fps live input meter snapshots when an input device is open.
+        if current_stream.is_some() && last_meter_emit.elapsed() >= Duration::from_millis(33) {
+            if let Some(app) = app_handle.lock().ok().and_then(|g| g.clone()) {
+                let st = status.lock().map(|s| s.clone()).unwrap_or(MicStatus {
+                    active_device: None,
+                    sample_rate: 48_000,
+                    is_open: false,
+                    error: None,
+                });
+                let snap = MicMeterSnapshot {
+                    level: f32::from_bits(shared.meter_level_bits.load(Ordering::Relaxed)),
+                    peak: f32::from_bits(shared.meter_peak_bits.load(Ordering::Relaxed)),
+                    clipping: shared.clip_hold_ticks.load(Ordering::Relaxed) > 0,
+                    active_device: st.active_device,
+                    sample_rate: shared.sample_rate.load(Ordering::Relaxed),
+                    is_recording: shared.is_recording.load(Ordering::Relaxed),
+                    monitor_enabled: shared.monitor_enabled.load(Ordering::Relaxed),
+                    is_open: st.is_open,
+                    error: st.error,
+                };
+                let _ = app.emit("mic-meter", snap);
+            }
+            last_meter_emit = std::time::Instant::now();
+        }
+
+        match host_rx.recv_timeout(Duration::from_millis(33)) {
             Ok(MicHostCmd::SwitchDevice { device_name, reply }) => {
                 // Drop old stream first so monitor_tx returns cleanly to monitor_slot
                 drop(current_stream.take());
@@ -666,7 +777,7 @@ fn open_input_stream(
                 active_device: None,
                 sample_rate: 48_000,
                 is_open: false,
-                error: Some("No microphone input device detected".to_string()),
+                error: Some(classify_mic_error("No microphone input device detected")),
             },
         );
     };
@@ -683,7 +794,7 @@ fn open_input_stream(
                     active_device: Some(active_name),
                     sample_rate: 48_000,
                     is_open: false,
-                    error: Some(format!("Mic config error: {err}")),
+                    error: Some(classify_mic_error(&format!("Mic config error: {err}"))),
                 },
             );
         }
@@ -740,6 +851,18 @@ fn open_input_stream(
             err_fn,
             None,
         ),
+        cpal::SampleFormat::I32 => device.build_input_stream(
+            &stream_config,
+            move |data: &[i32], _| cb_state.process_samples(data),
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::F64 => device.build_input_stream(
+            &stream_config,
+            move |data: &[f64], _| cb_state.process_samples(data),
+            err_fn,
+            None,
+        ),
         other => {
             return (
                 None,
@@ -766,7 +889,9 @@ fn open_input_stream(
                         active_device: Some(active_name),
                         sample_rate,
                         is_open: false,
-                        error: Some(format!("Failed to start mic stream: {err}")),
+                        error: Some(classify_mic_error(&format!(
+                            "Failed to start mic stream: {err}"
+                        ))),
                     },
                 );
             }
@@ -790,21 +915,28 @@ fn open_input_stream(
                 active_device: Some(active_name),
                 sample_rate,
                 is_open: false,
-                error: Some(format!("Failed to open mic stream: {err}")),
+                error: Some(classify_mic_error(&format!(
+                    "Failed to open mic stream: {err}"
+                ))),
             },
         ),
     }
 }
 
-fn run_wav_writer_thread(
+#[allow(clippy::too_many_arguments)]
+fn write_wav_from_consumer<F>(
     mut rec_rx: Consumer<f32>,
     stop_flag: Arc<AtomicBool>,
+    abort_flag: Arc<AtomicBool>,
     file_path: PathBuf,
     sample_rate: u32,
     clip_id: String,
     track_id: String,
-    app: AppHandle,
-) -> Result<Vec<f32>, String> {
+    mut on_peaks: F,
+) -> Result<Vec<f32>, String>
+where
+    F: FnMut(MicLivePeaksEvent),
+{
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate,
@@ -823,6 +955,12 @@ fn run_wav_writer_thread(
     let mut last_emit = std::time::Instant::now();
 
     loop {
+        if abort_flag.load(Ordering::Acquire) {
+            drop(writer);
+            let _ = std::fs::remove_file(&file_path);
+            return Err(classify_mic_error("AUDCLNT_E_DEVICE_INVALIDATED"));
+        }
+
         let mut drained_any = false;
         while let Ok(sample) = rec_rx.pop() {
             drained_any = true;
@@ -855,15 +993,12 @@ fn run_wav_writer_thread(
 
         if !pending_peaks.is_empty() && last_emit.elapsed() >= Duration::from_millis(55) {
             let duration_secs = (all_samples.len() as f64) / (sample_rate as f64);
-            let _ = app.emit(
-                "mic-live-peaks",
-                MicLivePeaksEvent {
-                    clip_id: clip_id.clone(),
-                    track_id: track_id.clone(),
-                    new_peaks: std::mem::take(&mut pending_peaks),
-                    duration_secs,
-                },
-            );
+            on_peaks(MicLivePeaksEvent {
+                clip_id: clip_id.clone(),
+                track_id: track_id.clone(),
+                new_peaks: std::mem::take(&mut pending_peaks),
+                duration_secs,
+            });
             last_emit = std::time::Instant::now();
         }
 
@@ -875,11 +1010,43 @@ fn run_wav_writer_thread(
         }
     }
 
-    writer
-        .finalize()
-        .map_err(|e| format!("Failed to finalize WAV file: {e}"))?;
+    if abort_flag.load(Ordering::Acquire) {
+        drop(writer);
+        let _ = std::fs::remove_file(&file_path);
+        return Err(classify_mic_error("AUDCLNT_E_DEVICE_INVALIDATED"));
+    }
+
+    if let Err(e) = writer.finalize() {
+        let _ = std::fs::remove_file(&file_path);
+        return Err(format!("Failed to finalize WAV file: {e}"));
+    }
 
     Ok(all_samples)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_wav_writer_thread(
+    rec_rx: Consumer<f32>,
+    stop_flag: Arc<AtomicBool>,
+    abort_flag: Arc<AtomicBool>,
+    file_path: PathBuf,
+    sample_rate: u32,
+    clip_id: String,
+    track_id: String,
+    app: AppHandle,
+) -> Result<Vec<f32>, String> {
+    write_wav_from_consumer(
+        rec_rx,
+        stop_flag,
+        abort_flag,
+        file_path,
+        sample_rate,
+        clip_id,
+        track_id,
+        |ev| {
+            let _ = app.emit("mic-live-peaks", ev);
+        },
+    )
 }
 
 /// Resolves the project's `audio/` folder for saving recorded `.wav` takes.
@@ -995,5 +1162,61 @@ mod tests {
         while let Ok(sample) = mon_rx.pop() {
             assert!(sample.is_finite(), "monitor sample must be finite");
         }
+    }
+
+    #[test]
+    fn classify_mic_error_formats_permission_missing_and_disconnect_messages() {
+        let perm = classify_mic_error("WASAPI Access is denied (0x80070005)");
+        assert!(
+            perm.to_ascii_lowercase().contains("permission"),
+            "expected permission guidance, got: {perm}"
+        );
+
+        let missing = classify_mic_error("No microphone input device detected");
+        assert!(
+            missing.to_ascii_lowercase().contains("connect")
+                || missing.to_ascii_lowercase().contains("no microphone"),
+            "expected missing device guidance, got: {missing}"
+        );
+
+        let unplugged = classify_mic_error("AUDCLNT_E_DEVICE_INVALIDATED");
+        assert!(
+            unplugged.to_ascii_lowercase().contains("unplugged")
+                || unplugged.to_ascii_lowercase().contains("disconnected"),
+            "expected disconnect guidance, got: {unplugged}"
+        );
+    }
+
+    #[test]
+    fn abort_recording_on_stream_error_cleans_up_empty_partial_wav() {
+        let dir = std::env::temp_dir().join(format!("harp_mic_abort_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("rec_abort_test.wav");
+
+        let (_tx, rx) = RingBuffer::<f32>::new(4096);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let abort_flag = Arc::new(AtomicBool::new(true)); // Simulate mid-recording stream error
+
+        let res = write_wav_from_consumer(
+            rx,
+            Arc::clone(&stop_flag),
+            Arc::clone(&abort_flag),
+            wav_path.clone(),
+            48_000,
+            "clip-abort".to_string(),
+            "track-1".to_string(),
+            |_| {},
+        );
+        assert!(
+            res.is_err(),
+            "aborted empty recording must return error, got Ok"
+        );
+        assert!(
+            !wav_path.exists(),
+            "aborted empty partial WAV must be deleted from disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

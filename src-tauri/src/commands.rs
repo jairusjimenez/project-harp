@@ -8,8 +8,8 @@ use crate::audio::{
     export::{export_project_to_mp3, ExportResult, MixdownRequest},
     fx::FxParams,
     mic::{
-        list_input_devices, project_audio_dir, ActiveRecordingInfo, AudioInputDevice, MicEngine,
-        MicMeterSnapshot, MicStatus, RecordedAudioClip,
+        project_audio_dir, ActiveRecordingInfo, AudioInputDevice, MicEngine, MicMeterSnapshot,
+        MicStatus, RecordedAudioClip,
     },
     mixer::MasterMeterSnapshot,
     sequencer::{ScheduledControlEvent, ScheduledMidiFadeRegion, ScheduledNote},
@@ -264,8 +264,18 @@ pub fn soundpack_uninstall(
 }
 
 #[tauri::command]
+pub fn audio_metronome_click(beat_index: u64, engine: State<'_, AudioEngine>) {
+    engine.trigger_metronome_click(beat_index);
+}
+
+#[tauri::command]
+pub fn list_input_devices() -> Vec<AudioInputDevice> {
+    crate::audio::mic::list_input_devices()
+}
+
+#[tauri::command]
 pub fn mic_list_devices() -> Vec<AudioInputDevice> {
-    list_input_devices()
+    crate::audio::mic::list_input_devices()
 }
 
 #[tauri::command]
@@ -277,8 +287,15 @@ pub fn mic_select_device(
 }
 
 #[tauri::command]
-pub fn mic_set_settings(gain: f32, monitor_enabled: bool, mic: State<'_, MicEngine>) {
+pub fn mic_set_settings(
+    gain: f32,
+    monitor_enabled: bool,
+    monitor_bus: Option<u8>,
+    mic: State<'_, MicEngine>,
+    engine: State<'_, AudioEngine>,
+) {
     mic.set_settings(gain, monitor_enabled);
+    engine.set_monitor_bus(if monitor_enabled { monitor_bus } else { None });
 }
 
 #[tauri::command]
@@ -290,10 +307,21 @@ pub fn mic_get_meter(mic: State<'_, MicEngine>) -> MicMeterSnapshot {
 pub fn mic_start_recording(
     track_id: String,
     start_beat: f64,
+    project_dir: Option<String>,
     app: AppHandle,
     mic: State<'_, MicEngine>,
 ) -> Result<ActiveRecordingInfo, String> {
-    let audio_dir = project_audio_dir(&app)?;
+    let audio_dir = match project_dir {
+        Some(ref dir) if !dir.trim().is_empty() => {
+            let candidate = PathBuf::from(dir.trim());
+            if candidate.is_dir() {
+                candidate.join("audio")
+            } else {
+                project_audio_dir(&app)?
+            }
+        }
+        _ => project_audio_dir(&app)?,
+    };
     mic.start_recording(track_id, start_beat, audio_dir, app)
 }
 
